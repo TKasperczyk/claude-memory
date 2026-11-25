@@ -14,7 +14,9 @@ import {
   type ErrorRecord,
   type ExtractionRun,
   type LlmTransport,
-  type MaintenanceRun
+  type MaintenanceRun,
+  type ProcedureRecord,
+  type WarningRecord
 } from '@claude-memory/core'
 import { NamespaceDbPool, resolveNamespaceDbPath } from '../src/db.js'
 import { MaintenanceScheduler } from '../src/maintenance-scheduler.js'
@@ -24,7 +26,10 @@ import {
   applyAutoSessionVerdicts,
   buildExtractionWarnings,
   collectExtractionWarnings,
+  extractHumanPromptPreview,
   formatFailureTriggerPreview,
+  formatMeRecordPayload,
+  formatReadableMemory,
   getExtractionRunDetail,
   getMemoryOverview,
   getSessionDetail,
@@ -34,9 +39,12 @@ import {
   listSessions,
   recordCompactionInSessionHistory,
   recordExtractionInSessionHistory,
+  recordObservedSessionActivity,
   recordSessionInjectionEvent,
   sanitizePreviewText,
   setManualSessionVerdict,
+  stripTypePrefix,
+  truncateAtWord,
   upsertDailyStatsSnapshot,
   type CounterIncrementStore
 } from '../src/sqlite-analytics.js'
@@ -1522,5 +1530,540 @@ describe('analytics write paths — end-to-end integration', () => {
       sanitizePreviewText('<prior-knowledge>hidden</prior-knowledge>  Fix   SQLite\n\tbug ', 50)
     ).toBe('Fix SQLite bug')
     expect(formatFailureTriggerPreview('Bash', 'pnpm test', 'Exit code 1').length).toBeLessThanOrEqual(300)
+  })
+})
+
+describe('Simple Mode data quality — prompt cleanup, readable memories, recentMemories, and hasActivity SQL', () => {
+  it('extractHumanPromptPreview strips Codex & CLI instruction wrappers and returns empty string for pure boilerplate', () => {
+    expect(
+      extractHumanPromptPreview(
+        '# AGENTS.md instructions for /home/luthriel/Programming/claude-memory\n\n<INSTRUCTIONS>\n## Skills\nDo not leak this.\n</INSTRUCTIONS>'
+      )
+    ).toBe('')
+
+    // Already-truncated / collapsed DB row with unclosed <INSTRUCTIONS>
+    expect(
+      extractHumanPromptPreview(
+        '# AGENTS.md instructions for /home/luthriel/Programming/ai-proxy <INSTRUCTIONS> ## Skills A skill is a set of local instructions...'
+      )
+    ).toBe('')
+
+    // Pure AGENTS.md header line without <INSTRUCTIONS>
+    expect(
+      extractHumanPromptPreview('AGENTS.md instructions for /home/luthriel/Programming/foo')
+    ).toBe('')
+
+    // Mixed boilerplate + real human text (multi-line & single-line collapsed)
+    expect(
+      extractHumanPromptPreview(
+        [
+          '<environment_context><cwd>/repo/app</cwd></environment_context>',
+          '<permissions instructions>Allow workspace writes</permissions instructions>',
+          '<collaboration_mode># Collaboration Mode: Default</collaboration_mode>',
+          '<user_instructions>Be concise</user_instructions>',
+          '# AGENTS.md instructions for /repo/app',
+          '<INSTRUCTIONS>Internal rules</INSTRUCTIONS>',
+          '',
+          'Fix the flaky WebSocket reconnect timer in dashboard'
+        ].join('\n')
+      )
+    ).toBe('Fix the flaky WebSocket reconnect timer in dashboard')
+
+    expect(
+      extractHumanPromptPreview(
+        '# AGENTS.md instructions for /repo/app <INSTRUCTIONS>Short rules</INSTRUCTIONS> Investigate SQLite checkpoint stall'
+      )
+    ).toBe('Investigate SQLite checkpoint stall')
+
+    // Real prompt mentioning AGENTS.md mid-sentence is preserved
+    expect(
+      extractHumanPromptPreview('Please update the AGENTS.md instructions for onboarding')
+    ).toBe('Please update the AGENTS.md instructions for onboarding')
+
+    // Exact tag-name matching: `<instructions-foo>` must NOT match `<instructions>`
+    expect(
+      extractHumanPromptPreview('Keep <instructions-foo>custom tag</instructions-foo> intact')
+    ).toBe('Keep <instructions-foo>custom tag</instructions-foo> intact')
+
+    // Linear-time guard: repeated unclosed `<instructions>` and malformed opens finish in milliseconds (O(n), capped at 64 KiB)
+    const t0 = performance.now()
+    expect(extractHumanPromptPreview('<instructions>'.repeat(40_000))).toBe('')
+    expect(extractHumanPromptPreview('<instructions '.repeat(40_000) + '>').length).toBeLessThanOrEqual(240)
+    expect(extractHumanPromptPreview('<system-reminder>'.repeat(40_000) + 'ok')).toContain('<system-reminder>')
+    expect(performance.now() - t0).toBeLessThan(250)
+  })
+
+  it('fills first_prompt on the first non-boilerplate turn and cleans already-polluted DB rows on read', () => {
+    const now = 1_764_000_000_000
+    const { pool, clock, adapters, db } = createHarness('prompt_cleanup_ns', now)
+
+    try {
+      // Turn 1: pure Codex boilerplate -> first_prompt must stay NULL in SQLite
+      recordObservedSessionActivity(db, {
+        sessionId: 'sess-codex-clean',
+        provider: 'openai',
+        project: 'repo:codex-app',
+        userTurnDelta: 1,
+        firstPromptCandidate:
+          '# AGENTS.md instructions for /repo/codex-app\n\n<INSTRUCTIONS>\nRules...\n</INSTRUCTIONS>',
+        nowMs: now - 5_000
+      })
+      const afterTurn1 = db
+        .query<{ first_prompt: string | null }, [string]>(
+          `SELECT first_prompt FROM session_history WHERE session_id = ?`
+        )
+        .get('sess-codex-clean')
+      expect(afterTurn1?.first_prompt).toBeNull()
+
+      // Turn 2: real human prompt -> fills first_prompt cleanly
+      recordObservedSessionActivity(db, {
+        sessionId: 'sess-codex-clean',
+        provider: 'openai',
+        project: 'repo:codex-app',
+        userTurnDelta: 1,
+        firstPromptCandidate:
+          '<collaboration_mode>default</collaboration_mode>\nRefactor the billing webhook retry loop',
+        nowMs: now - 3_000
+      })
+      const afterTurn2 = db
+        .query<{ first_prompt: string | null }, [string]>(
+          `SELECT first_prompt FROM session_history WHERE session_id = ?`
+        )
+        .get('sess-codex-clean')
+      expect(afterTurn2?.first_prompt).toBe('Refactor the billing webhook retry loop')
+
+      // Simulate already-backfilled live DB rows with raw boilerplate stored in session_history & extraction_runs
+      db.run(
+        `INSERT INTO session_history (session_id, provider, project, first_prompt, created_at, last_activity_at)
+         VALUES ('sess-legacy-pure', 'openai', 'repo:legacy', ?, ?, ?)`,
+        '# AGENTS.md instructions for /repo/legacy <INSTRUCTIONS> ## Skills truncated...',
+        now - 2_000,
+        now - 2_000
+      )
+      db.run(
+        `INSERT INTO session_history (session_id, provider, project, first_prompt, created_at, last_activity_at)
+         VALUES ('sess-legacy-mixed', 'openai', 'repo:legacy', ?, ?, ?)`,
+        '<user_instructions>internal</user_instructions> Help me migrate schema v4',
+        now - 1_000,
+        now - 1_000
+      )
+      new SqliteExtractionRunStore({ namespace: 'prompt_cleanup_ns', dbPool: pool, clock }).saveRun(
+        {
+          runId: 'run-legacy-boiler',
+          sessionId: 'sess-legacy-pure',
+          transcriptPath: '',
+          timestamp: now - 1_500,
+          recordCount: 0,
+          parseErrorCount: 0,
+          extractedRecordIds: [],
+          duration: 50,
+          skipReason: 'no_records',
+          firstPrompt: '# AGENTS.md instructions for /repo/legacy\n<INSTRUCTIONS>rules</INSTRUCTIONS>'
+        },
+        { provider: 'openai', project: 'repo:legacy' }
+      )
+
+      // Read paths: listSessions, getSessionDetail, getMemoryOverview, listExtractionRuns
+      const listed = listSessions(db, 'prompt_cleanup_ns', { nowMs: now })
+      const byId = new Map(listed.sessions.map(s => [s.sessionId, s]))
+      expect(byId.get('sess-codex-clean')?.firstPrompt).toBe('Refactor the billing webhook retry loop')
+      expect(byId.get('sess-legacy-pure')?.firstPrompt).toBeNull()
+      expect(byId.get('sess-legacy-mixed')?.firstPrompt).toBe('Help me migrate schema v4')
+
+      const legacyDetail = getSessionDetail({
+        db,
+        namespace: 'prompt_cleanup_ns',
+        sessionId: 'sess-legacy-pure',
+        provider: 'openai',
+        nowMs: now
+      })!
+      expect(legacyDetail.session.firstPrompt).toBeNull()
+      expect(legacyDetail.extractionRuns[0]?.firstPrompt).toBeNull()
+
+      const extList = listExtractionRuns(db, 'prompt_cleanup_ns', { nowMs: now })
+      expect(extList.runs[0]?.firstPrompt).toBeNull()
+
+      const overview = getMemoryOverview({
+        db,
+        namespace: 'prompt_cleanup_ns',
+        settings: adapters.settingsStore.loadSettings(),
+        inProgressExtractions: 0,
+        maintenanceRunning: false,
+        nowMs: now
+      })
+      const ovById = new Map(overview.recentSessions.map(s => [s.sessionId, s]))
+      expect(ovById.get('sess-legacy-pure')?.firstPrompt).toBeNull()
+      expect(ovById.get('sess-legacy-mixed')?.firstPrompt).toBe('Help me migrate schema v4')
+      expect(overview.recentExtractions[0]?.firstPrompt).toBeNull()
+    } finally {
+      pool.closeAll()
+    }
+  })
+
+  it('stripTypePrefix, truncateAtWord, and formatReadableMemory produce clean summaries without mid-word cutoffs', () => {
+    expect(stripTypePrefix('discovery: SQLite WAL mode')).toBe('SQLite WAL mode')
+    expect(stripTypePrefix('WARNING: Don\'t force push')).toBe("Don't force push")
+    expect(stripTypePrefix('Procedure : Deploy sidecar')).toBe('Deploy sidecar')
+    expect(stripTypePrefix('error: ECONNREFUSED')).toBe('ECONNREFUSED')
+    expect(stripTypePrefix('command: bun test')).toBe('bun test')
+    expect(stripTypePrefix('Discoveries are cached locally')).toBe('Discoveries are cached locally')
+
+    // Word-boundary truncation never chops mid-word like `run-mcp.s`
+    const trunc = truncateAtWord('Run the local helper script run-mcp.sh before starting tests', 36)
+    expect(trunc).toBe('Run the local helper script…')
+    expect(trunc.length).toBeLessThanOrEqual(36)
+    expect(trunc).not.toContain('run-mcp.s')
+
+    // Exact boundary followed by space keeps the whole word
+    expect(truncateAtWord('hello world again', 12)).toBe('hello world…')
+    // Single unbroken token falls back cleanly within maxChars
+    expect(truncateAtWord('abcdefghijklmnopqrstuvwxyz', 10)).toBe('abcdefghi…')
+    // Long-URL fallback: does NOT collapse "fix <300-char URL>" to "fix…"
+    const longUrlTrunc = truncateAtWord(`fix https://example.com/${'a'.repeat(300)}`, 60)
+    expect(longUrlTrunc.length).toBe(60)
+    expect(longUrlTrunc.startsWith('fix https://example.com/aaaa')).toBe(true)
+    expect(longUrlTrunc.endsWith('…')).toBe(true)
+    // Surrogate-pair safety: never emits an orphan high surrogate
+    const emojiTrunc = truncateAtWord('🚀'.repeat(10), 4)
+    expect(emojiTrunc).toBe('🚀…')
+    expect(emojiTrunc.isWellFormed()).toBe(true)
+
+    const disc: DiscoveryRecord = {
+      id: 'd1',
+      type: 'discovery',
+      what: 'discovery: Use run-mcp.sh to start the stdio bridge',
+      where: 'scripts/run-mcp.sh',
+      evidence: 'Sets required env vars automatically',
+      confidence: 'verified'
+    }
+    const fDisc = formatReadableMemory(disc)
+    expect(fDisc.title).toBe('Use run-mcp.sh to start the stdio bridge')
+    expect(fDisc.details).toBe('Sets required env vars automatically · Where: scripts/run-mcp.sh')
+    expect(fDisc.summary).not.toMatch(/^discovery:/i)
+
+    // Raw errorText starting with "Error:" must NOT be stripped by stripTypePrefix
+    const err: ErrorRecord = {
+      id: 'e1',
+      type: 'error',
+      errorText: 'Error: SQLITE_BUSY under concurrent writes',
+      errorType: 'SQLiteError',
+      cause: 'Missing busy_timeout pragma',
+      resolution: 'Set PRAGMA busy_timeout = 5000',
+      context: { project: 'repo:app' }
+    }
+    const fErr = formatReadableMemory(err)
+    expect(fErr.title).toBe('Error: SQLITE_BUSY under concurrent writes')
+    expect(fErr.details).toBe('Fix: Set PRAGMA busy_timeout = 5000 · Cause: Missing busy_timeout pragma')
+
+    const warn: WarningRecord = {
+      id: 'w1',
+      type: 'warning',
+      avoid: 'Calling async helpers inside db.transaction()',
+      useInstead: 'Use sync in-tx helpers and refresh caches post-commit',
+      reason: 'bun:sqlite transactions cannot await promises',
+      severity: 'critical'
+    }
+    const fWarn = formatReadableMemory(warn)
+    expect(fWarn.title).toBe('Avoid: Calling async helpers inside db.transaction()')
+    expect(fWarn.details).toContain('Use instead: Use sync in-tx helpers')
+    expect(fWarn.details).toContain('Why: bun:sqlite transactions cannot await promises')
+
+    const proc: ProcedureRecord = {
+      id: 'p1',
+      type: 'procedure',
+      name: 'Release sidecar',
+      prerequisites: ['Clean git tree'],
+      steps: ['Run pnpm build', 'Run bun test'],
+      verification: 'GET /health returns 200',
+      context: { project: 'repo:app' }
+    }
+    const fProc = formatReadableMemory(proc)
+    expect(fProc.title).toBe('Release sidecar')
+    expect(fProc.details).toBe('Requires: Clean git tree · 1. Run pnpm build 2. Run bun test · Verify: GET /health returns 200')
+
+    const cmd: CommandRecord = {
+      id: 'c1',
+      type: 'command',
+      command: 'bun test --bail',
+      exitCode: 0,
+      outcome: 'success',
+      resolution: 'Fails fast on first broken assertion',
+      context: { project: 'repo:app', cwd: '/repo', intent: 'Quick smoke test' }
+    }
+    const fCmd = formatReadableMemory(cmd)
+    expect(fCmd.title).toBe('bun test --bail')
+    expect(fCmd.details).toBe('Quick smoke test · Fails fast on first broken assertion')
+
+    // formatMeRecordPayload exposes title & details directly (P1-4)
+    for (const [rec, expected] of [
+      [disc, fDisc],
+      [err, fErr],
+      [warn, fWarn],
+      [proc, fProc],
+      [cmd, fCmd]
+    ] as const) {
+      const payload = formatMeRecordPayload(rec)
+      expect(payload.title).toBe(expected.title)
+      expect(payload.details).toBe(expected.details)
+    }
+  })
+
+  it('returns full clean title/details/snippet in getSessionDetail, clean topHelpful/matches, and SQL-limited recentMemories in overview', async () => {
+    const now = 1_764_000_000_000
+    const { pool, adapters, db } = createHarness('readable_overview_ns', now)
+
+    try {
+      const longWhat =
+        'The MCP sidecar launcher script packages/proxy-server/scripts/run-mcp.sh configures the Unix socket path, internal secret header, and embedding fallback automatically so desktop clients can connect cleanly'
+      await adapters.store.insert({
+        id: 'mem-long',
+        type: 'discovery',
+        scope: 'project',
+        project: 'repo:alpha',
+        what: longWhat,
+        where: 'scripts/run-mcp.sh',
+        evidence: 'Verified across Claude Code and Codex',
+        confidence: 'verified',
+        sourceSessionId: 'sess-src-1',
+        timestamp: now - 1_000,
+        retrievalCount: 10,
+        usageCount: 9,
+        embedding: unitBasis(1)
+      })
+
+      // Insert 9 more active memories (total 10 active) + 1 deprecated (newest timestamp!)
+      for (let i = 1; i <= 9; i += 1) {
+        await adapters.store.insert({
+          id: `mem-recent-${i}`,
+          type: 'discovery',
+          scope: 'project',
+          project: 'repo:alpha',
+          what: `Recent learning #${i}`,
+          where: `src/file-${i}.ts`,
+          evidence: `Evidence #${i}`,
+          confidence: 'verified',
+          sourceSessionId: i % 2 === 0 ? `sess-src-${i}` : undefined,
+          timestamp: now - (i + 1) * 1_000,
+          retrievalCount: 2,
+          usageCount: 1,
+          embedding: unitBasis(i + 2)
+        })
+      }
+      await adapters.store.insert({
+        id: 'mem-deprecated-newest',
+        type: 'discovery',
+        scope: 'project',
+        project: 'repo:alpha',
+        what: 'Deprecated item must not appear in recentMemories',
+        where: 'old.ts',
+        evidence: 'stale',
+        confidence: 'tentative',
+        deprecated: true,
+        timestamp: now,
+        embedding: unitBasis(15)
+      })
+
+      // Record injection event with polluted legacy snippet prefixes (both live & deleted memories)
+      recordSessionInjectionEvent(db, {
+        sessionId: 'sess-detail-clean',
+        provider: 'anthropic',
+        compactionEpoch: 0,
+        project: 'repo:alpha',
+        kind: 'prompt',
+        status: 'injected',
+        pipeline: 'stage2-rerank',
+        triggerPreview: 'How does run-mcp.sh work?',
+        injectedCount: 2,
+        contextChars: 300,
+        totalMs: 90,
+        matches: [
+          {
+            id: 'mem-long',
+            type: 'discovery',
+            snippet: `discovery: ${longWhat}`
+          },
+          {
+            id: 'mem-deleted',
+            type: 'warning',
+            snippet: 'warning: Never commit credentials or raw tokens to git history'
+          }
+        ],
+        nowMs: now - 500
+      })
+
+      // Simulate an already-stored pre-upgrade truncated verdict snippet with `discovery:` prefix
+      db.run(
+        `UPDATE session_memory_verdicts SET snippet = ? WHERE session_id = 'sess-detail-clean' AND memory_id = 'mem-long'`,
+        'discovery: The MCP sidecar launcher script packages/proxy-server/scripts/run-mcp.s'
+      )
+
+      const detail = getSessionDetail({
+        db,
+        namespace: 'readable_overview_ns',
+        sessionId: 'sess-detail-clean',
+        provider: 'anthropic',
+        nowMs: now
+      })!
+      const liveItem = detail.injectedMemories.find(m => m.memoryId === 'mem-long')!
+      const deletedItem = detail.injectedMemories.find(m => m.memoryId === 'mem-deleted')!
+
+      // Live memory gets FULL clean title, details, and snippet (not cut off at `run-mcp.s`!)
+      expect(liveItem.exists).toBe(true)
+      expect(liveItem.title).toBe(longWhat)
+      expect(liveItem.details).toBe('Verified across Claude Code and Codex · Where: scripts/run-mcp.sh')
+      expect(liveItem.snippet).toContain('connect cleanly')
+      expect(liveItem.snippet).not.toMatch(/^discovery:/i)
+
+      // Deleted memory cleans leading type prefix cleanly
+      expect(deletedItem.exists).toBe(false)
+      expect(deletedItem.title).toBe('Never commit credentials or raw tokens to git history')
+      expect(deletedItem.details).toBeNull()
+      expect(deletedItem.snippet).toBe('Never commit credentials or raw tokens to git history')
+
+      // Timeline match snippet is cleaned and word-boundary truncated (<= 160 chars, ends with …)
+      const matchLong = detail.injectionEvents[0]!.matches.find(m => m.id === 'mem-long')!
+      expect(matchLong.snippet).not.toMatch(/^discovery:/i)
+      expect(matchLong.snippet.length).toBeLessThanOrEqual(160)
+      expect(matchLong.snippet.endsWith('…')).toBe(true)
+      expect(matchLong.snippet).not.toMatch(/run-mcp\.s$/)
+
+      // Overview: topHelpful summary is word-boundary truncated & clean; recentMemories returns newest 8 active
+      const overview = getMemoryOverview({
+        db,
+        namespace: 'readable_overview_ns',
+        settings: adapters.settingsStore.loadSettings(),
+        inProgressExtractions: 0,
+        maintenanceRunning: false,
+        nowMs: now
+      })
+      expect(overview.topHelpful[0]!.id).toBe('mem-long')
+      expect(overview.topHelpful[0]!.summary.length).toBeLessThanOrEqual(160)
+      expect(overview.topHelpful[0]!.summary.endsWith('…')).toBe(true)
+      expect(overview.topHelpful[0]!.summary).not.toMatch(/^discovery:/i)
+
+      expect(overview.recentMemories).toHaveLength(8)
+      expect(overview.recentMemories.map(m => m.id)).toEqual([
+        'mem-long',
+        'mem-recent-1',
+        'mem-recent-2',
+        'mem-recent-3',
+        'mem-recent-4',
+        'mem-recent-5',
+        'mem-recent-6',
+        'mem-recent-7'
+      ])
+      expect(overview.recentMemories.some(m => m.id === 'mem-deprecated-newest')).toBe(false)
+      expect(overview.recentMemories[0]).toEqual({
+        id: 'mem-long',
+        type: 'discovery',
+        scope: 'project',
+        project: 'repo:alpha',
+        title: longWhat,
+        details: 'Verified across Claude Code and Codex · Where: scripts/run-mcp.sh',
+        summary: `${longWhat} — Verified across Claude Code and Codex · Where: scripts/run-mcp.sh`,
+        timestamp: now - 1_000,
+        sourceSessionId: 'sess-src-1',
+        retrievalCount: 10,
+        usageCount: 9,
+        usageRatio: 0.9
+      })
+    } finally {
+      pool.closeAll()
+    }
+  })
+
+  it('filters sessions in SQL with hasActivity (injection_event_count, unique_injected_count, or extracted_count)', () => {
+    const now = 1_764_000_000_000
+    const { pool, adapters, db } = createHarness('has_activity_ns', now)
+
+    try {
+      // 1. Session with injection event
+      recordSessionInjectionEvent(db, {
+        sessionId: 'sess-inj',
+        provider: 'anthropic',
+        compactionEpoch: 0,
+        project: 'repo:a',
+        kind: 'prompt',
+        status: 'injected',
+        pipeline: 'legacy',
+        triggerPreview: 'Prompt with injection',
+        injectedCount: 1,
+        contextChars: 100,
+        totalMs: 40,
+        matches: [{ id: 'm1', type: 'discovery', snippet: 'fact' }],
+        nowMs: now - 4_000
+      })
+
+      // 2. Session with only unique_injected_count > 0 (e.g. backfilled verdicts without event log)
+      db.run(
+        `INSERT INTO session_history (
+          session_id, provider, project, first_prompt, created_at, last_activity_at,
+          injection_event_count, unique_injected_count, extracted_count
+        ) VALUES ('sess-uniq-only', 'openai', 'repo:a', 'Backfilled chat', ?, ?, 0, 2, 0)`,
+        now - 3_000,
+        now - 3_000
+      )
+
+      // 3. Session with only extracted_count > 0
+      recordExtractionInSessionHistory(db, {
+        sessionId: 'sess-ext-only',
+        provider: 'anthropic',
+        project: 'repo:a',
+        extractedCountDelta: 2,
+        timestamp: now - 2_000,
+        succeeded: true,
+        firstPrompt: 'Session that learned facts'
+      })
+
+      // 4. Zero-activity throwaway session (no injections, no extractions)
+      recordObservedSessionActivity(db, {
+        sessionId: 'sess-empty',
+        provider: 'openai',
+        project: 'repo:a',
+        userTurnDelta: 1,
+        firstPromptCandidate: 'Just saying hi',
+        nowMs: now - 1_000
+      })
+
+      const all = listSessions(db, 'has_activity_ns', { nowMs: now })
+      expect(all.total).toBe(4)
+
+      const activeOnly = listSessions(db, 'has_activity_ns', { hasActivity: true, nowMs: now })
+      expect(activeOnly.total).toBe(3)
+      expect(activeOnly.sessions.map(s => s.sessionId)).toEqual([
+        'sess-ext-only',
+        'sess-uniq-only',
+        'sess-inj'
+      ])
+
+      const emptyOnly = listSessions(db, 'has_activity_ns', { hasActivity: false, nowMs: now })
+      expect(emptyOnly.total).toBe(1)
+      expect(emptyOnly.sessions.map(s => s.sessionId)).toEqual(['sess-empty'])
+
+      // Overview exposes recentActiveSessions (activity-filtered in SQL) alongside recentSessions
+      const ov = getMemoryOverview({
+        db,
+        namespace: 'has_activity_ns',
+        settings: adapters.settingsStore.loadSettings(),
+        inProgressExtractions: 0,
+        maintenanceRunning: false,
+        nowMs: now
+      })
+      expect(ov.kpis.sessionsInWindow).toBe(4)
+      expect(ov.kpis.helpedSessionsInWindow).toBe(3)
+      expect(ov.recentSessions.map(s => s.sessionId)).toEqual([
+        'sess-empty',
+        'sess-ext-only',
+        'sess-uniq-only',
+        'sess-inj'
+      ])
+      expect(ov.recentActiveSessions.map(s => s.sessionId)).toEqual([
+        'sess-ext-only',
+        'sess-uniq-only',
+        'sess-inj'
+      ])
+    } finally {
+      pool.closeAll()
+    }
   })
 })

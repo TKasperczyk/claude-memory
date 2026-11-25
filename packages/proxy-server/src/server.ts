@@ -505,6 +505,7 @@ export function createSidecarServer(
       url,
       namespace,
       openRouterApiKey: resolvedKeys.callTimeKey,
+      serverHasOpenRouterKey: Boolean(config.openRouterApiKey?.trim()),
       dbPool,
       vectorCache,
       baseEmbedder,

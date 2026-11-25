@@ -2,8 +2,11 @@ import type { Database } from 'bun:sqlite'
 import { isPlainObject, type ExtractionRun } from '@claude-memory/core'
 import {
   computeExtractionRunDenormColumns,
+  extractHumanPromptPreview,
   normalizeProvider,
-  sanitizePreviewText
+  sanitizePreviewText,
+  stripTypePrefix,
+  truncateAtWord
 } from '../analytics/helpers.js'
 import {
   prepareUpsertSessionMemoryVerdict,
@@ -102,7 +105,7 @@ export function backfillV4FromV3(db: Database): void {
       if (obj.type === 'user' && typeof obj.text === 'string' && obj.text.trim()) {
         userTurnCount += 1
         if (!firstPrompt) {
-          firstPrompt = sanitizePreviewText(obj.text, 240) || null
+          firstPrompt = extractHumanPromptPreview(obj.text, 240) || null
         }
       }
     }
@@ -120,7 +123,7 @@ export function backfillV4FromV3(db: Database): void {
       const entry = item as Record<string, unknown>
       const memId = typeof entry.id === 'string' ? entry.id.trim() : ''
       if (!memId) continue
-      const promptCandidate = sanitizePreviewText(
+      const promptCandidate = extractHumanPromptPreview(
         typeof entry.prompt === 'string' ? entry.prompt : null,
         240
       ) || null
@@ -130,8 +133,10 @@ export function backfillV4FromV3(db: Database): void {
       // and risk a duplicate +1 on manual click.
       if (ratedIds.has(memId)) continue
 
-      const snippet = sanitizePreviewText(
-        typeof entry.snippet === 'string' ? entry.snippet : '',
+      const snippet = truncateAtWord(
+        stripTypePrefix(
+          sanitizePreviewText(typeof entry.snippet === 'string' ? entry.snippet : '', 1000)
+        ),
         240
       )
       const memType = typeof entry.type === 'string' && entry.type.trim() ? entry.type.trim() : null
@@ -257,7 +262,10 @@ export function backfillV4FromV3(db: Database): void {
       const cleanMemId = memId.trim()
       if (!cleanMemId || ratedIds?.has(cleanMemId)) continue
       const meta = memMetaLookup.get(cleanMemId)
-      const snippet = sanitizePreviewText(meta?.exact_text ?? '', 240)
+      const snippet = truncateAtWord(
+        stripTypePrefix(sanitizePreviewText(meta?.exact_text ?? '', 1000)),
+        240
+      )
       upsertVerdict({
         sessionId: row.session_id,
         provider,
@@ -313,7 +321,7 @@ export function backfillV4FromV3(db: Database): void {
       const parsed = JSON.parse(row.payload_json) as unknown
       if (isPlainObject(parsed)) {
         const runObj = parsed as Partial<ExtractionRun>
-        fp = sanitizePreviewText(
+        fp = extractHumanPromptPreview(
           typeof runObj.firstPrompt === 'string' ? runObj.firstPrompt : null,
           240
         ) || null
@@ -362,7 +370,7 @@ export function backfillV4FromV3(db: Database): void {
      SET extraction_run_count = MAX(extraction_run_count, ?),
          extracted_count = MAX(extracted_count, ?),
          last_extracted_at = MAX(COALESCE(last_extracted_at, 0), ?),
-         first_prompt = COALESCE(first_prompt, ?),
+         first_prompt = COALESCE(NULLIF(first_prompt, ''), ?),
          project = COALESCE(project, ?)
      WHERE session_id = ? AND provider = ?`
   )

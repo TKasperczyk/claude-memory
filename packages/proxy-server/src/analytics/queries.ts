@@ -4,8 +4,6 @@ import {
   GLOBAL_STATS_PROJECT_LABEL,
   collectExtractionWarnings,
   emptyMaintenanceRunSummary,
-  formatRecordSnippet,
-  getRecordSummary,
   getRunStatus,
   isPlainObject,
   startOfDayUtc,
@@ -16,6 +14,7 @@ import {
   type MaintenanceRun,
   type MaintenanceRunSummary,
   type MaintenanceTrigger,
+  type MemoryRecord,
   type RecordScope,
   type RecordType
 } from '@claude-memory/core'
@@ -36,8 +35,10 @@ import type { PersistedNamespaceSettings } from '../sqlite-settings.js'
 import {
   clientToProvider,
   computeEffectiveVerdict,
+  extractHumanPromptPreview,
   finiteOrNull,
   formatMeRecordPayload,
+  formatReadableMemory,
   normalizeInjectionStatus,
   normalizeNullableProvider,
   normalizeNullableScope,
@@ -46,7 +47,9 @@ import {
   normalizeProvider,
   normalizeRecordType,
   providerToClient,
-  sanitizePreviewText
+  sanitizePreviewText,
+  stripTypePrefix,
+  truncateAtWord
 } from './helpers.js'
 import type {
   ExtractionRunDetailItem,
@@ -69,6 +72,7 @@ import type {
   OverviewHealth,
   OverviewTimeseriesPoint,
   OverviewTopHelpfulItem,
+  RecentMemoryItem,
   SessionDetailResponse,
   SessionExtractedRecordItem,
   SessionInjectedMemoryItem,
@@ -82,6 +86,7 @@ const DEFAULT_OVERVIEW_DAYS = 30
 const MIN_OVERVIEW_DAYS = 7
 const MAX_OVERVIEW_DAYS = 90
 const DEFAULT_TOP_HELPFUL_LIMIT = 6
+const DEFAULT_RECENT_MEMORIES_LIMIT = 8
 const DEFAULT_SESSION_EVENTS_LIMIT = 200
 const DEFAULT_SESSION_RUNS_LIMIT = 50
 
@@ -98,6 +103,9 @@ const ACTIVE_SESSION_EXISTS_SQL = `EXISTS (
     AND a.provider = h.provider
     AND NOT (a.pruned_at IS NOT NULL AND a.events_json = '[]')
 )`
+
+const SESSION_HAS_ACTIVITY_SQL =
+  '(h.injection_event_count > 0 OR h.unique_injected_count > 0 OR h.extracted_count > 0)'
 
 const SESSION_HISTORY_SELECT_SQL = `
   h.session_id, h.provider, h.project, h.cwd, h.first_prompt,
@@ -287,7 +295,7 @@ function parseExtractionRunRow(
       normalizedRun.skipReason === 'too_short' || normalizedRun.skipReason === 'no_records'
         ? normalizedRun.skipReason
         : null,
-    firstPrompt: sanitizePreviewText(normalizedRun.firstPrompt, 240) || null,
+    firstPrompt: extractHumanPromptPreview(normalizedRun.firstPrompt, 240) || null,
     error: normalizedRun.error ?? null,
     tokenUsage
   }
@@ -588,7 +596,7 @@ function mapSessionHistoryRow(row: RawSessionHistoryRow): SessionSummaryItem {
     client: providerToClient(provider) ?? 'claude-code',
     project: normalizeNullableText(row.project),
     cwd: normalizeNullableText(row.cwd),
-    firstPrompt: normalizeNullableText(row.first_prompt),
+    firstPrompt: extractHumanPromptPreview(row.first_prompt, 240) || null,
     createdAt: row.created_at,
     lastActivityAt: row.last_activity_at,
     isActive: row.is_active !== 0,
@@ -649,6 +657,12 @@ export function listSessions(
     const cutoff = clampSafeInt(now - options.days * DAY_MS, 0)
     clauses.push('h.last_activity_at >= ?')
     params.push(cutoff)
+  }
+
+  if (options.hasActivity === true) {
+    clauses.push(SESSION_HAS_ACTIVITY_SQL)
+  } else if (options.hasActivity === false) {
+    clauses.push(`NOT ${SESSION_HAS_ACTIVITY_SQL}`)
   }
 
   if (options.hasInjections === true) {
@@ -767,7 +781,10 @@ export function listSessions(
   }
 }
 
-function parseMatchesJson(raw: string): SessionInjectionMatchItem[] {
+function parseMatchesJson(
+  raw: string,
+  hydratedById?: ReadonlyMap<string, MemoryRecord>
+): SessionInjectionMatchItem[] {
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
@@ -784,10 +801,15 @@ function parseMatchesJson(raw: string): SessionInjectionMatchItem[] {
     const similarity = finiteOrNull(entry.similarity)
     const score = finiteOrNull(entry.score)
     const keywordMatch = typeof entry.keywordMatch === 'boolean' ? entry.keywordMatch : undefined
+    const hydrated = hydratedById?.get(id)
+    const rawSnippet = typeof entry.snippet === 'string' ? entry.snippet : ''
+    const snippet = hydrated
+      ? truncateAtWord(formatReadableMemory(hydrated).summary, 160) || id
+      : truncateAtWord(stripTypePrefix(rawSnippet), 160) || id
     items.push({
       id,
       type: normalizeRecordType(typeof entry.type === 'string' ? entry.type : null),
-      snippet: typeof entry.snippet === 'string' ? entry.snippet : id,
+      snippet,
       ...(similarity !== null ? { similarity } : {}),
       ...(keywordMatch !== undefined ? { keywordMatch } : {}),
       ...(score !== null ? { score } : {})
@@ -848,67 +870,7 @@ export function getSessionDetail(params: GetSessionDetailParams): SessionDetailR
     bySource[row.source] = inp + out
   }
 
-  // 2. Injection timeline events: fetch newest (maxEvents + 1) DESC, then reverse to chronological ASC
-  const eventRows = db
-    .query<
-      {
-        id: number
-        compaction_epoch: number
-        kind: string
-        status: string
-        pipeline: string
-        trigger_preview: string
-        abstain_reason: string | null
-        stage1_candidates: number
-        bm25_hits: number
-        vector_hits: number
-        suppressed_count: number
-        reranker_called: number
-        reranker_abstained: number
-        injected_count: number
-        context_chars: number
-        total_ms: number
-        matches_json: string
-        created_at: number
-      },
-      [string, string, number]
-    >(
-      `SELECT
-        id, compaction_epoch, kind, status, pipeline, trigger_preview, abstain_reason,
-        stage1_candidates, bm25_hits, vector_hits, suppressed_count,
-        reranker_called, reranker_abstained, injected_count, context_chars,
-        total_ms, matches_json, created_at
-       FROM session_injection_events
-       WHERE session_id = ? AND provider = ?
-       ORDER BY created_at DESC, id DESC
-       LIMIT ?`
-    )
-    .all(sessionId, provider, maxEvents + 1)
-
-  const eventsTruncated = eventRows.length > maxEvents
-  const trimmedEventRows = (eventsTruncated ? eventRows.slice(0, maxEvents) : eventRows).reverse()
-  const injectionEvents: SessionInjectionEventItem[] = trimmedEventRows.map(ev => ({
-    id: ev.id,
-    timestamp: ev.created_at,
-    compactionEpoch: ev.compaction_epoch,
-    kind: ev.kind === 'failure' ? 'failure' : 'prompt',
-    status: normalizeInjectionStatus(ev.status),
-    pipeline: ev.pipeline,
-    triggerPreview: ev.trigger_preview,
-    abstainReason: ev.abstain_reason ?? null,
-    stage1Candidates: ev.stage1_candidates,
-    bm25Hits: ev.bm25_hits,
-    vectorHits: ev.vector_hits,
-    suppressedCount: ev.suppressed_count,
-    rerankerCalled: ev.reranker_called !== 0,
-    rerankerAbstained: ev.reranker_abstained !== 0,
-    injectedCount: ev.injected_count,
-    contextChars: ev.context_chars,
-    totalMs: ev.total_ms,
-    matches: parseMatchesJson(ev.matches_json)
-  }))
-
-  // 3. Injected memories + auto/user verdicts joined with live memories
+  // 2. Injected memories + auto/user verdicts joined with live memories
   const verdictRows = db
     .query<
       {
@@ -951,18 +913,43 @@ export function getSessionDetail(params: GetSessionDetailParams): SessionDetailR
     )
     .all(sessionId, provider)
 
+  const existingMemoryIds = verdictRows
+    .filter(row => row.m_id !== null)
+    .map(row => row.memory_id)
+  const hydratedInjectedById = new Map<string, MemoryRecord>(
+    loadMemoryRecordsByIds(db, existingMemoryIds, nowMs).map(rec => [rec.id, rec])
+  )
+
   const injectedMemories: SessionInjectedMemoryItem[] = verdictRows.map(row => {
     const autoVerdict = normalizeNullableVerdict(row.auto_verdict)
     const userVerdict = normalizeNullableVerdict(row.user_verdict)
     const exists = row.m_id !== null
     const retrievalCount = row.m_retrieval_count ?? 0
     const usageCount = row.m_usage_count ?? 0
+    const hydratedRecord = exists ? hydratedInjectedById.get(row.memory_id) : undefined
+    let title: string
+    let details: string | null
+    let snippet: string
+    if (hydratedRecord) {
+      const formatted = formatReadableMemory(hydratedRecord)
+      title = formatted.title
+      details = formatted.details
+      snippet = formatted.summary
+    } else {
+      const fallbackRaw = row.snippet || sanitizePreviewText(row.m_exact_text, 240) || row.memory_id
+      const cleaned = stripTypePrefix(fallbackRaw) || row.memory_id
+      title = cleaned
+      details = null
+      snippet = cleaned
+    }
     return {
       memoryId: row.memory_id,
       type: normalizeRecordType(row.m_type ?? row.memory_type),
       scope: normalizeNullableScope(row.m_scope),
       project: normalizeNullableText(row.m_project),
-      snippet: row.snippet || sanitizePreviewText(row.m_exact_text, 240) || row.memory_id,
+      title,
+      details,
+      snippet,
       exists,
       deprecated: exists ? (row.m_deprecated ?? 0) !== 0 : false,
       firstInjectedAt: row.first_injected_at,
@@ -984,6 +971,72 @@ export function getSessionDetail(params: GetSessionDetailParams): SessionDetailR
             usageRatio: retrievalCount > 0 ? usageCount / retrievalCount : 0
           }
         : null
+    }
+  })
+
+  // 3. Injection timeline events: fetch newest (maxEvents + 1) DESC, then reverse to chronological ASC
+  const eventRows = db
+    .query<
+      {
+        id: number
+        compaction_epoch: number
+        kind: string
+        status: string
+        pipeline: string
+        trigger_preview: string
+        abstain_reason: string | null
+        stage1_candidates: number
+        bm25_hits: number
+        vector_hits: number
+        suppressed_count: number
+        reranker_called: number
+        reranker_abstained: number
+        injected_count: number
+        context_chars: number
+        total_ms: number
+        matches_json: string
+        created_at: number
+      },
+      [string, string, number]
+    >(
+      `SELECT
+        id, compaction_epoch, kind, status, pipeline, trigger_preview, abstain_reason,
+        stage1_candidates, bm25_hits, vector_hits, suppressed_count,
+        reranker_called, reranker_abstained, injected_count, context_chars,
+        total_ms, matches_json, created_at
+       FROM session_injection_events
+       WHERE session_id = ? AND provider = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?`
+    )
+    .all(sessionId, provider, maxEvents + 1)
+
+  const eventsTruncated = eventRows.length > maxEvents
+  const trimmedEventRows = (eventsTruncated ? eventRows.slice(0, maxEvents) : eventRows).reverse()
+  const injectionEvents: SessionInjectionEventItem[] = trimmedEventRows.map(ev => {
+    const kind = ev.kind === 'failure' ? 'failure' : 'prompt'
+    return {
+      id: ev.id,
+      timestamp: ev.created_at,
+      compactionEpoch: ev.compaction_epoch,
+      kind,
+      status: normalizeInjectionStatus(ev.status),
+      pipeline: ev.pipeline,
+      triggerPreview:
+        kind === 'failure'
+          ? ev.trigger_preview
+          : extractHumanPromptPreview(ev.trigger_preview, 300),
+      abstainReason: ev.abstain_reason ?? null,
+      stage1Candidates: ev.stage1_candidates,
+      bm25Hits: ev.bm25_hits,
+      vectorHits: ev.vector_hits,
+      suppressedCount: ev.suppressed_count,
+      rerankerCalled: ev.reranker_called !== 0,
+      rerankerAbstained: ev.reranker_abstained !== 0,
+      injectedCount: ev.injected_count,
+      contextChars: ev.context_chars,
+      totalMs: ev.total_ms,
+      matches: parseMatchesJson(ev.matches_json, hydratedInjectedById)
     }
   })
 
@@ -1158,25 +1211,28 @@ function queryOverviewSessionKpis(db: Database, windowStart: number) {
       {
         total_sessions: number
         sessions_in_window: number | null
+        helped_sessions_in_window: number | null
         active_sessions: number | null
         cc_sessions_in_window: number | null
         codex_sessions_in_window: number | null
       },
-      [number, number, number]
+      [number, number, number, number]
     >(
       `SELECT
         COUNT(*) AS total_sessions,
         SUM(CASE WHEN h.last_activity_at >= ? THEN 1 ELSE 0 END) AS sessions_in_window,
+        SUM(CASE WHEN h.last_activity_at >= ? AND ${SESSION_HAS_ACTIVITY_SQL} THEN 1 ELSE 0 END) AS helped_sessions_in_window,
         SUM(CASE WHEN ${ACTIVE_SESSION_EXISTS_SQL} THEN 1 ELSE 0 END) AS active_sessions,
         SUM(CASE WHEN h.last_activity_at >= ? AND h.provider = 'anthropic' THEN 1 ELSE 0 END) AS cc_sessions_in_window,
         SUM(CASE WHEN h.last_activity_at >= ? AND h.provider = 'openai' THEN 1 ELSE 0 END) AS codex_sessions_in_window
        FROM session_history h`
     )
-    .get(windowStart, windowStart, windowStart)
+    .get(windowStart, windowStart, windowStart, windowStart)
 
   return {
     totalSessions: row?.total_sessions ?? 0,
     sessionsInWindow: row?.sessions_in_window ?? 0,
+    helpedSessionsInWindow: row?.helped_sessions_in_window ?? 0,
     activeSessions: row?.active_sessions ?? 0,
     claudeCodeSessions: row?.cc_sessions_in_window ?? 0,
     codexSessions: row?.codex_sessions_in_window ?? 0
@@ -1560,8 +1616,8 @@ function queryOverviewTopHelpful(
   for (const row of rows) {
     const hydrated = hydrateMemoryRowFromDb(row, now)
     if (!hydrated) continue
-    const rawSummary = getRecordSummary(hydrated) || formatRecordSnippet(hydrated) || hydrated.id
-    const summary = sanitizePreviewText(rawSummary, 160) || hydrated.id
+    const formatted = formatReadableMemory(hydrated)
+    const summary = truncateAtWord(formatted.title, 160) || hydrated.id
     const retrievalCount = hydrated.retrievalCount ?? row.retrieval_count
     const usageCount = hydrated.usageCount ?? row.usage_count
     topHelpful.push({
@@ -1579,11 +1635,57 @@ function queryOverviewTopHelpful(
   return topHelpful
 }
 
-function queryRecentSessions(db: Database, limit: number): SessionSummaryItem[] {
+function queryOverviewRecentMemories(
+  db: Database,
+  limit: number,
+  now: number
+): RecentMemoryItem[] {
+  const rows = db
+    .query<StoredMemoryRow, [number]>(
+      `SELECT ${BASE_SELECT_SQL}
+       FROM memories
+       WHERE deprecated = 0
+       ORDER BY timestamp DESC, id ASC
+       LIMIT ?`
+    )
+    .all(limit)
+
+  const recentMemories: RecentMemoryItem[] = []
+  for (const row of rows) {
+    const hydrated = hydrateMemoryRowFromDb(row, now)
+    if (!hydrated) continue
+    const formatted = formatReadableMemory(hydrated)
+    const retrievalCount = hydrated.retrievalCount ?? row.retrieval_count
+    const usageCount = hydrated.usageCount ?? row.usage_count
+    recentMemories.push({
+      id: hydrated.id,
+      type: hydrated.type,
+      scope: hydrated.scope ?? 'project',
+      project: normalizeNullableText(hydrated.project),
+      title: formatted.title,
+      details: formatted.details,
+      summary: formatted.summary,
+      timestamp: hydrated.timestamp ?? row.timestamp,
+      sourceSessionId: normalizeNullableText(hydrated.sourceSessionId ?? row.source_session_id),
+      retrievalCount,
+      usageCount,
+      usageRatio: retrievalCount > 0 ? usageCount / retrievalCount : 0
+    })
+  }
+  return recentMemories
+}
+
+function queryRecentSessions(
+  db: Database,
+  limit: number,
+  options: { onlyWithActivity?: boolean } = {}
+): SessionSummaryItem[] {
+  const whereSql = options.onlyWithActivity ? `WHERE ${SESSION_HAS_ACTIVITY_SQL}` : ''
   return db
     .query<RawSessionHistoryRow, [number]>(
       `SELECT ${SESSION_HISTORY_SELECT_SQL}
        FROM session_history h
+       ${whereSql}
        ORDER BY h.last_activity_at DESC, h.session_id ASC
        LIMIT ?`
     )
@@ -1698,7 +1800,9 @@ export function getMemoryOverview(params: GetMemoryOverviewParams): MemoryOvervi
   const tokens = queryOverviewTokenKpis(db, windowStart)
   const timeseries = buildOverviewTimeseries(db, windowStart, days)
   const topHelpful = queryOverviewTopHelpful(db, topHelpfulLimit, now)
+  const recentMemories = queryOverviewRecentMemories(db, DEFAULT_RECENT_MEMORIES_LIMIT, now)
   const recentSessions = queryRecentSessions(db, 5)
+  const recentActiveSessions = queryRecentSessions(db, 5, { onlyWithActivity: true })
   const { recentExtractions, lastMaintenance, health } = queryOverviewHealthAndActivity(
     db,
     settings,
@@ -1718,6 +1822,7 @@ export function getMemoryOverview(params: GetMemoryOverviewParams): MemoryOvervi
       memoriesAddedInWindow: pool.memoriesAddedInWindow,
       totalSessions: sessions.totalSessions,
       sessionsInWindow: sessions.sessionsInWindow,
+      helpedSessionsInWindow: sessions.helpedSessionsInWindow,
       activeSessions: sessions.activeSessions,
       injectionsInWindow: injections.injectionsInWindow,
       memoriesInjectedInWindow: injections.memoriesInjectedInWindow,
@@ -1751,7 +1856,9 @@ export function getMemoryOverview(params: GetMemoryOverviewParams): MemoryOvervi
     },
     timeseries,
     topHelpful,
+    recentMemories,
     recentSessions,
+    recentActiveSessions,
     recentExtractions,
     lastMaintenance,
     health

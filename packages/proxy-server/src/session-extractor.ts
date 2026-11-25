@@ -28,6 +28,7 @@ import {
 } from './session-wire-mapper.js'
 import {
   applyAutoSessionVerdicts,
+  extractHumanPromptPreview,
   recordExtractionInSessionHistory,
   upsertDailyStatsSnapshot
 } from './sqlite-analytics.js'
@@ -471,7 +472,15 @@ export async function extractSessionDelta(
     })
   }
 
-  const firstPrompt = transcript.messages.find(m => m.role === 'user' && m.text.trim())?.text.trim()
+  let firstPrompt: string | undefined
+  for (const m of transcript.messages) {
+    if (m.role !== 'user' || !m.text.trim()) continue
+    const clean = extractHumanPromptPreview(m.text, 240)
+    if (clean) {
+      firstPrompt = clean
+      break
+    }
+  }
   const extractedRecords = buildExtractionRecordSummaries(augmented, recordOutcomes)
 
   const runRecord: ExtractionRun = {

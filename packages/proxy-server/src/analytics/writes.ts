@@ -2,11 +2,14 @@ import type { Database } from 'bun:sqlite'
 import { clampSafeInt, clampSafeNonNegativeInt } from '../sqlite-bm25.js'
 import type { WireProvider } from '../wire-types.js'
 import {
+  extractHumanPromptPreview,
   finiteOrNull,
   normalizeInjectionStatus,
   normalizeNullableText,
   normalizeRecordType,
-  sanitizePreviewText
+  sanitizePreviewText,
+  stripTypePrefix,
+  truncateAtWord
 } from './helpers.js'
 import type {
   RecordCompactionSessionHistoryParams,
@@ -31,7 +34,7 @@ INSERT INTO session_history (
 ON CONFLICT(session_id, provider) DO UPDATE SET
   project = COALESCE(excluded.project, session_history.project),
   cwd = COALESCE(excluded.cwd, session_history.cwd),
-  first_prompt = COALESCE(session_history.first_prompt, excluded.first_prompt),
+  first_prompt = COALESCE(NULLIF(session_history.first_prompt, ''), excluded.first_prompt),
   created_at = CASE
     WHEN session_history.created_at > 0 AND excluded.created_at > 0
       THEN MIN(session_history.created_at, excluded.created_at)
@@ -272,13 +275,16 @@ export function recordObservedSessionActivity(
   params: RecordObservedSessionActivityParams
 ): void {
   if (!params.sessionId) return
+  const firstPrompt = params.firstPrompt !== undefined
+    ? normalizeNullableText(params.firstPrompt)
+    : (extractHumanPromptPreview(params.firstPromptCandidate, 240) || null)
   upsertSessionHistory(
     db,
     { sessionId: params.sessionId, provider: params.provider },
     {
       project: params.project,
       cwd: params.cwd,
-      firstPrompt: sanitizePreviewText(params.firstPromptCandidate, 240) || null,
+      firstPrompt,
       activityAt: params.nowMs,
       bumpLastActivity: true
     },
@@ -330,10 +336,21 @@ export function recordSessionInjectionEvent(
   const kind = params.kind === 'failure' ? 'failure' : 'prompt'
   const status = normalizeInjectionStatus(params.status)
   const pipeline = (params.pipeline && params.pipeline.trim()) || 'short-circuit'
-  const triggerPreview = sanitizePreviewText(params.triggerPreview, 300)
-  const firstPrompt = kind === 'prompt'
-    ? (sanitizePreviewText(params.firstPromptCandidate ?? params.triggerPreview, 240) || null)
-    : null
+  let triggerPreview: string
+  let firstPrompt: string | null = null
+  if (kind === 'prompt') {
+    const rawTrigger = params.triggerPreview
+    const rawFirst = params.firstPromptCandidate
+    if (rawFirst === undefined || rawFirst === rawTrigger) {
+      triggerPreview = extractHumanPromptPreview(rawFirst ?? rawTrigger, 300)
+      firstPrompt = truncateAtWord(triggerPreview, 240) || null
+    } else {
+      triggerPreview = extractHumanPromptPreview(rawTrigger, 300)
+      firstPrompt = extractHumanPromptPreview(rawFirst, 240) || null
+    }
+  } else {
+    triggerPreview = sanitizePreviewText(params.triggerPreview, 300)
+  }
   const abstainReason = normalizeNullableText(params.abstainReason ?? params.telemetry?.abstainReason)
   const tel = params.telemetry
   const stage1Candidates = clampSafeNonNegativeInt(params.stage1Candidates ?? tel?.stage1CandidateCount ?? 0, 0)
@@ -364,8 +381,14 @@ export function recordSessionInjectionEvent(
       if (!id || seenIds.has(id)) continue
       seenIds.add(id)
       const type = normalizeRecordType(m.type)
-      const matchSnippet = sanitizePreviewText(m.snippet ?? m.verdictSnippet, 160) || id
-      const verdictSnippet = sanitizePreviewText(m.verdictSnippet ?? m.snippet, 240) || matchSnippet
+      const matchSnippet = truncateAtWord(
+        stripTypePrefix(sanitizePreviewText(m.snippet ?? m.verdictSnippet, 1000)),
+        160
+      ) || id
+      const verdictSnippet = truncateAtWord(
+        stripTypePrefix(sanitizePreviewText(m.verdictSnippet ?? m.snippet, 1000)),
+        240
+      ) || matchSnippet
       const similarity = finiteOrNull(m.similarity)
       const score = finiteOrNull(m.score)
       const keywordMatch = m.keywordMatch === true
@@ -490,7 +513,7 @@ export function recordExtractionInSessionHistory(
       {
         project: params.project,
         cwd: params.cwd,
-        firstPrompt: sanitizePreviewText(params.firstPrompt, 240) || null,
+        firstPrompt: extractHumanPromptPreview(params.firstPrompt, 240) || null,
         activityAt: ts,
         bumpLastActivity: false,
         lastExtractedAt

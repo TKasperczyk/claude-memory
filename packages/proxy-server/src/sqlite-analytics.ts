@@ -16,12 +16,17 @@ export {
 
 export {
   computeExtractionRunDenormColumns,
+  extractHumanPromptPreview,
   formatFailureTriggerPreview,
   formatMeRecordPayload,
+  formatReadableMemory,
   normalizeNullableProvider,
   normalizeProvider,
   sanitizePreviewText,
-  type ExtractionRunDenormColumns
+  stripTypePrefix,
+  truncateAtWord,
+  type ExtractionRunDenormColumns,
+  type ReadableMemoryContent
 } from './analytics/helpers.js'
 
 export {
@@ -76,6 +81,7 @@ export type {
   OverviewKpis,
   OverviewTimeseriesPoint,
   OverviewTopHelpfulItem,
+  RecentMemoryItem,
   RecordCompactionSessionHistoryParams,
   RecordExtractionSessionHistoryParams,
   RecordObservedSessionActivityParams,

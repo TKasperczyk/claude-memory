@@ -19,6 +19,7 @@ import {
 } from '@claude-memory/core'
 import { validateNamespace, type NamespaceDbPool } from './db.js'
 import {
+  extractHumanPromptPreview,
   normalizeProvider,
   recordCompactionInSessionHistory,
   recordObservedSessionActivity
@@ -1064,12 +1065,15 @@ export class SqliteSessionObserverStore {
       )
 
       let userTurnDelta = 0
-      let firstPromptCandidate: string | null = null
+      let firstPrompt: string | null = null
       for (const ev of params.events) {
         if (ev.type === 'user' && ev.text.trim().length > 0) {
           userTurnDelta += 1
-          if (firstPromptCandidate === null) {
-            firstPromptCandidate = ev.text
+          if (firstPrompt === null) {
+            const cleanCandidate = extractHumanPromptPreview(ev.text, 240)
+            if (cleanCandidate) {
+              firstPrompt = cleanCandidate
+            }
           }
         }
       }
@@ -1079,7 +1083,7 @@ export class SqliteSessionObserverStore {
         project: cleanProject,
         cwd: cleanCwd,
         userTurnDelta,
-        firstPromptCandidate,
+        firstPrompt,
         nowMs: now
       })
 

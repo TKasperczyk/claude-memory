@@ -66,6 +66,8 @@ export interface SessionInjectedMemoryItem {
   type: RecordType
   scope: RecordScope | null
   project: string | null
+  title: string
+  details: string | null
   snippet: string
   exists: boolean
   deprecated: boolean
@@ -132,6 +134,7 @@ export interface ListSessionsOptions {
   client?: 'all' | ClientKind
   project?: string
   days?: 'all' | number
+  hasActivity?: boolean
   hasInjections?: boolean
   hasExtractions?: boolean
   status?: 'all' | 'active' | 'idle'
@@ -161,6 +164,8 @@ export interface SessionTokenUsageSummary {
 export type MeRecordPayload = Record<string, unknown> & {
   id: string
   type: RecordType
+  title: string
+  details: string | null
   createdAt: number
   updatedAt: number
 }
@@ -372,6 +377,7 @@ export interface OverviewKpis {
   memoriesAddedInWindow: number
   totalSessions: number
   sessionsInWindow: number
+  helpedSessionsInWindow: number
   activeSessions: number
   injectionsInWindow: number
   memoriesInjectedInWindow: number
@@ -446,6 +452,21 @@ export interface OverviewTopHelpfulItem {
   lastUsed: number
 }
 
+export interface RecentMemoryItem {
+  id: string
+  type: RecordType
+  scope: RecordScope
+  project: string | null
+  title: string
+  details: string | null
+  summary: string
+  timestamp: number
+  sourceSessionId: string | null
+  retrievalCount: number
+  usageCount: number
+  usageRatio: number
+}
+
 export interface OverviewHealth {
   autoInject: boolean
   autoExtract: boolean
@@ -476,7 +497,9 @@ export interface MemoryOverviewResponse {
   breakdowns: OverviewBreakdowns
   timeseries: OverviewTimeseriesPoint[]
   topHelpful: OverviewTopHelpfulItem[]
+  recentMemories: RecentMemoryItem[]
   recentSessions: SessionSummaryItem[]
+  recentActiveSessions: SessionSummaryItem[]
   recentExtractions: ExtractionRunSummaryItem[]
   lastMaintenance: MaintenanceRunSummaryItem | null
   health: OverviewHealth
@@ -488,7 +511,10 @@ export interface RecordObservedSessionActivityParams {
   project?: string | null
   cwd?: string | null
   userTurnDelta: number
+  /** Raw prompt candidate cleaned once inside `recordObservedSessionActivity`. */
   firstPromptCandidate?: string | null
+  /** Pre-cleaned human prompt preview (skips redundant re-cleaning when already extracted). */
+  firstPrompt?: string | null
   nowMs: number
 }
 

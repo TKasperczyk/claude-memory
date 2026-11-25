@@ -95,6 +95,7 @@ export interface HandleMeRouteContext {
   url: URL
   namespace: string
   openRouterApiKey?: string
+  serverHasOpenRouterKey?: boolean
   dbPool: NamespaceDbPool
   vectorCache: VectorIndexCache
   baseEmbedder: EmbeddingClient
@@ -460,7 +461,14 @@ function sanitizeSimulateTelemetry(
 
 function handleGetStats(rt: MeRouteRuntime): Response {
   const stats = rt.adapters.store.getStats()
-  return noStoreJson({ ...stats, namespace: rt.namespace }, 200)
+  return noStoreJson(
+    {
+      ...stats,
+      namespace: rt.namespace,
+      serverHasOpenRouterKey: Boolean(rt.ctx.serverHasOpenRouterKey)
+    },
+    200
+  )
 }
 
 function handleGetOverview(rt: MeRouteRuntime): Response {
@@ -506,6 +514,9 @@ function handleListSessions(rt: MeRouteRuntime): Response {
   const daysParam = parseOptionalDaysFilter(rt.url)
   if (!daysParam.ok) return daysParam.response
 
+  const hasActivityParam = parseOptionalBoolQueryParam(rt.url, 'hasActivity')
+  if (!hasActivityParam.ok) return hasActivityParam.response
+
   const hasInjectionsParam = parseOptionalBoolQueryParam(rt.url, 'hasInjections')
   if (!hasInjectionsParam.ok) return hasInjectionsParam.response
 
@@ -527,6 +538,7 @@ function handleListSessions(rt: MeRouteRuntime): Response {
     client: clientParam.value,
     project: projectParam.value,
     days: daysParam.value,
+    hasActivity: hasActivityParam.value,
     hasInjections: hasInjectionsParam.value,
     hasExtractions: hasExtractionsParam.value,
     status: statusParam.value,

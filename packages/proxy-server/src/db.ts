@@ -8,11 +8,12 @@ import {
   type Clock
 } from '@claude-memory/core'
 import { backfillV4FromV3, ensureExtractionRunsV4Columns } from './migrations/v4.js'
+import { migrateV4ToV5Data } from './migrations/v5.js'
 
 export const NAMESPACE_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
 export const DEFAULT_MAX_OPEN_DBS = 32
 export const DEFAULT_DB_IDLE_TTL_MS = 15 * 60 * 1000
-export const SCHEMA_VERSION = '4'
+export const SCHEMA_VERSION = '5'
 
 export class InvalidNamespaceError extends Error {
   constructor(message: string) {
@@ -620,7 +621,7 @@ function sleepSyncMs(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
-function migrateV3ToV4(db: Database, embeddingDim: number): void {
+function migrateSchemaToV5(db: Database, embeddingDim: number): void {
   const tx = db.transaction(() => {
     const currentMeta = readSchemaMeta(db)
     if (currentMeta?.embeddingDim !== undefined) {
@@ -629,13 +630,16 @@ function migrateV3ToV4(db: Database, embeddingDim: number): void {
     if (currentMeta?.schemaVersion === SCHEMA_VERSION) {
       return
     }
-    if (currentMeta?.schemaVersion !== '3') {
+    if (currentMeta?.schemaVersion === '3') {
+      ensureExtractionRunsV4Columns(db)
+      db.exec(SCHEMA_V4_ADDITIVE_DDL)
+      backfillV4FromV3(db)
+      migrateV4ToV5Data(db)
+    } else if (currentMeta?.schemaVersion === '4') {
+      migrateV4ToV5Data(db)
+    } else {
       throw new SchemaVersionMismatchError(SCHEMA_VERSION, currentMeta?.schemaVersion ?? 'unknown')
     }
-
-    ensureExtractionRunsV4Columns(db)
-    db.exec(SCHEMA_V4_ADDITIVE_DDL)
-    backfillV4FromV3(db)
 
     if (currentMeta?.embeddingDim === undefined) {
       db.run(
@@ -676,8 +680,8 @@ export function initializeNamespaceSchema(
   ) {
     return
   }
-  if (existingMeta?.schemaVersion === '3') {
-    migrateV3ToV4(db, embeddingDim)
+  if (existingMeta?.schemaVersion === '3' || existingMeta?.schemaVersion === '4') {
+    migrateSchemaToV5(db, embeddingDim)
     return
   }
   if (existingMeta?.schemaVersion !== undefined && existingMeta.schemaVersion !== SCHEMA_VERSION) {

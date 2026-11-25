@@ -2140,4 +2140,176 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
     expect(simJson.telemetry?.abstainReason).toContain('[REDACTED]')
     expect(simJson.telemetry?.abstainReason).toContain('[path]')
   })
+
+  it('supports GET /v1/memory/me/sessions?hasActivity=1|0, recentMemories in /overview, and serverHasOpenRouterKey in /stats without leaking secrets', async () => {
+    const dir = makeTempDir()
+    const now = 1_764_000_000_000
+    const secretServerKey = 'sk-or-v1-server-super-secret-do-not-leak'
+    const baseEmbedder: EmbeddingClient = {
+      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+      async embed(texts) {
+        return texts.map(() => new Float32Array(unitBasis(7)))
+      }
+    }
+
+    // 1. Server WITH fallback OpenRouter key configured -> serverHasOpenRouterKey === true, key NEVER leaked
+    const configWithKey = loadProxyServerConfig({
+      MEMORY_DATA_DIR: dir,
+      MEMORY_INTERNAL_SECRET: 'test-internal-secret',
+      OPENROUTER_API_KEY: secretServerKey,
+      MEMORY_HOST: '127.0.0.1',
+      MEMORY_PORT: '18090'
+    })
+    const serverWithKey = createSidecarServer(configWithKey, {
+      baseEmbedder,
+      clock: { now: () => now }
+    })
+    runningServers.push(serverWithKey)
+
+    const headers = {
+      'x-memory-internal-secret': 'test-internal-secret',
+      'x-memory-namespace': 'user_simple'
+    }
+    const statsWithKeyRes = await serverWithKey.handleRequest(
+      new Request('http://127.0.0.1/v1/memory/me/stats', {
+        headers: { ...headers, 'x-memory-has-openrouter-key': '0' }
+      })
+    )
+    expect(statsWithKeyRes.status).toBe(200)
+    const statsWithKeyText = await statsWithKeyRes.text()
+    expect(statsWithKeyText).not.toContain(secretServerKey)
+    const statsWithKey = JSON.parse(statsWithKeyText) as { serverHasOpenRouterKey?: boolean }
+    expect(statsWithKey.serverHasOpenRouterKey).toBe(true)
+
+    // Seed sessions & memories in this server's DB to verify ?hasActivity=1|0 and /overview recentMemories over HTTP
+    const db = serverWithKey.dbPool.getDb('user_simple')
+    const adapters = createNamespaceAdapters({
+      namespace: 'user_simple',
+      dbPool: serverWithKey.dbPool,
+      vectorCache: serverWithKey.vectorCache,
+      embedder: baseEmbedder,
+      clock: { now: () => now }
+    })
+    await adapters.store.insert({
+      id: 'simple-rec-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:simple',
+      what: 'Use hasActivity=1 to hide empty chats in Simple Mode',
+      where: 'me-handler.ts',
+      evidence: 'Keeps chat list focused',
+      confidence: 'verified',
+      sourceSessionId: 'sess-active-1',
+      timestamp: now - 1_000,
+      embedding: unitBasis(7)
+    })
+    recordSessionInjectionEvent(db, {
+      sessionId: 'sess-active-1',
+      provider: 'anthropic',
+      compactionEpoch: 0,
+      project: 'repo:simple',
+      kind: 'prompt',
+      status: 'injected',
+      pipeline: 'legacy',
+      triggerPreview: 'Show me active chats',
+      injectedCount: 1,
+      contextChars: 120,
+      totalMs: 45,
+      matches: [{ id: 'simple-rec-1', type: 'discovery', snippet: 'discovery: Use hasActivity=1' }],
+      nowMs: now - 2_000
+    })
+    recordObservedSessionActivity(db, {
+      sessionId: 'sess-empty-1',
+      provider: 'openai',
+      project: 'repo:simple',
+      userTurnDelta: 1,
+      firstPromptCandidate: '# AGENTS.md instructions for /repo/simple\n<INSTRUCTIONS>rules</INSTRUCTIONS>',
+      nowMs: now - 1_000
+    })
+
+    const hasAct1Res = await serverWithKey.handleRequest(
+      new Request('http://127.0.0.1/v1/memory/me/sessions?hasActivity=1', { headers })
+    )
+    expect(hasAct1Res.status).toBe(200)
+    const hasAct1 = (await hasAct1Res.json()) as {
+      total: number
+      sessions: Array<{ sessionId: string }>
+    }
+    expect(hasAct1.total).toBe(1)
+    expect(hasAct1.sessions.map(s => s.sessionId)).toEqual(['sess-active-1'])
+
+    const hasAct0Res = await serverWithKey.handleRequest(
+      new Request('http://127.0.0.1/v1/memory/me/sessions?hasActivity=0', { headers })
+    )
+    expect(hasAct0Res.status).toBe(200)
+    const hasAct0 = (await hasAct0Res.json()) as {
+      total: number
+      sessions: Array<{ sessionId: string; firstPrompt: string | null }>
+    }
+    expect(hasAct0.total).toBe(1)
+    expect(hasAct0.sessions[0]!.sessionId).toBe('sess-empty-1')
+    expect(hasAct0.sessions[0]!.firstPrompt).toBeNull()
+
+    const badHasActRes = await serverWithKey.handleRequest(
+      new Request('http://127.0.0.1/v1/memory/me/sessions?hasActivity=maybe', { headers })
+    )
+    expect(badHasActRes.status).toBe(400)
+
+    const ovRes = await serverWithKey.handleRequest(
+      new Request('http://127.0.0.1/v1/memory/me/overview', { headers })
+    )
+    expect(ovRes.status).toBe(200)
+    const ov = (await ovRes.json()) as {
+      kpis: { sessionsInWindow: number; helpedSessionsInWindow: number }
+      recentMemories: Array<{ id: string; title: string; details: string | null; sourceSessionId: string | null }>
+      recentSessions: Array<{ sessionId: string }>
+      recentActiveSessions: Array<{ sessionId: string }>
+    }
+    expect(ov.kpis.sessionsInWindow).toBe(2)
+    expect(ov.kpis.helpedSessionsInWindow).toBe(1)
+    expect(ov.recentMemories).toHaveLength(1)
+    expect(ov.recentMemories[0]!.id).toBe('simple-rec-1')
+    expect(ov.recentMemories[0]!.title).toBe('Use hasActivity=1 to hide empty chats in Simple Mode')
+    expect(ov.recentMemories[0]!.sourceSessionId).toBe('sess-active-1')
+    expect(ov.recentSessions.map(s => s.sessionId)).toEqual(['sess-empty-1', 'sess-active-1'])
+    expect(ov.recentActiveSessions.map(s => s.sessionId)).toEqual(['sess-active-1'])
+
+    // GET /v1/memory/me/records/:id exposes clean title + details (P1-4)
+    const recDetailRes = await serverWithKey.handleRequest(
+      new Request('http://127.0.0.1/v1/memory/me/records/simple-rec-1', { headers })
+    )
+    expect(recDetailRes.status).toBe(200)
+    const recDetail = (await recDetailRes.json()) as { title?: string; details?: string | null }
+    expect(recDetail.title).toBe('Use hasActivity=1 to hide empty chats in Simple Mode')
+    expect(recDetail.details).toBe('Keeps chat list focused · Where: me-handler.ts')
+
+    // 2. Server WITHOUT fallback OpenRouter key -> serverHasOpenRouterKey === false (even if caller sends a personal key!)
+    const dirNoKey = makeTempDir()
+    const configNoKey = loadProxyServerConfig({
+      MEMORY_DATA_DIR: dirNoKey,
+      MEMORY_INTERNAL_SECRET: 'test-internal-secret',
+      OPENROUTER_API_KEY: '   ',
+      MEMORY_HOST: '127.0.0.1',
+      MEMORY_PORT: '18091'
+    })
+    const serverNoKey = createSidecarServer(configNoKey, {
+      baseEmbedder,
+      clock: { now: () => now }
+    })
+    runningServers.push(serverNoKey)
+
+    const statsNoKeyRes = await serverNoKey.handleRequest(
+      new Request('http://127.0.0.1/v1/memory/me/stats', {
+        headers: {
+          ...headers,
+          'x-memory-openrouter-key': 'sk-or-v1-personal-user-key'
+        }
+      })
+    )
+    expect(statsNoKeyRes.status).toBe(200)
+    const statsNoKeyText = await statsNoKeyRes.text()
+    expect(statsNoKeyText).not.toContain('sk-or-v1-personal-user-key')
+    const statsNoKey = JSON.parse(statsNoKeyText) as { serverHasOpenRouterKey?: boolean }
+    expect(statsNoKey.serverHasOpenRouterKey).toBe(false)
+  })
 })

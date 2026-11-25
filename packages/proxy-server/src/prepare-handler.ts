@@ -15,8 +15,9 @@ import { recordCommittedRetrievalEvents, runPromptRetrieval } from './retrieval-
 import type { SessionObserver } from './session-observer.js'
 import {
   formatFailureTriggerPreview,
+  formatReadableMemory,
   recordSessionInjectionEvent,
-  sanitizePreviewText,
+  truncateAtWord,
   type RecordSessionInjectionMatchInput
 } from './sqlite-analytics.js'
 import {
@@ -246,6 +247,7 @@ function commitFreshInjectionAndFormat(params: {
   const enrichedMatches = records.map(r => {
     const scored = scoredById.get(r.id)
     const rawSnippet = formatRecordSnippet(r) ?? r.id
+    const readableSummary = formatReadableMemory(r).summary
     const keywordMatch = kind === 'failure' ? true : scored?.keywordMatch
     const similarity = scored && Number.isFinite(scored.similarity) ? scored.similarity : undefined
     const score = scored && Number.isFinite(scored.score) ? scored.score : undefined
@@ -253,8 +255,8 @@ function commitFreshInjectionAndFormat(params: {
       id: r.id,
       type: r.type,
       rawSnippet,
-      matchSnippet: sanitizePreviewText(rawSnippet, 160) || r.id,
-      verdictSnippet: sanitizePreviewText(rawSnippet, 240) || r.id,
+      matchSnippet: truncateAtWord(readableSummary, 160) || r.id,
+      verdictSnippet: truncateAtWord(readableSummary, 240) || r.id,
       similarity,
       score,
       keywordMatch
@@ -315,9 +317,9 @@ function commitFreshInjectionAndFormat(params: {
         kind,
         status: 'injected',
         pipeline: pipeline ?? telemetry?.pipeline ?? (kind === 'failure' ? 'failure-bm25' : 'legacy'),
-        triggerPreview: sanitizePreviewText(triggerPreview ?? promptText ?? '', 300),
+        triggerPreview: triggerPreview ?? promptText ?? '',
         ...(kind === 'prompt' && promptText !== undefined
-          ? { firstPromptCandidate: sanitizePreviewText(promptText, 240) }
+          ? { firstPromptCandidate: promptText }
           : {}),
         ...(kind === 'failure'
           ? { stage1Candidates: records.length, bm25Hits: records.length }

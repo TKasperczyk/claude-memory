@@ -913,14 +913,14 @@ describe('db.ts — namespace validation, security, schema & pool', () => {
     ).toBe('3')
     checkUnchanged.close(false)
 
-    // Matching embedding_dim performs transactional 3 -> 4 migration + backfill
+    // Matching embedding_dim performs transactional 3 -> 4 -> 5 migration + backfill
     const { db } = openNamespaceDatabase(root, 'mig_v3_to_v4', { embeddingDim: 1024 })
     try {
-      expect(SCHEMA_VERSION).toBe('4')
+      expect(SCHEMA_VERSION).toBe('5')
       const ver = db
         .query<{ value: string }, []>(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
         .get()?.value
-      expect(ver).toBe('4')
+      expect(ver).toBe('5')
 
       // active_sessions untouched (no legacy columns)
       const activeCols = db.query<{ name: string }, []>('PRAGMA table_info(active_sessions)').all().map(c => c.name)
@@ -1238,5 +1238,240 @@ describe('db.ts — namespace validation, security, schema & pool', () => {
     } finally {
       db.close(false)
     }
+  })
+
+  it('backfills clean first_prompt during v3->v4 migration by skipping pure Codex AGENTS.md/<INSTRUCTIONS> turns', () => {
+    const root = makeTempDir()
+    const dbPath = resolveNamespaceDbPath(root, 'mig_codex_prompt')
+    const v3Db = new Database(dbPath, { create: true, readwrite: true })
+    try {
+      v3Db.exec(`
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE memories (
+          id TEXT PRIMARY KEY,
+          type TEXT NOT NULL,
+          content_json TEXT NOT NULL,
+          exact_text TEXT NOT NULL,
+          search_text TEXT NOT NULL,
+          project TEXT NOT NULL DEFAULT '',
+          scope TEXT NOT NULL DEFAULT 'project',
+          timestamp INTEGER NOT NULL DEFAULT 0,
+          source_session_id TEXT
+        );
+        CREATE TABLE active_sessions (
+          session_id TEXT NOT NULL,
+          provider TEXT NOT NULL DEFAULT 'anthropic',
+          project TEXT,
+          cwd TEXT,
+          created_at INTEGER NOT NULL,
+          last_seen_at INTEGER NOT NULL,
+          compaction_epoch INTEGER NOT NULL DEFAULT 0,
+          events_json TEXT NOT NULL DEFAULT '[]',
+          injected_memories_json TEXT NOT NULL DEFAULT '[]',
+          rated_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+          pruned_at INTEGER,
+          PRIMARY KEY (session_id, provider)
+        );
+        CREATE TABLE session_injections (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          anchor_key TEXT NOT NULL,
+          anchor_kind TEXT NOT NULL,
+          occurrence_idx INTEGER NOT NULL DEFAULT 0,
+          injected_text TEXT NOT NULL,
+          memory_ids_json TEXT NOT NULL DEFAULT '[]',
+          compaction_epoch INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE extraction_runs (
+          run_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          timestamp INTEGER NOT NULL,
+          record_count INTEGER NOT NULL DEFAULT 0,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE retrieval_telemetry (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          timestamp INTEGER NOT NULL,
+          session_id TEXT,
+          project TEXT,
+          pipeline TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'ok',
+          injected_count INTEGER NOT NULL DEFAULT 0,
+          total_ms INTEGER NOT NULL DEFAULT 0,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE token_usage_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          timestamp INTEGER NOT NULL,
+          source TEXT NOT NULL,
+          model TEXT NOT NULL,
+          session_id TEXT,
+          run_id TEXT,
+          input_tokens INTEGER NOT NULL,
+          output_tokens INTEGER NOT NULL,
+          cache_creation_input_tokens INTEGER NOT NULL,
+          cache_read_input_tokens INTEGER NOT NULL
+        );
+      `)
+      v3Db.run(`INSERT INTO schema_meta(key, value) VALUES ('schema_version', '3')`)
+      v3Db.run(`INSERT INTO schema_meta(key, value) VALUES ('embedding_dim', '1024')`)
+      v3Db.run(
+        `INSERT INTO active_sessions (
+          session_id, provider, project, cwd, created_at, last_seen_at, events_json
+        ) VALUES ('sess-codex-mig', 'openai', 'repo:codex', '/repo/codex', 1000, 2000, ?)`,
+        JSON.stringify([
+          {
+            type: 'user',
+            text: '# AGENTS.md instructions for /repo/codex\n\n<INSTRUCTIONS>\nSkills list...\n</INSTRUCTIONS>'
+          },
+          {
+            type: 'user',
+            text: '<environment_context><cwd>/repo/codex</cwd></environment_context>\nFix the SQLite busy timeout'
+          }
+        ])
+      )
+    } finally {
+      v3Db.close(false)
+    }
+
+    const { db } = openNamespaceDatabase(root, 'mig_codex_prompt', { embeddingDim: 1024 })
+    try {
+      const row = db
+        .query<{ first_prompt: string | null }, []>(
+          `SELECT first_prompt FROM session_history WHERE session_id = 'sess-codex-mig' AND provider = 'openai'`
+        )
+        .get()
+      expect(row?.first_prompt).toBe('Fix the SQLite busy timeout')
+    } finally {
+      db.close(false)
+    }
+  })
+
+  it('migrates schema v4 -> v5 transactionally, rewriting polluted first_prompt rows permanently and recovering from active_sessions', () => {
+    const root = makeTempDir()
+    const ns = 'mig_v4_to_v5'
+    // Bootstrap a schema DB, then downgrade schema_version to '4' and inject legacy polluted rows
+    const { db: seedDb, dbPath } = openNamespaceDatabase(root, ns, { embeddingDim: 1024 })
+    try {
+      seedDb.run(`UPDATE schema_meta SET value = '4' WHERE key = 'schema_version'`)
+
+      // 1. Pure boilerplate (no active_sessions) -> must become NULL so subsequent turns can fill it and ?q= won't match
+      seedDb.run(
+        `INSERT INTO session_history (session_id, provider, project, first_prompt, created_at, last_activity_at)
+         VALUES ('sess-pure-v4', 'openai', 'repo:app', ?, 1000, 1000)`,
+        '# AGENTS.md instructions for /repo/app <INSTRUCTIONS> ## Skills secret boilerplate'
+      )
+      // 2. Mixed boilerplate + human text -> must be cleaned in place
+      seedDb.run(
+        `INSERT INTO session_history (session_id, provider, project, first_prompt, created_at, last_activity_at)
+         VALUES ('sess-mixed-v4', 'openai', 'repo:app', ?, 2000, 2000)`,
+        '<user_instructions>internal</user_instructions> Fix sidebar layout overflow'
+      )
+      // 3. Polluted session still present in active_sessions with real turn 2 -> must recover turn 2
+      seedDb.run(
+        `INSERT INTO session_history (session_id, provider, project, first_prompt, created_at, last_activity_at)
+         VALUES ('sess-recover-v4', 'openai', 'repo:app', ?, 3000, 3000)`,
+        '# AGENTS.md instructions for /repo/app <INSTRUCTIONS> truncated'
+      )
+      seedDb.run(
+        `INSERT INTO active_sessions (session_id, provider, project, created_at, last_seen_at, events_json)
+         VALUES ('sess-recover-v4', 'openai', 'repo:app', 3000, 3500, ?)`,
+        JSON.stringify([
+          { type: 'user', text: '# AGENTS.md instructions for /repo/app\n<INSTRUCTIONS>rules</INSTRUCTIONS>' },
+          { type: 'user', text: 'Investigate Wayland capture latency' }
+        ])
+      )
+      // 4. Polluted extraction_runs payload_json firstPrompt + session_injection_events trigger_preview
+      seedDb.run(
+        `INSERT INTO extraction_runs (run_id, session_id, timestamp, record_count, duration_ms, payload_json, status)
+         VALUES ('run-v4-pure', 'sess-pure-v4', 1500, 0, 100, ?, 'skipped')`,
+        JSON.stringify({
+          runId: 'run-v4-pure',
+          sessionId: 'sess-pure-v4',
+          timestamp: 1500,
+          recordCount: 0,
+          extractedRecordIds: [],
+          duration: 100,
+          firstPrompt: '# AGENTS.md instructions for /repo/app\n<INSTRUCTIONS>rules</INSTRUCTIONS>'
+        })
+      )
+      seedDb.run(
+        `INSERT INTO extraction_runs (run_id, session_id, timestamp, record_count, duration_ms, payload_json, status)
+         VALUES ('run-v4-mixed', 'sess-mixed-v4', 2500, 0, 100, ?, 'skipped')`,
+        JSON.stringify({
+          runId: 'run-v4-mixed',
+          sessionId: 'sess-mixed-v4',
+          timestamp: 2500,
+          recordCount: 0,
+          extractedRecordIds: [],
+          duration: 100,
+          firstPrompt: '<collaboration_mode>default</collaboration_mode>\nClean extraction prompt'
+        })
+      )
+      seedDb.run(
+        `INSERT INTO session_injection_events (
+          session_id, provider, compaction_epoch, kind, status, pipeline, trigger_preview, created_at
+        ) VALUES ('sess-pure-v4', 'openai', 0, 'prompt', 'no_matches', 'legacy', ?, 1100)`,
+        '# AGENTS.md instructions for /repo/app <INSTRUCTIONS> leaked trigger'
+      )
+    } finally {
+      seedDb.close(false)
+    }
+
+    // Reopen -> runs transactional 4 -> 5 migration
+    const { db } = openNamespaceDatabase(root, ns, { embeddingDim: 1024 })
+    try {
+      expect(
+        db.query<{ value: string }, []>(`SELECT value FROM schema_meta WHERE key = 'schema_version'`).get()?.value
+      ).toBe('5')
+
+      const rows = db
+        .query<{ session_id: string; first_prompt: string | null }, []>(
+          `SELECT session_id, first_prompt FROM session_history ORDER BY session_id ASC`
+        )
+        .all()
+      expect(rows).toEqual([
+        { session_id: 'sess-mixed-v4', first_prompt: 'Fix sidebar layout overflow' },
+        { session_id: 'sess-pure-v4', first_prompt: null },
+        { session_id: 'sess-recover-v4', first_prompt: 'Investigate Wayland capture latency' }
+      ])
+
+      // Direct SQL LIKE search (used by listSessions ?q=) must NOT match invisible boilerplate anymore
+      const boilerMatches = db
+        .query<{ cnt: number }, []>(
+          `SELECT COUNT(*) AS cnt FROM session_history WHERE lower(COALESCE(first_prompt, '')) LIKE '%agents.md%' OR lower(COALESCE(first_prompt, '')) LIKE '%skills%'`
+        )
+        .get()
+      expect(boilerMatches?.cnt).toBe(0)
+
+      const runPure = JSON.parse(
+        db.query<{ payload_json: string }, []>(`SELECT payload_json FROM extraction_runs WHERE run_id = 'run-v4-pure'`).get()!.payload_json
+      ) as Record<string, unknown>
+      expect(runPure.firstPrompt).toBeUndefined()
+
+      const runMixed = JSON.parse(
+        db.query<{ payload_json: string }, []>(`SELECT payload_json FROM extraction_runs WHERE run_id = 'run-v4-mixed'`).get()!.payload_json
+      ) as Record<string, unknown>
+      expect(runMixed.firstPrompt).toBe('Clean extraction prompt')
+
+      const evTrigger = db
+        .query<{ trigger_preview: string }, []>(
+          `SELECT trigger_preview FROM session_injection_events WHERE session_id = 'sess-pure-v4'`
+        )
+        .get()
+      expect(evTrigger?.trigger_preview).toBe('')
+    } finally {
+      db.close(false)
+    }
+
+    // Fast-path reopen on v5 avoids write locks / DDL (even on a readonly check of version)
+    const verify = new Database(dbPath, { readonly: true })
+    expect(
+      verify.query<{ value: string }, []>(`SELECT value FROM schema_meta WHERE key = 'schema_version'`).get()?.value
+    ).toBe('5')
+    verify.close(false)
   })
 })
