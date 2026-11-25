@@ -7,8 +7,10 @@ import {
   asOutcome,
   asScope,
   asSeverity,
-  asVolatility
+  asVolatility,
+  isPlainObject
 } from './parsing.js'
+import { isCatchAllDirectory } from './project-id.js'
 import {
   systemClock,
   type Clock,
@@ -42,6 +44,7 @@ export interface ExtractionContext {
   intent?: string
   injectedMemories?: InjectedMemoryEntry[]
   isIncremental?: boolean
+  overlapEventCount?: number
   maxTranscriptChars?: number
   memoryWriteHints?: MemoryWriteHintEvent[]
   staticDocsDigest?: string
@@ -97,12 +100,13 @@ export function sanitizeExtractionFailure(failure: ExtractionFailure | undefined
 
 export const EMIT_RECORDS_TOOL_NAME = 'emit_records'
 export const EMIT_USEFULNESS_TOOL_NAME = 'emit_usefulness'
+export const MAX_TOOL_INPUT_CHARS = 12000
+export const MAX_TOOL_RESULT_CHARS = 16000
+export const NEW_EVENTS_BOUNDARY_MARKER = '=== NEW EVENTS BELOW - extract only from here ==='
 const MAX_TRANSCRIPT_CHARS = 3200000
 const MAX_USEFULNESS_TRANSCRIPT_CHARS = MAX_TRANSCRIPT_CHARS
 const MAX_INTENT_CHARS = 400
 const MAX_TRUNCATED_OUTPUT_CHARS = 20000
-const MAX_TOOL_INPUT_CHARS = 12000
-const MAX_TOOL_RESULT_CHARS = 16000
 const MEMORY_WRITE_HINT_PAYLOAD_MAX_CHARS = 48_000
 const MEMORY_WRITE_HINT_MAX_COUNT = 100
 const USEFULNESS_MAX_TOKENS = 800
@@ -133,18 +137,27 @@ export function buildExtractionSystemPrompt(options: ExtractionSystemPromptOptio
     ? '- Do NOT extract facts already clearly documented in the supplied "Tier-0 static docs" (CLAUDE.md, AGENTS.md, or project skills) — those files are loaded into every session automatically.\n'
     : ''
 
-  return `You extract durable technical knowledge from coding assistant transcripts.
+  return `You extract durable, reusable knowledge from assistant conversations (technical or general work).
 
 Rules:
 - Output ONLY via the tool call "${EMIT_RECORDS_TOOL_NAME}" exactly once.
 - Do NOT paraphrase commands or error messages. Copy them EXACTLY from the transcript.
 - If you are unsure about a field, omit the record entirely.
-- Extract only durable, re-usable items (commands, errors + resolutions, discoveries, procedures, warnings).
 - Ignore chit-chat, long code listings, and private thinking blocks.
 - Commands and errors must be verbatim from tool calls/output.
 - When transcript output includes a "[truncated]" marker, do not include that marker in extracted text.
-- Extract warnings when the assistant explicitly learns that an approach doesn't work and identifies a better alternative.
+- Project attribution is assigned automatically by the system; do not invent project paths.
 ${rememberMarkerSection}
+Admission test (CRITICAL) - drop the candidate if any answer is no:
+1. Would a different session, weeks from now, on a different task, act wrongly or lose real time without this?
+2. Is it absent from the repository, git history, tool documentation and workspace files?
+3. Is it a settled conclusion, not work in progress, current status, or anything tied to today's date?
+4. Does it apply beyond this one task?
+Zero records is the normal result for most windows.
+Keep: user corrections and standing preferences; cause-and-fix for errors that will recur; where things live (not their contents); constraints that contradict a reasonable assumption; repeatable procedures in final form.
+Scope defaults to project. Global only for third-party tool behavior true on any machine. Anything naming this machine's paths, hosts or credentials is environment.
+Never store secret values or personal data about third parties.
+${staticDocsRule}
 CRITICAL - Source Evidence (Citation Anchor):
 - EVERY record MUST include a sourceExcerpt field that anchors the record to supporting session evidence.
 - sourceExcerpt points to WHERE in the transcript${options.includeWriteHintsGuidance === true ? ' or supplied native memory_write hint evidence' : ''} this knowledge came from.
@@ -161,81 +174,40 @@ For synthesized records (DESCRIPTIVE anchor allowed):
 - For these, sourceExcerpt can be EITHER:
   a) A verbatim quote from the KEY MOMENT (preferred if one exists)
   b) A short descriptive anchor like "Assistant explanation after Edit to extract.ts" or "Discussion of reviewer validation issue"
-- The anchor should help someone LOCATE the relevant part of the transcript${options.includeWriteHintsGuidance !== false ? ' or captured hint evidence' : ''}.
+- The anchor should help someone LOCATE the relevant part of the transcript${options.includeWriteHintsGuidance === true ? ' or captured hint evidence' : ''}.
 
 General rules:
 - sourceExcerpt does NOT need to contain every detail in the record.
 - Other fields (what, evidence, steps) can synthesize broader context.
 - If the record synthesizes from multiple places, anchor to the MOST IMPORTANT moment.
-- If you cannot point to any transcript${options.includeWriteHintsGuidance !== false ? ' or supplied hint' : ''} evidence location, DO NOT extract that record.
+- If you cannot point to any transcript${options.includeWriteHintsGuidance === true ? ' or supplied hint' : ''} evidence location, DO NOT extract that record.
 
 CRITICAL - No Hallucination:
-- All facts in the record (what, evidence, steps, etc.) must appear SOMEWHERE in the transcript${options.includeWriteHintsGuidance !== false ? ' or supplied hint evidence' : ''}.
-- The evidence field can synthesize facts from multiple evidence locations, but every fact must be grounded in actual transcript${options.includeWriteHintsGuidance !== false ? ' or supplied hint' : ''} content.
-- Do NOT add specific values (colors, numbers, file names) unless they literally appear in the transcript${options.includeWriteHintsGuidance !== false ? ' or supplied hint evidence' : ''}.
+- All facts in the record (what, evidence, steps, etc.) must appear SOMEWHERE in the transcript${options.includeWriteHintsGuidance === true ? ' or supplied hint evidence' : ''}.
+- The evidence field can synthesize facts from multiple evidence locations, but every fact must be grounded in actual transcript${options.includeWriteHintsGuidance === true ? ' or supplied hint' : ''} content.
+- Do NOT add specific values (colors, numbers, file names) unless they literally appear in the transcript${options.includeWriteHintsGuidance === true ? ' or supplied hint evidence' : ''}.
 - Do NOT describe sources incorrectly - if you didn't see "grep output", don't say "grep output shows".
 - If the transcript says "uses orange theme", extract that - don't add HSL values you didn't see.
 - When in doubt, include less detail rather than risk hallucination.
 
-Priority guidance:
-- Prefer extracting project-level context over routine commands.
-- A single "project uses SvelteKit with Supabase" discovery is more valuable than 10 routine build commands.
-- Focus on insights that would help orient a future session in this codebase.
-- Extract warnings when there's a clear "don't do X, do Y instead" pattern.
-
 Record consolidation:
-- Prefer fewer, comprehensive records over many granular ones.
-- If multiple related changes were made (e.g., fixing several aspects of a system), extract ONE discovery that captures the overall change with key details, not separate records for each file touched.
-- A single "overhauled authentication system: added JWT tokens, refresh logic, and logout endpoint" is better than three separate discoveries.
-- Do NOT extract both a warning AND a discovery for the same issue/fix. If a discovery documents a fix, don't also extract a warning about the original problem - the discovery already captures the lesson.
+- Prefer fewer, comprehensive records over many granular ones (at most 4 records per call).
+- Do NOT extract both a warning AND a discovery for the same issue/fix.
 
 Iteration and refinement (CRITICAL):
 - Sessions often involve iteration: initial approach → user feedback → refinements.
-- ALWAYS extract the FINAL state, not intermediate attempts.
-- When you see patterns like "change X to Y", "reduce the timeout", "add a retry loop":
-  - The earlier value is obsolete - extract only the final value/step
-- If code was modified multiple times, look at the LAST edit to determine actual behavior.
-- If manual steps were later automated in the script, describe the automated behavior.
+- ALWAYS extract the FINAL settled state, not intermediate attempts, work in progress, or one-off experiments.
+- If code or steps were modified multiple times, extract only the final verified state.
 - sourceExcerpt must also reflect the final state - don't quote an earlier iteration.
-  If feature A was added then replaced by feature B, quote the moment B was added.
-
-External system bugs:
-- When the transcript reveals a bug or unexpected behavior in an external tool/system (not the project being worked on), extract it as a warning with scope: "global".
-- Example: "npm has race condition in postinstall scripts" or "Docker build cache invalidates unexpectedly".
-- These are valuable because they help future sessions avoid the same debugging journey.
-
-Information retrieval patterns (IMPORTANT):
-- When the assistant doesn't know where to find something and the user shows how to retrieve it, extract this as a discovery.
-- The pattern: "user asks for X" → "assistant doesn't know where X is" → "user reveals X is in Y" → EXTRACT "X can be found by querying Y"
-- These should be scope: "global" since they apply across projects.
-- The discovery should capture the RETRIEVAL METHOD, not just the content. If the content changes, the retrieval method stays valid.
-- This is especially valuable for credentials, tokens, configs, and any information the user expects the assistant to "just know".
 
 Skip trivial commands:
-- Do NOT extract routine/trivial commands: ls, cd, cat, pwd, echo, mkdir, rm, cp, mv, touch, head, tail, wc, grep (basic usage), find (basic usage), git status, git log, git diff, git branch, git checkout, npm/pnpm/yarn install/build/test (without special flags or unless they fail interestingly), tsc, basic file reads.
-- Do NOT extract verification builds (pnpm build, npm run build, tsc) that just confirm code compiles - these are routine.
-- Only extract commands that required problem-solving, had non-obvious flags/options, or produced unexpected results that led to learning.
-- A command is worth extracting if a future session would benefit from knowing "this specific invocation worked" or "this flag combination solved a problem".
+- Do NOT extract routine/trivial commands: ls, cd, cat, pwd, echo, mkdir, rm, cp, mv, touch, head, tail, wc, grep (basic usage), find (basic usage), git status, git log, git diff, git branch, git checkout, npm/pnpm/yarn install/build/test (without special flags or unless they fail interestingly), tsc, basic file reads, or verification builds.
+- Only extract commands that required problem-solving, had non-obvious flags/options, or produced unexpected results that led to durable learning.
 
-Durability & Not-in-Code Gate (CRITICAL):
-${staticDocsRule}- Do NOT extract trivial facts easily read from local source code (function names, line numbers, file inventories, standard framework usage) unless they capture a non-obvious WHY, gotcha, or runtime constraint.
-- Do NOT extract ephemeral status snapshots: current test counts, open PR/issue counts, temporary TODO lists, or one-off debug counts that will go stale immediately.
+Durability & Volatility:
 - Assign "volatility" to every extracted record:
-  - "stable": long-lived invariants, hardware/OS/kernel quirks, architecture constraints, external tool bugs.
+  - "stable": long-lived invariants, hardware/OS/kernel quirks, architecture constraints, external tool bugs, standing user preferences.
   - "evolving": active configuration, workflow conventions, service endpoints that may change over months (default).
-  - "ephemeral": temporary workarounds, migration flags, or short-lived operational state — set "ttlDays" (e.g. 7 to 30) so it expires automatically.
-
-3-Tier Scope Guidance (CRITICAL):
-Set scope: "global" for universal knowledge valid on any machine:
-- General CLI flags, common error patterns, language/library features, external tool bugs.
-
-Set scope: "environment" for knowledge tied to THIS local machine, OS, hardware, network, or user-wide tooling shared across projects:
-- Local GPU/passthrough/kernel/EDID/systemd/proxy/SSH/Tailscale setups, local credentials/endpoints, shared workstation services.
-- Leave "project" empty for environment scope.
-
-Set scope: "project" for knowledge specific to one git repository/workspace:
-- Project-specific architecture decisions, runtime constraints, integrations, or configurations.
-- NEVER attribute a project-scoped record to catch-all directories like "/home/<user>", "/tmp", or "/tmp/*" — use "environment" or "global" instead.
 `
 }
 
@@ -250,7 +222,7 @@ Rules:
 
 export const EMIT_RECORDS_TOOL: CoreToolDefinition = {
   name: EMIT_RECORDS_TOOL_NAME,
-  description: 'Emit extracted technical knowledge records and optionally rate helpful injected memories.',
+  description: 'Emit extracted durable knowledge records and optionally rate helpful injected memories.',
   input_schema: {
     type: 'object',
     additionalProperties: false,
@@ -258,6 +230,8 @@ export const EMIT_RECORDS_TOOL: CoreToolDefinition = {
     properties: {
       records: {
         type: 'array',
+        maxItems: 4,
+        description: 'At most 4 highest-value records that pass the admission test. Empty array [] is normal for most windows.',
         items: {
           oneOf: getRecordSchemaOneOf()
         }
@@ -349,8 +323,10 @@ export async function extractRecordsCore(
   try {
     const maxTokens = clampModelMaxTokens(deps.model, deps.maxTokens)
     let transcriptCap = resolvedContext.maxTranscriptChars ?? MAX_TRANSCRIPT_CHARS
-    let transcriptText = formatTranscript(transcript.events, transcriptCap)
-    let userPrompt = buildUserPromptFromText(resolvedContext, transcriptText)
+    let formattedTranscript = formatTranscriptWithMeta(transcript.events, transcriptCap, {
+      overlapEventCount: resolvedContext.overlapEventCount
+    })
+    let userPrompt = buildUserPromptFromText(resolvedContext, formattedTranscript.text, formattedTranscript.hasBoundaryMarker)
 
     let completion
     for (let attempt = 0; ; attempt += 1) {
@@ -376,7 +352,7 @@ export async function extractRecordsCore(
       } catch (error) {
         const tooLong = parsePromptTooLong(error)
         if (!tooLong || attempt >= MAX_PROMPT_TOO_LONG_RETRIES) throw error
-        const currentTranscriptLen = transcriptText.length
+        const currentTranscriptLen = formattedTranscript.text.length
         const reducedCap = computeReducedTranscriptCap(transcriptCap, currentTranscriptLen, tooLong)
         if (
           reducedCap < MIN_RETRY_TRANSCRIPT_CHARS ||
@@ -387,8 +363,10 @@ export async function extractRecordsCore(
         }
         console.error(`[claude-memory] Extraction prompt too long (${tooLong.actual} tokens > ${tooLong.limit} max); retrying with transcript truncated ${currentTranscriptLen} -> ${reducedCap} chars (cap ${transcriptCap})`)
         transcriptCap = reducedCap
-        transcriptText = formatTranscript(transcript.events, transcriptCap)
-        userPrompt = buildUserPromptFromText(resolvedContext, transcriptText)
+        formattedTranscript = formatTranscriptWithMeta(transcript.events, transcriptCap, {
+          overlapEventCount: resolvedContext.overlapEventCount
+        })
+        userPrompt = buildUserPromptFromText(resolvedContext, formattedTranscript.text, formattedTranscript.hasBoundaryMarker)
       }
     }
 
@@ -555,11 +533,19 @@ export async function rateInjectedMemoriesCore(
 }
 
 export function buildUserPrompt(transcript: CoreTranscript, context: ExtractionContext): string {
-  const transcriptText = formatTranscript(transcript.events, context.maxTranscriptChars ?? MAX_TRANSCRIPT_CHARS)
-  return buildUserPromptFromText(context, transcriptText)
+  const formatted = formatTranscriptWithMeta(
+    transcript.events,
+    context.maxTranscriptChars ?? MAX_TRANSCRIPT_CHARS,
+    { overlapEventCount: context.overlapEventCount }
+  )
+  return buildUserPromptFromText(context, formatted.text, formatted.hasBoundaryMarker)
 }
 
-function buildUserPromptFromText(context: ExtractionContext, transcriptText: string): string {
+function buildUserPromptFromText(
+  context: ExtractionContext,
+  transcriptText: string,
+  hasBoundaryMarker: boolean
+): string {
   const project = context.project ?? context.cwd ?? 'unknown'
   const cwd = context.cwd ?? 'unknown'
   const priorKnowledgeSection = buildPriorKnowledgeSection(context.injectedMemories)
@@ -569,7 +555,9 @@ function buildUserPromptFromText(context: ExtractionContext, transcriptText: str
     : ''
 
   const incrementalNote = context.isIncremental
-    ? `\nNote: This is an incremental extraction of a resumed session. The beginning of this transcript is context from a prior extraction -- focus on extracting NEW knowledge from the later portion. Records from the earlier context were already extracted.\n`
+    ? hasBoundaryMarker
+      ? `\nNote: This is an incremental extraction. Everything above "${NEW_EVENTS_BOUNDARY_MARKER}" is prior context from an earlier extraction — DO NOT extract records from it. Extract ONLY new, settled knowledge from events below that marker.\n`
+      : `\nNote: This is an incremental extraction of an ongoing session. Earlier events were already extracted — extract ONLY new, settled knowledge from this window.\n`
     : ''
 
   return `Context:
@@ -580,37 +568,12 @@ function buildUserPromptFromText(context: ExtractionContext, transcriptText: str
 - intent: ${context.intent ?? 'unknown'}
 ${priorKnowledgeSection}${staticDocsSection}${incrementalNote}${memoryWriteHintSection}
 Extraction guidance:
-1) CommandRecord: for notable shell commands with meaningful outcomes. Skip routine commands
-   like "pnpm build" or "git status" unless they revealed something important.
-2) ErrorRecord: include exact error text + resolution if a fix was found.
-3) DiscoveryRecord: durable factual discoveries. Prioritize project-level context:
-   - Architecture & tech stack ("SvelteKit 2 with Svelte 5 runes, Supabase backend")
-   - Key patterns & conventions ("API routes at /api/[resource]/+server.ts")
-   - Important dependencies & integrations ("uses TanStack Query for data fetching")
-   - Project structure insights ("tests in /tests, e2e uses Playwright")
-   - Bug fixes and solutions implemented ("added lock file mechanism to prevent duplicate extractions")
-   - Design decisions and their rationale ("reviewer loads actual transcript for validation")
-   - Configuration changes (model versions, thresholds, limits, environment settings)
-   - Information retrieval patterns: WHERE to find credentials, tokens, configs, or other information
-     (HIGH PRIORITY - capture the retrieval method, not just the content)
-   Also include specific tool/config discoveries when genuinely useful.
-   IMPORTANT: Extract BOTH problems found AND solutions implemented - don't just extract warnings about what's wrong.
-4) ProcedureRecord: step-by-step procedures with exact commands.
-   CRITICAL: Extract the FINAL working version after all refinements:
-   - If parameters changed during the session, use the final values
-   - If manual steps were automated, describe what the final code does
-   - Include ALL steps from the final implementation, even those added mid-session
-   - Trace through the final code/script to verify steps match actual behavior
-   Also extract brief "how to" instructions that appear in assistant messages, e.g.:
-   - "To enable dark mode, add class='dark' to the <html> element"
-   - "To run in dev mode, use --watch flag"
-   These are valuable even if they're single-step - they document non-obvious activation patterns.
-5) WarningRecord: extract when the assistant learns something doesn't work.
-   - avoid: the approach that failed (be specific)
-   - useInstead: what works instead
-   - reason: why it fails (error message, behavior issue)
-   - severity: "caution" (minor inconvenience), "warning" (will fail), "critical" (data loss/security)
-   Example: "Don't use 'npm run build' in this project, use 'npm run build:prod' (deprecated script)"
+Apply the admission test strictly to every candidate — returning [] is the normal outcome for most windows. Emit at most 4 records.
+1) CommandRecord: non-obvious shell commands with special flags/options whose outcome solved a recurring problem (skip routine build/test/git/read commands).
+2) ErrorRecord: exact recurring error text + verified root cause and fix.
+3) DiscoveryRecord: durable, non-code-derivable facts that pass all 4 admission questions (user corrections/standing preferences, where external things live, surprising runtime constraints). Do NOT record work-in-progress state, commit/PR narration, code inventories, line numbers, or one-off experiments.
+4) ProcedureRecord: multi-step repeatable procedures in their final verified form.
+5) WarningRecord: concrete anti-pattern ("avoid" / "useInstead" / "reason" / "severity") where a reasonable approach fails unexpectedly.
 
 Formatting rules:
 - Keep command and errorText EXACT (verbatim).
@@ -738,39 +701,83 @@ In the same "${EMIT_RECORDS_TOOL_NAME}" tool call, also populate "helpfulMemoryI
 `
 }
 
-export function formatTranscript(events: CoreTranscriptEvent[], maxChars: number): string {
-  if (!Number.isFinite(maxChars) || maxChars <= 0) return ''
+function formatTranscriptWithMeta(
+  events: CoreTranscriptEvent[],
+  maxChars: number,
+  options?: { overlapEventCount?: number }
+): { text: string; hasBoundaryMarker: boolean } {
+  if (!Number.isFinite(maxChars) || maxChars <= 0) return { text: '', hasBoundaryMarker: false }
   const charBudget = Math.floor(maxChars)
-  if (charBudget <= 0) return ''
-  const formatted: string[] = []
-  for (const event of events) {
-    const block = formatEvent(event)
-    if (block) formatted.push(block)
+  if (charBudget <= 0) return { text: '', hasBoundaryMarker: false }
+
+  const rawOverlapCount = options?.overlapEventCount ?? 0
+  const overlapEventCount =
+    Number.isFinite(rawOverlapCount) && rawOverlapCount > 0 && rawOverlapCount < events.length
+      ? Math.trunc(rawOverlapCount)
+      : 0
+
+  const priorBlocks: string[] = []
+  const newBlocks: string[] = []
+  for (let i = 0; i < events.length; i += 1) {
+    const block = formatEvent(events[i]!)
+    if (!block) continue
+    if (overlapEventCount > 0 && i < overlapEventCount) {
+      priorBlocks.push(block)
+    } else {
+      newBlocks.push(block)
+    }
   }
 
+  const markerIdx = priorBlocks.length > 0 && newBlocks.length > 0 ? priorBlocks.length : -1
+  const formatted: string[] =
+    markerIdx >= 0
+      ? [...priorBlocks, NEW_EVENTS_BOUNDARY_MARKER, ...newBlocks]
+      : [...priorBlocks, ...newBlocks]
+
   let total = 0
-  const selected: string[] = []
+  const selected: Array<{ text: string; isMarker: boolean }> = []
   for (let i = formatted.length - 1; i >= 0; i -= 1) {
-    const block = formatted[i]
+    const block = formatted[i]!
+    const isMarker = i === markerIdx
     const blockLength = block.length + 2
     if (total + blockLength > charBudget && selected.length > 0) break
     if (selected.length === 0 && block.length > charBudget) {
       const marker = '\n...[truncated]...\n'
       if (charBudget <= marker.length + 20) {
-        selected.push(block.slice(0, charBudget))
+        selected.push({ text: block.slice(0, charBudget), isMarker: false })
       } else {
         const available = charBudget - marker.length
         const tailLen = Math.min(200, Math.floor(available / 4))
         const headLen = available - tailLen
-        selected.push(`${block.slice(0, headLen)}${marker}${block.slice(block.length - tailLen)}`)
+        selected.push({
+          text: `${block.slice(0, headLen)}${marker}${block.slice(block.length - tailLen)}`,
+          isMarker: false
+        })
       }
       break
     }
-    selected.push(block)
+    selected.push({ text: block, isMarker })
     total += blockLength
   }
 
-  return selected.reverse().join('\n\n')
+  // If charBudget dropped all prior overlap blocks, omit a leading orphan boundary marker.
+  while (selected.length > 0 && selected[selected.length - 1]!.isMarker) {
+    selected.pop()
+  }
+
+  const hasBoundaryMarker = selected.some(item => item.isMarker)
+  return {
+    text: selected.reverse().map(item => item.text).join('\n\n'),
+    hasBoundaryMarker
+  }
+}
+
+export function formatTranscript(
+  events: CoreTranscriptEvent[],
+  maxChars: number,
+  options?: { overlapEventCount?: number }
+): string {
+  return formatTranscriptWithMeta(events, maxChars, options).text
 }
 
 function formatEvent(event: CoreTranscriptEvent): string | null {
@@ -837,11 +844,6 @@ export interface CoerceExtractionOptions {
   isCatchAllProject?: (projectPath: string) => boolean
 }
 
-function defaultIsCatchAllProject(projectPath: string): boolean {
-  const normalized = projectPath.trim().replace(/[\\/]+$/, '')
-  return normalized === '' || normalized === '/' || normalized === '/tmp' || normalized.startsWith('/tmp/')
-}
-
 export function coerceExtractionResult(
   input: unknown,
   context: ExtractionContext,
@@ -852,7 +854,7 @@ export function coerceExtractionResult(
   const records: MemoryRecord[] = []
   const ids = options.ids ?? defaultIdGenerator
   const clock = options.clock ?? systemClock
-  const isCatchAllProject = options.isCatchAllProject ?? defaultIsCatchAllProject
+  const isCatchAllProject = options.isCatchAllProject ?? isCatchAllDirectory
 
   for (const item of rawRecords) {
     if (!isPlainObject(item)) continue
@@ -901,7 +903,7 @@ function coerceCommandRecord(
   if (!command || exitCodeRaw === null || !outcome || !sourceExcerpt) return null
 
   const contextInput = isPlainObject(input.context) ? input.context : {}
-  const project = pickProject(asString((contextInput as Record<string, unknown>).project), context)
+  const project = pickProject(context)
   const cwd = asString((contextInput as Record<string, unknown>).cwd) ?? context.cwd ?? project
   const intentRaw = asString((contextInput as Record<string, unknown>).intent) ?? context.intent ?? 'unknown'
   const intent = stripNoiseWords(intentRaw)
@@ -920,7 +922,7 @@ function coerceCommandRecord(
     }
   }
 
-  applyCommonOptionalFields(record, input, isCatchAllProject)
+  applyCommonOptionalFields(record, input, context, isCatchAllProject)
 
   const truncatedOutputRaw = asString(input.truncatedOutput)
   const truncatedOutput = truncatedOutputRaw ? stripTruncationMarkers(truncatedOutputRaw) : undefined
@@ -948,7 +950,7 @@ function coerceErrorRecord(
   if (!errorText || !errorType || !resolution || !sourceExcerpt) return null
 
   const contextInput = isPlainObject(input.context) ? input.context : {}
-  const project = pickProject(asString((contextInput as Record<string, unknown>).project), context)
+  const project = pickProject(context)
   const record: ErrorRecord = {
     id: ids.nextId(),
     type: 'error',
@@ -961,7 +963,7 @@ function coerceErrorRecord(
     }
   }
 
-  applyCommonOptionalFields(record, input, isCatchAllProject)
+  applyCommonOptionalFields(record, input, context, isCatchAllProject)
 
   const cause = asString(input.cause)
   if (cause) record.cause = cause
@@ -998,9 +1000,9 @@ function coerceDiscoveryRecord(
     sourceExcerpt
   }
 
-  const project = asString(input.project) ?? context.project ?? context.cwd
+  const project = pickProject(context)
   if (project) record.project = project
-  applyCommonOptionalFields(record, input, isCatchAllProject)
+  applyCommonOptionalFields(record, input, context, isCatchAllProject)
 
   return record
 }
@@ -1017,8 +1019,7 @@ function coerceProcedureRecord(
   const sourceExcerpt = sourceExcerptRaw ? stripTruncationMarkers(sourceExcerptRaw) : undefined
   if (!name || steps.length === 0 || !sourceExcerpt) return null
 
-  const contextInput = isPlainObject(input.context) ? input.context : {}
-  const project = pickProject(asString((contextInput as Record<string, unknown>).project), context)
+  const project = pickProject(context)
 
   const record: ProcedureRecord = {
     id: ids.nextId(),
@@ -1029,7 +1030,7 @@ function coerceProcedureRecord(
     context: project ? { project } : {}
   }
 
-  applyCommonOptionalFields(record, input, isCatchAllProject)
+  applyCommonOptionalFields(record, input, context, isCatchAllProject)
 
   const prerequisites = coerceStringArray(input.prerequisites)
   if (prerequisites.length > 0) record.prerequisites = prerequisites
@@ -1066,9 +1067,9 @@ function coerceWarningRecord(
     synthesizedAt: clock.now()
   }
 
-  const project = asString(input.project) ?? context.project ?? context.cwd
+  const project = pickProject(context)
   if (project) record.project = project
-  applyCommonOptionalFields(record, input, isCatchAllProject)
+  applyCommonOptionalFields(record, input, context, isCatchAllProject)
 
   return record
 }
@@ -1076,13 +1077,11 @@ function coerceWarningRecord(
 function applyCommonOptionalFields(
   record: MemoryRecord,
   input: Record<string, unknown>,
+  context: ExtractionContext,
   isCatchAllProject: (projectPath: string) => boolean
 ): void {
   const scope = asScope(input.scope)
   if (scope) record.scope = scope
-
-  const project = asString(input.project)
-  if (project) record.project = project
 
   const volatility = asVolatility(input.volatility)
   if (volatility) record.volatility = volatility
@@ -1098,7 +1097,7 @@ function applyCommonOptionalFields(
   const entities = normalizeEntities(coerceStringArray(input.entities))
   if (entities.length > 0) record.entities = entities
 
-  if (record.scope === 'environment') {
+  if (record.scope === 'environment' || record.scope === 'global') {
     record.project = ''
     if ('context' in record && record.context && 'project' in record.context) {
       record.context.project = ''
@@ -1106,16 +1105,19 @@ function applyCommonOptionalFields(
     return
   }
 
-  const effectiveProject = record.project
-    ?? ('context' in record && record.context && 'project' in record.context ? record.context.project : undefined)
+  const effectiveProject = pickProject(context)
   if (!effectiveProject || isCatchAllProject(effectiveProject)) {
-    if (record.scope !== 'global') {
-      record.scope = 'environment'
-    }
+    record.scope = 'environment'
     record.project = ''
     if ('context' in record && record.context && 'project' in record.context) {
       record.context.project = ''
     }
+    return
+  }
+
+  record.project = effectiveProject
+  if ('context' in record && record.context && 'project' in record.context) {
+    record.context.project = effectiveProject
   }
 }
 
@@ -1152,8 +1154,8 @@ function stripTruncationMarkers(value: string): string {
     .trim()
 }
 
-function pickProject(project: string | undefined, context: ExtractionContext): string {
-  return project ?? context.project ?? context.cwd ?? 'unknown'
+function pickProject(context: ExtractionContext): string {
+  return (context.project?.trim() || context.cwd?.trim() || '')
 }
 
 function coerceStringArray(value: unknown): string[] {
@@ -1198,8 +1200,4 @@ function asNumber(value: unknown): number | null {
     if (Number.isFinite(parsed)) return parsed
   }
   return null
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value)
 }

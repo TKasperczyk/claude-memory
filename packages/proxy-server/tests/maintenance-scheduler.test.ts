@@ -19,6 +19,7 @@ import {
 import {
   SqliteMaintenanceRunStore,
   SqliteSessionObserverStore,
+  SqliteSettingsStore,
   createNamespaceAdapters,
   insertPreparedMemoryBatch
 } from '../src/store-adapter.js'
@@ -260,6 +261,36 @@ describe('maintenance-scheduler.ts — staggered per-namespace 1024-dim maintena
         embedding: unitBasis(40)
       }
 
+      // 7. Zero-usage high-retrieval memories for low-usage-deprecation (>= 10 deprecated, 9 kept)
+      const zeroUsageHigh: DiscoveryRecord = {
+        id: 'low-usage-10',
+        type: 'discovery',
+        what: 'Unhelpful noise memory retrieved 10 times',
+        where: 'src/noise.ts',
+        evidence: 'observed',
+        confidence: 'verified',
+        scope: 'environment',
+        project: '',
+        timestamp: now - 1_500,
+        retrievalCount: 10,
+        usageCount: 0,
+        embedding: unitBasis(50)
+      }
+      const zeroUsageBelowThreshold: DiscoveryRecord = {
+        id: 'low-usage-9',
+        type: 'discovery',
+        what: 'Below threshold zero-usage memory retrieved 9 times',
+        where: 'src/noise2.ts',
+        evidence: 'observed',
+        confidence: 'verified',
+        scope: 'environment',
+        project: '',
+        timestamp: now - 1_500,
+        retrievalCount: 9,
+        usageCount: 0,
+        embedding: unitBasis(51)
+      }
+
       for (const rec of [
         qualityArtifact,
         expiredEphemeral,
@@ -267,7 +298,9 @@ describe('maintenance-scheduler.ts — staggered per-namespace 1024-dim maintena
         disc2,
         errNeighbor,
         failCmd,
-        promoCandidate
+        promoCandidate,
+        zeroUsageHigh,
+        zeroUsageBelowThreshold
       ]) {
         await adapters.store.insert(rec)
       }
@@ -278,9 +311,11 @@ describe('maintenance-scheduler.ts — staggered per-namespace 1024-dim maintena
       expect(run!.operations).toEqual([...SERVER_MAINTENANCE_OPERATIONS])
       expect(run!.hasErrors).toBe(false)
 
-      // Quality & TTL deprecations applied
+      // Quality, TTL & zero-usage high-retrieval (>= 10) deprecations applied
       expect((await adapters.store.getById('qual-art-1'))?.deprecated).toBe(true)
       expect((await adapters.store.getById('ttl-exp-1'))?.deprecated).toBe(true)
+      expect((await adapters.store.getById('low-usage-10'))?.deprecated).toBe(true)
+      expect((await adapters.store.getById('low-usage-9'))?.deprecated).toBe(false)
 
       // 1024-dim clustering + verdict_cache populated
       expect(calledTools).toContain('emit_consolidation_verification')
@@ -312,6 +347,28 @@ describe('maintenance-scheduler.ts — staggered per-namespace 1024-dim maintena
       })
       const savedRun = runStore.getLastRun({ excludeDryRun: true, fullOnly: true })
       expect(savedRun?.runId).toBe(run!.runId)
+
+      // When autoExtract is disabled, low-usage-deprecation must NOT deprecate unrated records
+      const settingsStore = new SqliteSettingsStore({ namespace: 'maint_full_ns', dbPool: pool, clock })
+      settingsStore.saveSettings({ autoExtract: false })
+      await adapters.store.insert({
+        id: 'low-usage-autoextract-off',
+        type: 'discovery',
+        what: 'Unrated memory while autoExtract is disabled',
+        where: 'src/unrated.ts',
+        evidence: 'observed',
+        confidence: 'verified',
+        scope: 'environment',
+        project: '',
+        timestamp: now - 1_500,
+        retrievalCount: 20,
+        usageCount: 0,
+        embedding: unitBasis(52)
+      })
+      const runWithOff = await scheduler.runOnceForNamespace('maint_full_ns', 'dashboard')
+      expect(runWithOff?.hasErrors).toBe(false)
+      expect((await adapters.store.getById('low-usage-autoextract-off'))?.deprecated).toBe(false)
+      settingsStore.saveSettings({ autoExtract: true })
     } finally {
       await scheduler.stop()
       pool.closeAll()

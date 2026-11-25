@@ -20,25 +20,21 @@ interface RecordTypeDefinition {
 }
 
 const COMMON_OPTIONAL_PROPERTIES = {
-  project: {
-    type: 'string',
-    description: 'Project identifier (repository root path or portable repo:/git: slug matching the context project). Never use home or temp directories as a project — use scope "environment" or "global" instead.'
-  },
   scope: {
     type: 'string',
     enum: ['global', 'environment', 'project'],
-    description: 'project = specific repository/workspace; environment = this local host/OS/hardware/proxy/tooling shared across projects; global = universal tool/library knowledge.'
+    description: 'project = specific repository/workspace (default); environment = this local host/OS/hardware/paths/proxy/credentials shared across projects; global = third-party tool/library behavior true on any machine.'
   },
   volatility: {
     type: 'string',
-    enum: ['stable', 'evolving', 'ephemeral'],
-    description: 'Durability class: stable = long-lived invariant/quirk; evolving = active config/workflow; ephemeral = temporary workaround or short-lived state.'
+    enum: ['stable', 'evolving'],
+    description: 'Durability class: stable = long-lived invariant/quirk/preference; evolving = active config/workflow.'
   },
   ttlDays: {
     type: 'integer',
     minimum: 1,
     maximum: 3650,
-    description: 'Optional expiry horizon in days for ephemeral or time-bounded knowledge (e.g. 7-30 days for temporary workarounds).'
+    description: 'Optional expiry horizon in days for time-bounded knowledge.'
   },
   supersedes: {
     type: 'string',
@@ -77,9 +73,8 @@ export const RECORD_TYPE_DEFINITIONS: Record<string, RecordTypeDefinition> = {
         context: {
           type: 'object',
           additionalProperties: false,
-          required: ['project', 'cwd', 'intent'],
+          required: ['intent'],
           properties: {
-            project: { type: 'string', description: 'Project identifier (repository path or portable slug)' },
             cwd: { type: 'string', description: 'Working directory path' },
             intent: { type: 'string' }
           }
@@ -93,7 +88,7 @@ export const RECORD_TYPE_DEFINITIONS: Record<string, RecordTypeDefinition> = {
     schema: {
       type: 'object',
       additionalProperties: false,
-      required: ['type', 'errorText', 'errorType', 'resolution', 'context', 'sourceExcerpt'],
+      required: ['type', 'errorText', 'errorType', 'resolution', 'sourceExcerpt'],
       properties: {
         type: { const: 'error' },
         errorText: { type: 'string' },
@@ -105,16 +100,14 @@ export const RECORD_TYPE_DEFINITIONS: Record<string, RecordTypeDefinition> = {
         context: {
           type: 'object',
           additionalProperties: false,
-          required: ['project'],
           properties: {
-            project: { type: 'string', description: 'Project identifier (repository path or portable slug)' },
             file: { type: 'string' },
             tool: { type: 'string' }
           }
         }
       }
     },
-    description: '{ errorText, errorType, resolution, sourceExcerpt, cause?, context }'
+    description: '{ errorText, errorType, resolution, sourceExcerpt, cause?, context? }'
   },
 
   discovery: {
@@ -139,7 +132,7 @@ export const RECORD_TYPE_DEFINITIONS: Record<string, RecordTypeDefinition> = {
     schema: {
       type: 'object',
       additionalProperties: false,
-      required: ['type', 'name', 'steps', 'context', 'sourceExcerpt'],
+      required: ['type', 'name', 'steps', 'sourceExcerpt'],
       properties: {
         type: { const: 'procedure' },
         name: { type: 'string' },
@@ -147,17 +140,10 @@ export const RECORD_TYPE_DEFINITIONS: Record<string, RecordTypeDefinition> = {
         prerequisites: { type: 'array', items: { type: 'string' } },
         verification: { type: 'string' },
         ...COMMON_OPTIONAL_PROPERTIES,
-        ...SOURCE_EXCERPT_PROPERTY,
-        context: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            project: { type: 'string', description: 'Project identifier (repository path or portable slug)' }
-          }
-        }
+        ...SOURCE_EXCERPT_PROPERTY
       }
     },
-    description: '{ name, steps[], sourceExcerpt, prerequisites?, verification?, context }'
+    description: '{ name, steps[], sourceExcerpt, prerequisites?, verification? }'
   },
 
   warning: {

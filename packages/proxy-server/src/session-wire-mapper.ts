@@ -1,4 +1,6 @@
 import {
+  MAX_TOOL_INPUT_CHARS,
+  MAX_TOOL_RESULT_CHARS,
   isPlainObject,
   normalizePortableProject,
   sha256Hex,
@@ -101,8 +103,9 @@ export function extractProjectMetaFromBody(
 ): { cwd?: string; project?: string } {
   if (!body) return {}
   if (provider === 'anthropic') {
+    const messages = Array.isArray(body.messages) ? body.messages : []
     const systemText = extractAnthropicSystemText(body.system)
-    const cwd = extractAnthropicCwd(systemText)
+    const cwd = extractAnthropicCwd(systemText, messages)
     const envText = extractAnthropicEnvBlock(systemText)
     const portable = normalizePortableProject(cwd, envText ? { text: envText } : undefined)
     return {
@@ -529,12 +532,12 @@ export function measureEventsChars(events: CoreTranscriptEvent[]): number {
     if (ev.type === 'user' || ev.type === 'assistant') {
       total += ev.text.length
     } else if (ev.type === 'tool_result') {
-      total += ev.outputText?.length ?? 0
+      total += Math.min(ev.outputText?.length ?? 0, MAX_TOOL_RESULT_CHARS)
     } else if (ev.type === 'tool_call') {
       total += ev.name.length
       if (ev.input !== undefined) {
         try {
-          total += JSON.stringify(ev.input).length
+          total += Math.min(JSON.stringify(ev.input).length, MAX_TOOL_INPUT_CHARS)
         } catch {
           // ignore non-serializable input
         }

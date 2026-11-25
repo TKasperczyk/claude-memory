@@ -371,7 +371,8 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         }
       }
 
-      // Prompt mentioning an unrelated git URL must NOT hijack repo:infra attribution
+      // Fail-closed: when embedder throws 503 and there are no exact error/command signals,
+      // broad-BM25-only matches must NOT be sent to reranker or injected (abstain cleanly).
       const res = await runPromptRetrieval({
         namespace: 'ret_fallback_ns',
         dbPool: pool,
@@ -384,9 +385,26 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         cwd: '/srv/infra'
       })
 
-      expect(res.status).toBe('injected')
-      expect(res.injectedIds).toEqual(['fb-rec-1'])
-      expect(res.telemetry?.rerankerFallback).toBe(true)
+      expect(res.status).toBe('no_matches')
+      expect(res.injectedIds).toEqual([])
+      expect(res.telemetry?.rerankerAbstained).toBe(true)
+      expect(res.telemetry?.abstainReason).toBe('embedding_unavailable')
+
+      // Exact error/command signal hits still pass fail-closed when embeddings are unavailable
+      const signalRes = await runPromptRetrieval({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: failingEmbedder,
+        llm: failingLlm,
+        sessionId: 'sess-fb-signal',
+        prompt: 'Error: proxy_read_timeout failed in Kubernetes Ingress NGINX',
+        turns: [],
+        cwd: '/srv/infra'
+      })
+      expect(signalRes.status).toBe('injected')
+      expect(signalRes.injectedIds).toEqual(['fb-rec-1'])
+      expect(signalRes.telemetry?.rerankerFallback).toBe(true)
 
       // Pre-aborted signal returns status: 'aborted' with 0 embed/LLM calls
       let abortedEmbedCalled = false

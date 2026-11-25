@@ -293,6 +293,12 @@ function parseExtractionRunRow(
     failedCount: clampSafeNonNegativeInt(normalizedRun.failedRecordCount ?? 0, 0),
     durationMs: clampSafeNonNegativeInt(normalizedRun.duration, 0),
     isIncremental: normalizedRun.isIncremental === true,
+    flushReason:
+      normalizedRun.flushReason === 'compaction'
+      || normalizedRun.flushReason === 'idle'
+      || normalizedRun.flushReason === 'marathon'
+        ? normalizedRun.flushReason
+        : null,
     skipReason:
       normalizedRun.skipReason === 'too_short' || normalizedRun.skipReason === 'no_records'
         ? normalizedRun.skipReason

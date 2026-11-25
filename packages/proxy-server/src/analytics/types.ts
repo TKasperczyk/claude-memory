@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite'
 import type {
   ExtractionFailure,
+  ExtractionFlushReason,
   ExtractionRecordSummary,
   ExtractionRunStatus,
   ExtractionWarning,
@@ -284,6 +285,7 @@ export interface ExtractionRunSummaryItem {
   failedCount: number
   durationMs: number
   isIncremental: boolean
+  flushReason: ExtractionFlushReason | null
   skipReason: 'too_short' | 'no_records' | null
   firstPrompt: string | null
   error: ExtractionFailure | null

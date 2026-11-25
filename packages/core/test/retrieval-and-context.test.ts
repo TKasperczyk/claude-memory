@@ -620,4 +620,134 @@ describe('retrieval scoring, MMR, suppression, relation expansion & context', ()
     expect(boundedWithEntity.slice(0, 2)).toEqual(['ENOENT', 'EACCES'])
     expect(boundedWithEntity).toContain('src/retrieval.ts')
   })
+
+  it('fails closed when prompt embedding is unavailable and enforces >= 0.55 similarity floor on shared scopes', async () => {
+    const sharedEnvLow = makeDiscovery('env-low', 'Low sim env fact', [0.5, Math.sqrt(1 - 0.25)], {
+      scope: 'environment',
+      project: ''
+    })
+    const sharedGlobalLow = makeDiscovery('global-low', 'Low sim global fact', [0.54, Math.sqrt(1 - 0.54 * 0.54)], {
+      scope: 'global',
+      project: ''
+    })
+    const sharedEnvHigh = makeDiscovery('env-high', 'High sim env fact', [0.6, 0.8], {
+      scope: 'environment',
+      project: ''
+    })
+    const projMedium = makeDiscovery('proj-med', 'Medium sim project fact', [0.5, Math.sqrt(1 - 0.25)], {
+      scope: 'project',
+      project: '/workspace/repo'
+    })
+    const signalRec = makeDiscovery('sig-env', 'Exact error match env fact', [0, 1], {
+      scope: 'environment',
+      project: ''
+    })
+
+    const settings: RetrievalSettings = {
+      ...DEFAULT_RETRIEVAL_SETTINGS,
+      enablePostRetrievalRerank: true,
+      stage1MinSimilarity: 0.45,
+      enableRelationExpansion: false,
+      enableTopicSuppression: false
+    }
+
+    // 1. Shared-scope similarity floor (>= 0.55) filters env-low (0.50) and global-low (0.54)
+    //    while keeping env-high (0.60), proj-med (0.50, project scope), and exact signal hits
+    let rerankCandidatesSeen: string[] = []
+    const storeFloor = {
+      hybridSearch: async (params: { keywordWeight: number; keywordQueries?: string[] }) => {
+        if (params.keywordWeight > 0) {
+          if (params.keywordQueries?.some(q => q.includes('EADDRINUSE'))) {
+            return [{ record: signalRec, score: 4.0, similarity: 0, keywordMatch: true, bm25Score: 4.0 }]
+          }
+          return [
+            { record: sharedEnvLow, score: 3.0, similarity: 0, keywordMatch: true, bm25Score: 3.0 },
+            { record: sharedGlobalLow, score: 3.0, similarity: 0, keywordMatch: true, bm25Score: 3.0 }
+          ]
+        }
+        return [
+          { record: sharedEnvLow, score: 0.5, similarity: 0.5, keywordMatch: false },
+          { record: sharedGlobalLow, score: 0.54, similarity: 0.54, keywordMatch: false },
+          { record: sharedEnvHigh, score: 0.6, similarity: 0.6, keywordMatch: false },
+          { record: projMedium, score: 0.5, similarity: 0.5, keywordMatch: false }
+        ]
+      },
+      getByIds: async () => [],
+      iterate: async function* () {}
+    } as unknown as MemoryStore
+
+    const resFloor = await retrieveContextCore(
+      {
+        prompt: 'Why did EADDRINUSE fail?',
+        cwd: '/workspace/repo',
+        project: '/workspace/repo',
+        signals: { errors: ['EADDRINUSE'], commands: [] },
+        settings,
+        injectionConfig: { maxRecords: 5, maxTokens: 2000 },
+        diagnostic: true
+      },
+      {
+        store: storeFloor,
+        embedder: { dimensions: 2, embed: async texts => texts.map(() => [1, 0]) },
+        llm: {
+          complete: async req => {
+            rerankCandidatesSeen = (req.messages[0]?.content ?? '').match(/\[(?:0|1|2|3|4)\]/g) ?? []
+            return {
+              toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+              usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+            }
+          }
+        }
+      }
+    )
+
+    const survivingIds = (resFloor.stage1Candidates ?? []).map(c => c.record.id)
+    expect(survivingIds).toContain('env-high')
+    expect(survivingIds).toContain('proj-med')
+    expect(survivingIds).toContain('sig-env')
+    expect(survivingIds).not.toContain('env-low')
+    expect(survivingIds).not.toContain('global-low')
+    expect(rerankCandidatesSeen.length).toBeGreaterThan(0)
+    expect(
+      resFloor.diagnostics?.search.nearMisses.some(
+        nm => nm.record.record.id === 'env-low' && nm.exclusionReasons.some(e => e.threshold === 0.55)
+      )
+    ).toBe(true)
+
+    // 2. Fail-closed when embedder throws: broad BM25 hits never reach reranker or fallback
+    let rerankerInvoked = false
+    const failingEmbedder: EmbeddingClient = {
+      dimensions: 2,
+      embed: async () => {
+        throw new Error('embedding timeout')
+      }
+    }
+    const resNoEmbed = await retrieveContextCore(
+      {
+        prompt: 'How is caching configured here?',
+        cwd: '/workspace/repo',
+        project: '/workspace/repo',
+        signals: { errors: [], commands: [] },
+        settings,
+        injectionConfig: { maxRecords: 5, maxTokens: 2000 }
+      },
+      {
+        store: storeFloor,
+        embedder: failingEmbedder,
+        llm: {
+          complete: async () => {
+            rerankerInvoked = true
+            return {
+              toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+              usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+            }
+          }
+        }
+      }
+    )
+    expect(rerankerInvoked).toBe(false)
+    expect(resNoEmbed.injectedRecords).toEqual([])
+    expect(resNoEmbed.telemetry?.rerankerAbstained).toBe(true)
+    expect(resNoEmbed.telemetry?.abstainReason).toBe('embedding_unavailable')
+  })
 })

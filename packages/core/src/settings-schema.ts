@@ -642,7 +642,7 @@ export const MAINTENANCE_FIELDS: SettingsFieldDefinition<keyof MaintenanceSettin
     step: 1,
     min: 1,
     kind: 'int',
-    default: 5,
+    default: 10,
     group: MAINTENANCE_GROUPS_META.lowUsage
   },
   {

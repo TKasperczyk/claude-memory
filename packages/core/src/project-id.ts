@@ -2,6 +2,7 @@ export interface PortableProject {
   scope: 'environment' | 'project'
   project: string
   cwd?: string
+  remoteSlug?: string
 }
 
 const POSIX_CATCH_ALL_EXACT = new Set(['/', '/root', '/home', '/Users', '~'])
@@ -142,15 +143,6 @@ export function normalizePortableProject(
     }
   }
 
-  const remoteSlug = hints?.text ? extractGitRemoteSlug(hints.text) : null
-  if (remoteSlug) {
-    return {
-      scope: 'project',
-      project: remoteSlug,
-      cwd: cleaned
-    }
-  }
-
   const segments = cleaned.split('/').filter(Boolean)
   const basename = segments[segments.length - 1]
   if (!basename) {
@@ -161,10 +153,13 @@ export function normalizePortableProject(
     }
   }
 
+  const remoteSlug = hints?.text ? extractGitRemoteSlug(hints.text) : null
+
   return {
     scope: 'project',
     project: `repo:${basename}`,
-    cwd: cleaned
+    cwd: cleaned,
+    ...(remoteSlug ? { remoteSlug } : {})
   }
 }
 

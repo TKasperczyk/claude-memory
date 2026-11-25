@@ -174,10 +174,6 @@ export function buildUpdates(
     updates.failureCount = (existing.failureCount ?? 0) + failureDelta
   }
 
-  if (incoming.scope === 'global' && existing.scope !== 'global') {
-    updates.scope = 'global'
-  }
-
   const isSharedScope = existing.scope === 'environment' || existing.scope === 'global'
   if (!isSharedScope && !existing.project && incoming.project) updates.project = incoming.project
   if (!existing.sourceSessionId && incoming.sourceSessionId) updates.sourceSessionId = incoming.sourceSessionId

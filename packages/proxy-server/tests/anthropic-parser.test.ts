@@ -496,7 +496,7 @@ describe('anthropic-parser.ts — Claude Code /v1/messages analysis & in-place m
       cwd: '/Users/alice/code/my-app'
     })
 
-    // Git URL explicitly INSIDE <env> still resolves to git: slug
+    // Git URL explicitly INSIDE <env> stays as remoteSlug metadata while project remains deterministic repo:<basename>
     const envRemoteBody = makeAnthropicBody([{ role: 'user', content: 'Check tests' }], {
       system: [
         {
@@ -510,7 +510,12 @@ describe('anthropic-parser.ts — Claude Code /v1/messages analysis & in-place m
       headers: baseHeaders,
       body: envRemoteBody
     })
-    expect(envRemoteRes.portableProject.project).toBe('git:github.com/acme/my-app')
+    expect(envRemoteRes.portableProject).toEqual({
+      scope: 'project',
+      project: 'repo:my-app',
+      cwd: '/Users/alice/code/my-app',
+      remoteSlug: 'git:github.com/acme/my-app'
+    })
 
     // 3. Empty string param sessionId falls back to valid wire sessionId (e.g. missing X-Memory-Session-Id)
     const emptyParamRes = analyzeAnthropicRequest({
@@ -757,5 +762,82 @@ describe('anthropic-parser.ts — Claude Code /v1/messages analysis & in-place m
     expect(serialized).toContain('Inspecting the build logs.')
     expect(serialized).toContain('bun test')
     expect(serialized).toContain('All tests passed')
+  })
+
+  it('extracts CWD and repo:<name> from Claude Code 2.1.332+ <system-reminder> # Environment block in messages[0] when body.system omits it', () => {
+    const cc21332Body = makeAnthropicBody(
+      [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: [
+                '<system-reminder>',
+                '# Environment',
+                'You have been invoked in the following environment: ',
+                ' - Primary working directory: /mnt/Programming/claude-memory',
+                ' - Is a git repository: true',
+                ' - Platform: linux',
+                '</system-reminder>'
+              ].join('\n')
+            },
+            { type: 'text', text: 'Where is the reranker configured?' }
+          ]
+        }
+      ],
+      {
+        system: [{ type: 'text', text: 'You are Claude Code.\n# Environment' }]
+      }
+    )
+
+    const res = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: { ...baseHeaders, 'user-agent': 'claude-cli/2.1.332 (external, cli)' },
+      body: cc21332Body
+    })
+    expect(res.eligible).toBe(true)
+    expect(res.kind).toBe('prompt')
+    expect(res.cwd).toBe('/mnt/Programming/claude-memory')
+    expect(res.portableProject).toEqual({
+      scope: 'project',
+      project: 'repo:claude-memory',
+      cwd: '/mnt/Programming/claude-memory'
+    })
+    expect(res.prompt?.cleanText).toBe('Where is the reranker configured?')
+
+    const snap = extractCompactObserveSnapshot(res, cc21332Body, '/v1/messages')
+    expect(snap?.cwd).toBe('/mnt/Programming/claude-memory')
+    expect(snap?.portableProject.project).toBe('repo:claude-memory')
+
+    // Ignores non-path prose, plain text, reminders without `# Environment`, and later turns
+    expect(
+      extractAnthropicCwd('', [
+        { role: 'user', content: 'Primary working directory: /spoofed/plain-text' }
+      ])
+    ).toBeUndefined()
+    expect(
+      extractAnthropicCwd('', [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: '<system-reminder>Hook note:\nPrimary working directory: /spoofed/no-heading</system-reminder>' },
+            { type: 'text', text: '<system-reminder>\n# Environment\n - Primary working directory: /real/project-dir\n</system-reminder>' }
+          ]
+        }
+      ])
+    ).toBe('/real/project-dir')
+    expect(
+      extractAnthropicCwd('', [
+        { role: 'user', content: 'Turn 1 without env' },
+        { role: 'assistant', content: 'ok' },
+        { role: 'user', content: '<system-reminder>\n# Environment\n - Primary working directory: /spoofed/later-turn\n</system-reminder>' }
+      ])
+    ).toBeUndefined()
+    expect(
+      extractAnthropicCwd('', [
+        { role: 'user', content: '<system-reminder>\n# Environment\n - Primary working directory: not-a-path\n</system-reminder>' }
+      ])
+    ).toBeUndefined()
   })
 })

@@ -7,6 +7,7 @@ import {
   runCrossTypeConsolidationCore,
   runCurrentnessCheckCore,
   runGlobalPromotionCore,
+  runLowUsageDeprecationCore,
   runQualityDeprecationCore,
   runStaleCheckCore,
   runWarningSynthesisRunnerCore,
@@ -55,6 +56,7 @@ const RETENTION_PRUNE_INTERVAL_MS = 24 * HOUR_MS
 export const SERVER_MAINTENANCE_OPERATIONS = [
   'quality-deprecation',
   'stale-check',
+  'low-usage-deprecation',
   'consolidation',
   'cross-type-consolidation',
   'conflict-resolution',
@@ -662,6 +664,18 @@ export class MaintenanceScheduler {
               store: yieldingStore,
               clock: this.clock
             })
+            break
+          case 'low-usage-deprecation':
+            opResult = persisted.autoExtract
+              ? await runLowUsageDeprecationCore(dryRun, maintenance, {
+                  store: yieldingStore,
+                  clock: this.clock
+                })
+              : {
+                  actions: [],
+                  summary: { candidates: 0, deprecated: 0, errors: 0, skippedAutoExtractDisabled: 1 },
+                  candidates: []
+                }
             break
           case 'consolidation':
             opResult = await runConsolidationCore(dryRun, maintenance, {

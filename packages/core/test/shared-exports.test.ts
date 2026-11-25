@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   CONTEXT_PREAMBLE,
+  DEFAULT_MAINTENANCE_SETTINGS,
   DEFAULT_RETRIEVAL_SETTINGS,
   GLOBAL_STATS_PROJECT_LABEL,
   SERVER_CONTEXT_PREAMBLE,
@@ -83,8 +84,9 @@ describe('shared @claude-memory/core exports', () => {
       text: 'origin https://github.com/Org/Repo.git'
     })).toEqual({
       scope: 'project',
-      project: 'git:github.com/Org/Repo',
-      cwd: '/home/alice/code/claude-memory'
+      project: 'repo:claude-memory',
+      cwd: '/home/alice/code/claude-memory',
+      remoteSlug: 'git:github.com/Org/Repo'
     })
     expect(normalizePortableProject('/home/alice/Downloads')).toEqual({
       scope: 'environment',
@@ -290,11 +292,16 @@ describe('shared @claude-memory/core exports', () => {
     expect(parsed?.ttlDays).toBe(14)
   })
 
-  it('defaults buildExtractionSystemPrompt to omit local CLAUDE.md/AGENTS.md/memory_write guidance', () => {
+  it('defaults buildExtractionSystemPrompt to omit local CLAUDE.md/AGENTS.md/memory_write guidance and uses persona-neutral admission rules', () => {
     const serverPrompt = buildExtractionSystemPrompt()
     expect(serverPrompt).not.toContain('CLAUDE.md')
     expect(serverPrompt).not.toContain('AGENTS.md')
     expect(serverPrompt).not.toContain('memory_write')
+    expect(serverPrompt).not.toContain('coding assistant transcripts')
+    expect(serverPrompt).toContain('Admission test (CRITICAL)')
+    expect(serverPrompt).toContain('Zero records is the normal result for most windows.')
+    expect(serverPrompt).not.toContain('"ephemeral":')
+    expect(DEFAULT_MAINTENANCE_SETTINGS.lowUsageHighRetrievalMin).toBe(10)
 
     const localPrompt = buildExtractionSystemPrompt({
       includeStaticDocsGuidance: true,

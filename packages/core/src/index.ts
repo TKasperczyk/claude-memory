@@ -9,6 +9,7 @@ export type {
   ErrorRecord,
   ExclusionReason,
   ExtractionFailure,
+  ExtractionFlushReason,
   ExtractionRecordOutcome,
   ExtractionRecordSummary,
   ExtractionReview,
@@ -515,6 +516,7 @@ export {
 } from './retrieval-reranker.js'
 
 export {
+  SHARED_SCOPE_MIN_SIMILARITY,
   applyMMR,
   applyRecentlyInjectedSuppression,
   buildKeywordQueries,
@@ -535,6 +537,9 @@ export {
 } from './retrieval.js'
 
 export {
+  MAX_TOOL_INPUT_CHARS,
+  MAX_TOOL_RESULT_CHARS,
+  NEW_EVENTS_BOUNDARY_MARKER,
   buildExtractionSystemPrompt,
   buildMemoryWriteHintSection,
   coerceExtractionResult,

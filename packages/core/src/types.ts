@@ -420,6 +420,8 @@ export type ExtractionFailure =
   | { kind: 'no_auth'; message: string }
   | { kind: 'internal_error'; message: string }
 
+export type ExtractionFlushReason = 'compaction' | 'idle' | 'marathon'
+
 export interface ExtractionRun {
   runId: string
   sessionId: string
@@ -438,6 +440,7 @@ export interface ExtractionRun {
   extractedEventCount?: number
   isIncremental?: boolean
   isReExtract?: boolean
+  flushReason?: ExtractionFlushReason
   hasRememberMarker?: boolean
   memoryWriteHints?: MemoryWriteHintEvent[]
   supersedesMissing?: number

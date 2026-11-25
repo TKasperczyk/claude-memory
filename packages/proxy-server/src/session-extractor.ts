@@ -10,11 +10,14 @@ import {
   ingestExtractedRecords,
   isCatchAllDirectory,
   isExtractionRunFailure,
+  normalizePortableProject,
   rateInjectedMemoriesCore,
   sanitizeExtractionFailure,
   type Clock,
+  type CoreTranscriptEvent,
   type EmbeddingClient,
   type ExtractionFailure,
+  type ExtractionFlushReason,
   type ExtractionRun,
   type IdGenerator,
   type LlmTransport,
@@ -46,10 +49,11 @@ import type { VectorIndexCache } from './vector-index.js'
 import type { WireProvider } from './wire-types.js'
 
 export const DEFAULT_EXTRACTION_MAX_TOKENS = 128_000
-export const DEFAULT_EXTRACTION_CHUNK_MAX_CHARS = 120_000
+export const DEFAULT_EXTRACTION_CHUNK_MAX_CHARS = 480_000
+export const MAX_INCREMENTAL_OVERLAP_CHARS = 12_000
 const MAX_TOKEN_SPLIT_RETRIES = 2
 
-export type FlushReason = 'compaction' | 'idle' | 'marathon'
+export type FlushReason = ExtractionFlushReason
 
 export interface SessionExtractorLogger {
   info(msg: string): void
@@ -108,6 +112,26 @@ function selectChunkEndIndex(
     endIdx = i + 1
   }
   return endIdx > lastExtractedIdx ? endIdx : snapshotEventsLength
+}
+
+function trimOverlapStartIndexByChars(
+  events: readonly CoreTranscriptEvent[],
+  startIdx: number,
+  lastExtractedIdx: number,
+  maxOverlapChars: number
+): number {
+  if (startIdx >= lastExtractedIdx || maxOverlapChars <= 0) return lastExtractedIdx
+  let accChars = 0
+  let chosenStart = lastExtractedIdx
+  for (let i = lastExtractedIdx - 1; i >= startIdx; i -= 1) {
+    const evChars = measureEventsChars([events[i]!])
+    if (accChars + evChars > maxOverlapChars) {
+      break
+    }
+    accChars += evChars
+    chosenStart = i
+  }
+  return chosenStart
 }
 
 /**
@@ -220,9 +244,13 @@ export async function extractSessionDelta(
     persisted.settings.maxTranscriptChars > 0
       ? persisted.settings.maxTranscriptChars
       : DEFAULT_EXTRACTION_CHUNK_MAX_CHARS
+  const maxNewEventsForTranscript = Math.max(
+    4_000,
+    Math.floor(configuredMaxTranscript * 0.85) - MAX_INCREMENTAL_OVERLAP_CHARS
+  )
   const chunkCharLimit = Math.max(
     4_000,
-    Math.min(configuredMaxTranscript, maxChunkChars ?? DEFAULT_EXTRACTION_CHUNK_MAX_CHARS)
+    Math.min(maxNewEventsForTranscript, maxChunkChars ?? DEFAULT_EXTRACTION_CHUNK_MAX_CHARS)
   )
   let windowEndIdx = selectChunkEndIndex(
     session.events,
@@ -238,6 +266,14 @@ export async function extractSessionDelta(
         persisted.settings.extractionContextOverlapTurns
       )
     : 0
+  if (startIdx < lastExtractedIdx) {
+    startIdx = trimOverlapStartIndexByChars(
+      session.events,
+      startIdx,
+      lastExtractedIdx,
+      MAX_INCREMENTAL_OVERLAP_CHARS
+    )
+  }
 
   let transcriptEvents = session.events.slice(startIdx, windowEndIdx)
   const minChars = Math.max(0, persisted.settings.extractionMinTokens) * 4
@@ -252,6 +288,11 @@ export async function extractSessionDelta(
   const runId = ids.nextId()
   const runStartedAt = clock.now()
   const isIncremental = lastExtractedIdx > 0 || session.extractedHighWater > 0
+  const normalizedSessionProject = session.project
+    ? normalizePortableProject(session.project).project
+    : session.cwd
+      ? normalizePortableProject(session.cwd).project
+      : ''
   const extractionMaxTokens = clampModelMaxTokens(
     persisted.settings.extractionModel,
     DEFAULT_EXTRACTION_MAX_TOKENS
@@ -264,15 +305,17 @@ export async function extractSessionDelta(
 
   try {
     for (let splitAttempt = 0; ; splitAttempt += 1) {
+      const overlapEventCount = Math.max(0, lastExtractedIdx - startIdx)
       extractResult = await extractRecordsCore(
         transcript,
         {
           sessionId,
           runId,
           cwd: session.cwd ?? '',
-          project: session.project || undefined,
+          project: normalizedSessionProject || undefined,
           injectedMemories: unratedMemories,
           isIncremental,
+          overlapEventCount,
           maxTranscriptChars: persisted.settings.maxTranscriptChars
         },
         {
@@ -500,6 +543,7 @@ export async function extractSessionDelta(
     ...(hasTokenUsage(totalTokenUsage) ? { tokenUsage: totalTokenUsage } : {}),
     extractedEventCount: runFailure ? undefined : windowEndIdx,
     ...(isIncremental ? { isIncremental: true } : {}),
+    flushReason: reason,
     ...(ingestResult?.supersedesMissing ? { supersedesMissing: ingestResult.supersedesMissing } : {}),
     ...(!sanitizedError && uniquePersistedIds.length === 0 ? { skipReason: 'no_records' as const } : {}),
     ...(sanitizedError ? { error: sanitizedError } : {})

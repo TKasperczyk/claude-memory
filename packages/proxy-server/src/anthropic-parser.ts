@@ -38,10 +38,90 @@ export type {
   ParsedWireRequest
 }
 
-const ANTHROPIC_ENV_BLOCK_RE = /<env\b[^>]*>[\s\S]*?<\/env\s*>/gi
-const ANTHROPIC_CWD_LINE_RE =
+const ANTHROPIC_PRIMARY_CWD_LINE_RE =
   /^[ \t]*(?:[-*•][ \t]+)?Primary working directory:[ \t]*([^\r\n]+?)[ \t]*\r?$/im
+const ANTHROPIC_FALLBACK_CWD_LINE_RE =
+  /^[ \t]*(?:[-*•][ \t]+)?(?:Current[ \t]+)?working directory:[ \t]*([^\r\n]+?)[ \t]*\r?$/im
+const ANTHROPIC_ENVIRONMENT_HEADING_RE = /^[ \t]*#[ \t]+Environment\b/im
+const PLAUSIBLE_CWD_PATH_RE = /^(?:\/|~(?:\/|$)|[A-Za-z]:[\\/])/
 const ANTHROPIC_TEXT_BLOCK_TYPES: ReadonlySet<string> = new Set(['text'])
+
+/**
+ * Linear O(n) scanner for `<tag ...>...</tag>` blocks, avoiding quadratic
+ * backtracking on unclosed tags in large user prompts on the `/prepare` hot path.
+ */
+function extractTaggedBlocksLinear(text: string, tagName: string): string[] {
+  if (!text) return []
+  const lower = text.toLowerCase()
+  const openPrefix = `<${tagName}`
+  const closePrefix = `</${tagName}`
+  const blocks: string[] = []
+  let pos = 0
+
+  while (pos < lower.length) {
+    const start = lower.indexOf(openPrefix, pos)
+    if (start === -1) break
+    const afterNameIdx = start + openPrefix.length
+    const afterNameCh = lower[afterNameIdx]
+    if (
+      afterNameCh !== undefined
+      && afterNameCh !== '>'
+      && afterNameCh !== ' '
+      && afterNameCh !== '\t'
+      && afterNameCh !== '\n'
+      && afterNameCh !== '\r'
+      && afterNameCh !== '/'
+    ) {
+      pos = afterNameIdx
+      continue
+    }
+    const openEnd = lower.indexOf('>', afterNameIdx)
+    if (openEnd === -1) break
+
+    let closeSearch = openEnd + 1
+    let closeEnd = -1
+    let closeStart = -1
+    while (closeSearch < lower.length) {
+      const candidate = lower.indexOf(closePrefix, closeSearch)
+      if (candidate === -1) break
+      const afterClose = candidate + closePrefix.length
+      let scan = afterClose
+      while (scan < lower.length && (lower[scan] === ' ' || lower[scan] === '\t' || lower[scan] === '\n' || lower[scan] === '\r')) {
+        scan += 1
+      }
+      if (lower[scan] === '>') {
+        closeStart = candidate
+        closeEnd = scan + 1
+        break
+      }
+      closeSearch = afterClose
+    }
+    if (closeEnd === -1 || closeStart === -1) break
+
+    blocks.push(text.slice(openEnd + 1, closeStart))
+    pos = closeEnd
+  }
+
+  return blocks
+}
+
+function matchAnthropicCwdLine(
+  text: string,
+  options: { requirePrimaryLabel: boolean; requirePlausiblePath: boolean }
+): string | undefined {
+  if (!text) return undefined
+  const patterns = options.requirePrimaryLabel
+    ? [ANTHROPIC_PRIMARY_CWD_LINE_RE]
+    : [ANTHROPIC_PRIMARY_CWD_LINE_RE, ANTHROPIC_FALLBACK_CWD_LINE_RE]
+  for (const re of patterns) {
+    const match = re.exec(text)
+    const candidate = match?.[1]?.trim()
+    if (!candidate) continue
+    if (options.requirePlausiblePath && !PLAUSIBLE_CWD_PATH_RE.test(candidate)) continue
+    return candidate
+  }
+  return undefined
+}
 
 export function extractAnthropicSystemText(system: unknown): string {
   if (typeof system === 'string') return system
@@ -56,14 +136,8 @@ export function extractAnthropicSystemText(system: unknown): string {
 }
 
 export function extractAnthropicEnvBlock(systemText: string): string {
-  if (!systemText) return ''
-  ANTHROPIC_ENV_BLOCK_RE.lastIndex = 0
-  const blocks: string[] = []
-  let match: RegExpExecArray | null
-  while ((match = ANTHROPIC_ENV_BLOCK_RE.exec(systemText)) !== null) {
-    blocks.push(match[0])
-  }
-  return blocks.join('\n')
+  const blocks = extractTaggedBlocksLinear(systemText, 'env')
+  return blocks.map(inner => `<env>${inner}</env>`).join('\n')
 }
 
 function systemMarksSubagent(system: unknown): boolean {
@@ -106,18 +180,37 @@ export function extractAnthropicMessageText(content: unknown): { rawText: string
   return extractTextContent(content, ANTHROPIC_TEXT_BLOCK_TYPES)
 }
 
-export function extractAnthropicCwd(systemText: string): string | undefined {
-  if (!systemText) return undefined
-  const envBlock = extractAnthropicEnvBlock(systemText)
-  if (envBlock) {
-    const inner = envBlock.replace(/<\/?env\b[^>]*>/gi, '\n')
-    const envMatch = ANTHROPIC_CWD_LINE_RE.exec(inner)
-    const envCwd = envMatch?.[1]?.trim()
-    if (envCwd) return envCwd
+export function extractAnthropicCwd(systemText: string, messages?: unknown[]): string | undefined {
+  if (systemText) {
+    for (const inner of extractTaggedBlocksLinear(systemText, 'env')) {
+      const envCwd = matchAnthropicCwdLine(inner, { requirePrimaryLabel: false, requirePlausiblePath: false })
+      if (envCwd) return envCwd
+    }
+    const systemCwd = matchAnthropicCwdLine(systemText, { requirePrimaryLabel: false, requirePlausiblePath: false })
+    if (systemCwd) return systemCwd
   }
-  const fallbackMatch = ANTHROPIC_CWD_LINE_RE.exec(systemText)
-  const rawCwd = fallbackMatch?.[1]?.trim()
-  return rawCwd && rawCwd.length > 0 ? rawCwd : undefined
+
+  // Claude Code 2.1.332+ places `# Environment` / `Primary working directory:` inside a
+  // `<system-reminder>` block in `messages[0]` rather than `body.system`. Restrict strictly
+  // to `messages[0]` and require the `# Environment` heading + `Primary working directory:`
+  // label so arbitrary reminders or later user turns cannot spoof project attribution.
+  const firstMsg = Array.isArray(messages) ? messages[0] : undefined
+  if (isPlainObject(firstMsg) && firstMsg.role === 'user') {
+    const { rawText } = extractAnthropicMessageText(firstMsg.content)
+    if (rawText) {
+      for (const inner of extractTaggedBlocksLinear(rawText, 'env')) {
+        const cwd = matchAnthropicCwdLine(inner, { requirePrimaryLabel: true, requirePlausiblePath: true })
+        if (cwd) return cwd
+      }
+      for (const inner of extractTaggedBlocksLinear(rawText, 'system-reminder')) {
+        if (!ANTHROPIC_ENVIRONMENT_HEADING_RE.test(inner)) continue
+        const cwd = matchAnthropicCwdLine(inner, { requirePrimaryLabel: true, requirePlausiblePath: true })
+        if (cwd) return cwd
+      }
+    }
+  }
+
+  return undefined
 }
 
 export function extractAnthropicToolCommand(input: unknown): string {
@@ -186,12 +279,12 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     return makeNoopWireResult('anthropic')
   }
 
+  const messages = Array.isArray(body.messages) ? body.messages : []
   const systemText = extractAnthropicSystemText(body.system)
-  const cwd = extractAnthropicCwd(systemText)
+  const cwd = extractAnthropicCwd(systemText, messages)
   const envText = extractAnthropicEnvBlock(systemText)
   const portableProject = normalizePortableProject(cwd, envText ? { text: envText } : undefined)
 
-  const messages = Array.isArray(body.messages) ? body.messages : []
   const itemCount = messages.length
   const progressBytes = estimateProgressBytes(messages)
 

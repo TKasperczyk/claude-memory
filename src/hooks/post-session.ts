@@ -168,6 +168,7 @@ export async function handlePostSession(
   // Incremental extraction: skip if no new events since last extraction
   const priorEventCount = options.previousExtractionEventCount
   let isIncremental = false
+  let overlapEventCount = 0
   let extractionTranscript = fullTranscript
 
   if (priorEventCount !== undefined && priorEventCount > 0) {
@@ -191,6 +192,7 @@ export async function handlePostSession(
     const overlapTurns = options.contextOverlapTurns ?? settings.extractionContextOverlapTurns
     const extractionBoundary = Math.min(priorEventCount, totalEventCount)
     const startIndex = computeIncrementalStartIndex(fullTranscript.events, extractionBoundary, overlapTurns)
+    overlapEventCount = Math.max(0, extractionBoundary - startIndex)
     extractionTranscript = sliceTranscript(fullTranscript, startIndex)
     timings.slice = Date.now() - sliceStart
     isIncremental = true
@@ -251,6 +253,7 @@ export async function handlePostSession(
     memoryWriteHints,
     staticDocsDigest: staticDocs.digest || undefined,
     isIncremental,
+    overlapEventCount,
     maxTranscriptChars: settings.maxTranscriptChars
   }, config)
   timings.llm = Date.now() - llmStart

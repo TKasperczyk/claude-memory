@@ -52,7 +52,8 @@ export const DEFAULT_MAX_OBSERVE_QUEUE = 256
 export const DEFAULT_OBSERVE_CONCURRENCY = 4
 export const DEFAULT_SESSION_IDLE_MS = 15 * 60 * 1000
 export const DEFAULT_IDLE_SWEEP_INTERVAL_MS = 60 * 1000
-export const MARATHON_CHAR_THRESHOLD = 80_000
+export const MARATHON_CHAR_THRESHOLD = 400_000
+export const DEFAULT_MARATHON_COOLDOWN_MS = 30 * 60 * 1000
 export const DEFAULT_EXTRACTION_FAILURE_BACKOFF_BASE_MS = 60 * 1000
 export const DEFAULT_EXTRACTION_FAILURE_BACKOFF_MAX_MS = HOUR_MS
 export const DEFAULT_MAX_FAILED_IDLE_RETENTION_MS = DAY_MS
@@ -78,6 +79,7 @@ export interface SessionObserverOptions {
   maxQueueSize?: number
   concurrency?: number
   marathonCharThreshold?: number
+  marathonCooldownMs?: number
   maxExtractionChunkChars?: number
   failureBackoffBaseMs?: number
   failureBackoffMaxMs?: number
@@ -197,6 +199,7 @@ export class SessionObserver {
   private readonly maxQueueSize: number
   private readonly concurrency: number
   private readonly marathonCharThreshold: number
+  private readonly marathonCooldownMs: number
   private readonly maxExtractionChunkChars?: number
   private readonly failureBackoffBaseMs: number
   private readonly failureBackoffMaxMs: number
@@ -216,6 +219,7 @@ export class SessionObserver {
   private readonly pendingFlushCounts = new Map<string, number>()
   private readonly preFlushQueues = new Map<string, ObservePayload[]>()
   private readonly sessionApiKeys = new Map<string, CachedSessionApiKey>()
+  private readonly lastMarathonRunAt = new Map<string, number>()
   private readonly trackedActiveNamespaces = new Set<string>()
   private readonly preparedSnapshots = new Map<string, CachedPreparedSnapshot>()
   private readonly preparedSnapshotNamespaceBytes = new Map<string, number>()
@@ -242,6 +246,7 @@ export class SessionObserver {
     this.maxQueueSize = Math.max(1, Math.trunc(options.maxQueueSize ?? DEFAULT_MAX_OBSERVE_QUEUE))
     this.concurrency = Math.max(1, Math.trunc(options.concurrency ?? DEFAULT_OBSERVE_CONCURRENCY))
     this.marathonCharThreshold = Math.max(1, Math.trunc(options.marathonCharThreshold ?? MARATHON_CHAR_THRESHOLD))
+    this.marathonCooldownMs = Math.max(0, Math.trunc(options.marathonCooldownMs ?? DEFAULT_MARATHON_COOLDOWN_MS))
     this.maxExtractionChunkChars =
       options.maxExtractionChunkChars !== undefined
         ? Math.max(1, Math.trunc(options.maxExtractionChunkChars))
@@ -314,6 +319,7 @@ export class SessionObserver {
     }
 
     this.sessionApiKeys.clear()
+    this.lastMarathonRunAt.clear()
     if (this.ownsApiKeyRegistry) {
       for (const ns of this.trackedActiveNamespaces) {
         this.apiKeyRegistry.clearNamespace(ns)
@@ -736,7 +742,9 @@ export class SessionObserver {
             // Bug #3a & #8: Prune idle session events while retaining watermark & suppression state.
             if (observerStore.pruneIdleSessionRetainingWatermark(item.sessionId, latest.lastSeenAt, item.provider)) {
               prunedCount += 1
-              this.sessionApiKeys.delete(`${ns}\0${item.provider}\0${item.sessionId}`)
+              const sessionKey = `${ns}\0${item.provider}\0${item.sessionId}`
+              this.sessionApiKeys.delete(sessionKey)
+              this.lastMarathonRunAt.delete(sessionKey)
               if (observerStore.listSessionProviders(item.sessionId).length === 0) {
                 this.sessionApiKeys.delete(`${ns}\0${item.sessionId}`)
               }
@@ -1160,7 +1168,16 @@ export class SessionObserver {
       const unextractedSlice = updated.events.slice(updated.lastExtractedEventIdx)
       const unextractedChars = measureEventsChars(unextractedSlice)
       if (unextractedChars > this.marathonCharThreshold) {
-        await this.extractSessionDeltaUnlocked(
+        const marathonKey = `${namespace}\0${payload.provider}\0${payload.sessionId}`
+        const lastMarathonAt = this.lastMarathonRunAt.get(marathonKey)
+        const cooldownElapsed =
+          this.marathonCooldownMs === 0
+          || lastMarathonAt === undefined
+          || now - lastMarathonAt >= this.marathonCooldownMs
+        if (!cooldownElapsed) {
+          return
+        }
+        const outcome = await this.extractSessionDeltaUnlocked(
           namespace,
           payload.sessionId,
           'marathon',
@@ -1168,8 +1185,23 @@ export class SessionObserver {
           payload.provider,
           now
         )
+        if (outcome.ok && !outcome.skipped) {
+          this.recordMarathonRunAt(marathonKey, this.clock.now())
+        }
       }
     })
+  }
+
+  private recordMarathonRunAt(key: string, timestampMs: number): void {
+    if (this.lastMarathonRunAt.has(key)) {
+      this.lastMarathonRunAt.delete(key)
+    } else if (this.lastMarathonRunAt.size >= MAX_SESSION_API_KEYS) {
+      const oldestKey = this.lastMarathonRunAt.keys().next().value
+      if (oldestKey !== undefined) {
+        this.lastMarathonRunAt.delete(oldestKey)
+      }
+    }
+    this.lastMarathonRunAt.set(key, timestampMs)
   }
 
   private async extractSessionChunksUnlocked(

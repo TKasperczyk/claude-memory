@@ -1,9 +1,13 @@
 import { createHash } from 'crypto'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  NEW_EVENTS_BOUNDARY_MARKER,
   buildCacheControl,
+  buildUpdates,
+  coerceExtractionResult,
   extractRecordsCore,
   formatTranscript,
+  getRecordSchemaOneOf,
   ingestExtractedRecords,
   mergeRecords,
   normalizePortableProject,
@@ -404,10 +408,84 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
 
     expect(extracted.records).toHaveLength(1)
     expect(extracted.records[0].id).toBe('id-1')
-    expect(extracted.records[0].scope).toBe('environment')
-    expect(extracted.records[0].project).toBe('')
+    // LLM-emitted project '/catch-all' is ignored in favor of authoritative context.project '/repo'
+    expect(extracted.records[0].scope).toBe('project')
+    expect(extracted.records[0].project).toBe('/repo')
     expect(extracted.helpfulMemoryIds).toEqual(['mem-1'])
     expect(extracted.usefulnessRated).toBe(true)
+
+    // Catch-all session context downgrades to environment with empty project, and global scope clears project
+    const catchAllCoerced = coerceExtractionResult(
+      {
+        records: [
+          {
+            type: 'discovery',
+            what: 'Catch-all session fact',
+            where: 'host',
+            evidence: 'observed',
+            confidence: 'verified',
+            scope: 'project',
+            project: '/llm-invented-repo',
+            sourceExcerpt: 'observed'
+          },
+          {
+            type: 'warning',
+            avoid: 'old flag',
+            useInstead: 'new flag',
+            reason: 'breaks on v2',
+            severity: 'warning',
+            scope: 'global',
+            project: '/llm-invented-repo',
+            sourceExcerpt: 'breaks on v2'
+          }
+        ]
+      },
+      { sessionId: 's-ca', cwd: '/catch-all', project: '/catch-all' },
+      { isCatchAllProject: p => p === '/catch-all' }
+    )
+    expect(catchAllCoerced).toHaveLength(2)
+    expect(catchAllCoerced[0].scope).toBe('environment')
+    expect(catchAllCoerced[0].project).toBe('')
+    expect(catchAllCoerced[1].scope).toBe('global')
+    expect(catchAllCoerced[1].project).toBe('')
+
+    // Tool schema omits project field and ephemeral volatility
+    for (const schema of getRecordSchemaOneOf()) {
+      const props = (schema.properties ?? {}) as Record<string, any>
+      expect(props.project).toBeUndefined()
+      expect(props.volatility?.enum).toEqual(['stable', 'evolving'])
+      if (props.context?.properties) {
+        expect(props.context.properties.project).toBeUndefined()
+      }
+    }
+
+    // buildUpdates never ratchets project scope up to global
+    const projExisting: DiscoveryRecord = {
+      id: 'p-1',
+      type: 'discovery',
+      what: 'Project fact',
+      where: 'src/a.ts',
+      evidence: 'ok',
+      confidence: 'verified',
+      scope: 'project',
+      project: 'repo:alpha'
+    }
+    const globalIncoming: DiscoveryRecord = { ...projExisting, id: 'p-2', scope: 'global', project: '' }
+    expect(buildUpdates(projExisting, globalIncoming, 5000).scope).toBeUndefined()
+
+    // formatTranscript inserts boundary marker between overlap and new events, and drops orphan marker when truncated
+    const overlapEvents = [
+      { type: 'user' as const, text: 'Prior turn context' },
+      { type: 'assistant' as const, text: 'Prior reply context' },
+      { type: 'user' as const, text: 'New turn prompt' }
+    ]
+    const withBoundary = formatTranscript(overlapEvents, 10_000, { overlapEventCount: 2 })
+    expect(withBoundary).toContain(NEW_EVENTS_BOUNDARY_MARKER)
+    expect(withBoundary.indexOf('Prior reply context')).toBeLessThan(withBoundary.indexOf(NEW_EVENTS_BOUNDARY_MARKER))
+    expect(withBoundary.indexOf(NEW_EVENTS_BOUNDARY_MARKER)).toBeLessThan(withBoundary.indexOf('New turn prompt'))
+    const budgetTruncated = formatTranscript(overlapEvents, 40, { overlapEventCount: 2 })
+    expect(budgetTruncated).toContain('New turn prompt')
+    expect(budgetTruncated).not.toContain(NEW_EVENTS_BOUNDARY_MARKER)
 
     const rated = await rateInjectedMemoriesCore(
       transcript,

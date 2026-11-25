@@ -79,6 +79,7 @@ const STAGE1_POOL_LIMIT = 25
 const RRF_K = 60
 const RRF_TIE_EPSILON = 1e-6
 const UTILITY_NUDGE_WEIGHT = 0.005
+export const SHARED_SCOPE_MIN_SIMILARITY = 0.55
 
 function assignTieAwareDenseRanks<T>(
   items: readonly T[],
@@ -592,7 +593,11 @@ export async function runStage1Stage2Retrieval(args: {
   }
 
   upsertBm25(signalBm25Results, true)
-  upsertBm25(broadBm25Results, false)
+  // Fail closed when prompt embedding is unavailable: never admit broad-BM25-only
+  // candidates to Stage-1/Stage-2, keeping only exact error/command signal hits.
+  if (rawPromptEmbedding) {
+    upsertBm25(broadBm25Results, false)
+  }
 
   const vecRanks = assignTieAwareDenseRanks(vectorResults, hit => hit.similarity)
   vectorResults.forEach((hit, idx) => {
@@ -642,7 +647,28 @@ export async function runStage1Stage2Retrieval(args: {
     entry.fusionScore = vecRrf + bm25Rrf + signalBoost + projectNudge + utilityNudge
   }
 
-  const stage1Sorted = Array.from(merged.values())
+  const searchNearMisses = diagnostic ? new Map<string, NearMissRecord>() : null
+  const sharedScopeMinSimilarity = Math.max(SHARED_SCOPE_MIN_SIMILARITY, stage1MinSimilarity)
+  const stage1Eligible: Stage1Entry[] = []
+  let sharedScopeFilteredCount = 0
+
+  for (const entry of merged.values()) {
+    const rec = entry.item.record
+    const isSharedScope = rec.scope === 'global' || rec.scope === 'environment'
+    if (isSharedScope && !entry.signalMatch && entry.item.similarity < sharedScopeMinSimilarity) {
+      sharedScopeFilteredCount += 1
+      if (diagnostic && searchNearMisses) {
+        searchNearMisses.set(rec.id, {
+          record: entry.item,
+          exclusionReasons: [buildExclusionReason('similarity_below_threshold', sharedScopeMinSimilarity, entry.item.similarity)]
+        })
+      }
+      continue
+    }
+    stage1Eligible.push(entry)
+  }
+
+  const stage1Sorted = stage1Eligible
     .sort((a, b) => {
       if (b.fusionScore !== a.fusionScore) return b.fusionScore - a.fusionScore
       if (b.smoothedUtility !== a.smoothedUtility) return b.smoothedUtility - a.smoothedUtility
@@ -650,7 +676,6 @@ export async function runStage1Stage2Retrieval(args: {
       return (b.item.bm25Score ?? 0) - (a.item.bm25Score ?? 0)
     })
   const stage1Candidates = stage1Sorted.map(entry => entry.item)
-  const searchNearMisses = diagnostic ? new Map<string, NearMissRecord>() : null
 
   let remaining = stage1Candidates
   let suppressedCount = 0
@@ -672,7 +697,13 @@ export async function runStage1Stage2Retrieval(args: {
 
   if (remaining.length === 0) {
     rerankerAbstained = true
-    abstainReason = stage1Candidates.length > 0 ? 'all_candidates_suppressed' : 'no_stage1_candidates'
+    abstainReason = stage1Candidates.length > 0
+      ? 'all_candidates_suppressed'
+      : sharedScopeFilteredCount > 0
+        ? 'below_stage1_floor'
+        : !rawPromptEmbedding && rawSemanticQuery
+          ? 'embedding_unavailable'
+          : 'no_stage1_candidates'
   } else {
     const maxSimilarity = remaining.reduce((max, c) => Math.max(max, c.similarity), 0)
     const maxBm25 = remaining.reduce((max, c) => Math.max(max, c.bm25Score ?? 0), 0)
@@ -741,7 +772,7 @@ export async function runStage1Stage2Retrieval(args: {
         rerankerFallback = true
         const fallbackCandidates = remaining.filter(candidate => {
           if (signalBm25Ids.has(candidate.record.id)) return true
-          if (!rawPromptEmbedding) return candidate.keywordMatch
+          if (!rawPromptEmbedding) return false
           const entry = merged.get(candidate.record.id)
           const relevance = entry?.relevance ?? candidate.score
           return candidate.similarity >= settings.minSemanticSimilarity && relevance >= settings.minScore

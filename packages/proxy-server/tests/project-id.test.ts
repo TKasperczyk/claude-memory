@@ -134,8 +134,9 @@ describe('portable project normalization (@claude-memory/core)', () => {
       })
     ).toEqual({
       scope: 'project',
-      project: 'git:github.com/acme/widget-svc',
-      cwd: '/Users/alice/work/local-folder'
+      project: 'repo:local-folder',
+      cwd: '/Users/alice/work/local-folder',
+      remoteSlug: 'git:github.com/acme/widget-svc'
     })
 
     // Casual URL does not override repo:<basename>

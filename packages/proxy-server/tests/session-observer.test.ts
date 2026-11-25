@@ -4,16 +4,29 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'bun:test'
 import {
   DEFAULT_SERVER_EMBEDDING_DIM,
+  MAX_TOOL_INPUT_CHARS,
+  MAX_TOOL_RESULT_CHARS,
+  NEW_EVENTS_BOUNDARY_MARKER,
   type DiscoveryRecord,
   type EmbeddingClient,
   type ExtractionRun,
   type LlmCompletionRequest,
   type LlmTransport
 } from '@claude-memory/core'
+import { listExtractionRuns } from '../src/analytics/queries.js'
 import { analyzeAnthropicRequest } from '../src/anthropic-parser.js'
 import { NamespaceDbPool } from '../src/db.js'
 import { SERVER_CONTEXT_PREAMBLE } from '../src/retrieval-service.js'
-import { SessionObserver } from '../src/session-observer.js'
+import {
+  DEFAULT_EXTRACTION_CHUNK_MAX_CHARS,
+  MAX_INCREMENTAL_OVERLAP_CHARS
+} from '../src/session-extractor.js'
+import {
+  DEFAULT_MARATHON_COOLDOWN_MS,
+  MARATHON_CHAR_THRESHOLD,
+  SessionObserver
+} from '../src/session-observer.js'
+import { measureEventsChars } from '../src/session-wire-mapper.js'
 import {
   SqliteSessionObserverStore,
   createNamespaceAdapters
@@ -2802,6 +2815,147 @@ describe('session-observer.ts — async observer, triggers, reconciliation & rat
         assistantText: 'ok'
       })
       expect(observer.getNamespaceApiKey('ns_shared_keys')).toBeUndefined()
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('enforces 400k/30m marathon cadence, caps tool measurement, bounds overlap to 12k with boundary marker, and persists flushReason', async () => {
+    expect(MARATHON_CHAR_THRESHOLD).toBe(400_000)
+    expect(DEFAULT_MARATHON_COOLDOWN_MS).toBe(30 * 60 * 1000)
+    expect(DEFAULT_EXTRACTION_CHUNK_MAX_CHARS).toBe(480_000)
+    expect(MAX_INCREMENTAL_OVERLAP_CHARS).toBe(12_000)
+
+    // P0 #2: Single massive tool output / input is capped to extractor truncation limits when measuring
+    expect(
+      measureEventsChars([
+        { type: 'tool_result', name: 'Bash', outputText: 'z'.repeat(500_000) },
+        { type: 'tool_call', name: 'Write', input: { content: 'q'.repeat(500_000) } }
+      ])
+    ).toBe(MAX_TOOL_RESULT_CHARS + 'Write'.length + MAX_TOOL_INPUT_CHARS)
+
+    const root = makeTempDir()
+    let now = 50_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+
+    const capturedPrompts: string[] = []
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest) {
+        capturedPrompts.push(req.messages[0]?.content ?? '')
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 100, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      marathonCharThreshold: 2_000,
+      marathonCooldownMs: 30 * 60 * 1000,
+      clock
+    })
+
+    try {
+      const turn1 = `TURN1_MARKER ${'a'.repeat(2_500)}`
+      const turn2 = `TURN2_MARKER ${'b'.repeat(2_500)}`
+      const turn3 = `TURN3_MARKER ${'c'.repeat(2_500)}`
+
+      // 1. First marathon run fires immediately when unextracted chars > threshold
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cadence',
+        namespace: 'obs_cadence_ns',
+        requestBody: JSON.stringify({ messages: [{ role: 'user', content: turn1 }] }),
+        assistantText: `REPLY1 ${'r'.repeat(10_500)}`
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+      expect(capturedPrompts).toHaveLength(1)
+
+      // 2. Second huge turn 5 minutes later (inside 30m marathon cooldown) does NOT trigger marathon
+      now += 5 * 60 * 1000
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cadence',
+        namespace: 'obs_cadence_ns',
+        requestBody: JSON.stringify({
+          messages: [
+            { role: 'user', content: turn1 },
+            { role: 'assistant', content: `REPLY1 ${'r'.repeat(10_500)}` },
+            { role: 'user', content: turn2 }
+          ]
+        }),
+        assistantText: 'REPLY2 short'
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+      expect(capturedPrompts).toHaveLength(1)
+
+      // 3. Turn 3 after 30 minutes triggers marathon, caps overlap to <=12k (keeping REPLY1 ~10.5k, dropping TURN1 ~2.5k),
+      //    and inserts literal NEW_EVENTS_BOUNDARY_MARKER between prior overlap and new events!
+      now += 26 * 60 * 1000
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cadence',
+        namespace: 'obs_cadence_ns',
+        requestBody: JSON.stringify({
+          messages: [
+            { role: 'user', content: turn1 },
+            { role: 'assistant', content: `REPLY1 ${'r'.repeat(10_500)}` },
+            { role: 'user', content: turn2 },
+            { role: 'assistant', content: 'REPLY2 short' },
+            { role: 'user', content: turn3 }
+          ]
+        }),
+        assistantText: 'REPLY3 short'
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+      expect(capturedPrompts).toHaveLength(2)
+
+      const secondPrompt = capturedPrompts[1]!
+      const transcriptBody = secondPrompt.slice(secondPrompt.indexOf('Transcript:\n'))
+      expect(transcriptBody).toContain(NEW_EVENTS_BOUNDARY_MARKER)
+      expect(transcriptBody).toContain('REPLY1')
+      expect(transcriptBody).not.toContain('TURN1_MARKER')
+      expect(transcriptBody.indexOf('REPLY1')).toBeLessThan(transcriptBody.indexOf(NEW_EVENTS_BOUNDARY_MARKER))
+      expect(transcriptBody.indexOf(NEW_EVENTS_BOUNDARY_MARKER)).toBeLessThan(transcriptBody.indexOf('TURN2_MARKER'))
+
+      // 4. Compaction flush ignores marathon cooldown and persists flushReason: 'compaction'
+      now += 60 * 1000
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cadence',
+        namespace: 'obs_cadence_ns',
+        requestBody: JSON.stringify({
+          messages: [
+            { role: 'user', content: turn1 },
+            { role: 'assistant', content: `REPLY1 ${'r'.repeat(10_500)}` },
+            { role: 'user', content: turn2 },
+            { role: 'assistant', content: 'REPLY2 short' },
+            { role: 'user', content: turn3 },
+            { role: 'assistant', content: 'REPLY3 short' },
+            { role: 'user', content: 'TURN4_COMPACTION final prompt before compaction with enough text to pass min tokens threshold' }
+          ]
+        }),
+        assistantText: 'REPLY4 final answer'
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+      await observer.flushSession('obs_cadence_ns', 'sess-cadence', 'compaction', { provider: 'anthropic' })
+      expect(capturedPrompts).toHaveLength(3)
+
+      const runsRes = listExtractionRuns(pool.getDb('obs_cadence_ns'), 'obs_cadence_ns', { limit: 10 })
+      const reasons = runsRes.runs.map(r => r.flushReason)
+      expect(reasons).toEqual(['compaction', 'marathon', 'marathon'])
     } finally {
       await observer.stop()
       pool.closeAll()
