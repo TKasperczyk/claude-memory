@@ -1,4 +1,4 @@
-import type { Database } from 'bun:sqlite'
+import type { Database, SQLQueryBindings } from 'bun:sqlite'
 
 export const FTS_SMALL_CORPUS_THRESHOLD = 25
 export const MAX_FTS_TOKENS = 32
@@ -43,6 +43,30 @@ export function escapeSqlLike(value: string): string {
     .replace(/\\/g, '\\\\')
     .replace(/%/g, '\\%')
     .replace(/_/g, '\\_')
+}
+
+/**
+ * Builds a SQL WHERE clause matching a project column.
+ * - Qualified filters (`repo:*`, paths containing `/` or `\`) match strictly.
+ * - Clean canonical project names (`varde`, `ai-proxy`) match all equivalent
+ *   stored forms (`varde`, `repo:varde`, `.../varde`, `...\varde`, with optional
+ *   trailing path separators). Uses `\\\\` so SQLite's `ESCAPE '\'` requires a
+ *   literal backslash rather than degrading to a suffix match.
+ */
+export function buildProjectFilterSql(
+  columnSql: string,
+  rawProject: string
+): { clause: string; params: SQLQueryBindings[] } {
+  const trimmed = rawProject.trim()
+  if (/^repo:/i.test(trimmed) || trimmed.includes('/') || trimmed.includes('\\')) {
+    return { clause: `${columnSql} = ?`, params: [trimmed] }
+  }
+  const escaped = escapeSqlLike(trimmed)
+  const normCol = `lower(rtrim(${columnSql}, '/\\'))`
+  return {
+    clause: `(${normCol} = lower(?) OR ${normCol} = lower(?) OR ${normCol} LIKE lower(?) ESCAPE '\\' OR ${normCol} LIKE lower(?) ESCAPE '\\')`,
+    params: [trimmed, `repo:${trimmed}`, `%/${escaped}`, `%\\\\${escaped}`]
+  }
 }
 
 export function parseJsonArraySafe(raw: string | null | undefined): unknown[] {

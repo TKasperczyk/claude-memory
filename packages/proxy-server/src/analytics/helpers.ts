@@ -57,6 +57,24 @@ export function normalizeNullableText(raw: string | null | undefined): string | 
   return trimmed.length > 0 ? trimmed : null
 }
 
+/**
+ * Extracts a clean human-readable project basename from any stored project
+ * identifier (`repo:varde`, `/mnt/Programming/varde`, `github.com/org/ai-proxy`,
+ * `C:\Users\dev\app`). Returns `''` when empty or path-less.
+ */
+export function extractProjectDisplayName(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return ''
+  let s = raw.trim().replace(/^repo:/i, '').trim()
+  if (!s) return ''
+  s = s.replace(/[\\/]+$/, '').trim()
+  if (!s) return ''
+  if (s.includes('/') || s.includes('\\')) {
+    const parts = s.split(/[\\/]+/).filter(Boolean)
+    return parts.length > 0 ? parts[parts.length - 1]!.trim() : ''
+  }
+  return s
+}
+
 export function sanitizePreviewText(raw: string | null | undefined, maxChars: number): string {
   if (typeof raw !== 'string' || raw.length === 0 || maxChars <= 0) return ''
   const stripped = stripInjectedAndMachineText(raw)

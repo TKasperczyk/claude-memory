@@ -52,6 +52,7 @@ import { validateNamespace, type NamespaceDbPool } from './db.js'
 import {
   FTS_SMALL_CORPUS_THRESHOLD,
   buildFtsMatchExpression,
+  buildProjectFilterSql,
   clampSafeInt,
   clampSafeNonNegativeInt,
   computeSmallCorpusLuceneBm25Scores,
@@ -2036,8 +2037,9 @@ export class SqliteMemoryStore implements MemoryStore {
     }
     const trimmedProject = options.project?.trim() ?? ''
     if (trimmedProject.length > 0) {
-      clauses.push('m.project = ?')
-      params.push(trimmedProject)
+      const pf = buildProjectFilterSql('m.project', trimmedProject)
+      clauses.push(pf.clause)
+      params.push(...pf.params)
     }
     if (options.deprecated === true) {
       clauses.push('m.deprecated != 0')

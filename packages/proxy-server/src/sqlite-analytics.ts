@@ -14,9 +14,12 @@ export {
   type ListRecordsSort
 } from './sqlite-memory-store.js'
 
+export { buildProjectFilterSql } from './sqlite-bm25.js'
+
 export {
   computeExtractionRunDenormColumns,
   extractHumanPromptPreview,
+  extractProjectDisplayName,
   formatFailureTriggerPreview,
   formatMeRecordPayload,
   formatReadableMemory,

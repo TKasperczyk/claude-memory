@@ -19,6 +19,7 @@ import {
   type RecordType
 } from '@claude-memory/core'
 import {
+  buildProjectFilterSql,
   clampSafeInt,
   clampSafeNonNegativeInt,
   escapeSqlLike
@@ -36,6 +37,7 @@ import {
   clientToProvider,
   computeEffectiveVerdict,
   extractHumanPromptPreview,
+  extractProjectDisplayName,
   finiteOrNull,
   formatMeRecordPayload,
   formatReadableMemory,
@@ -649,8 +651,9 @@ export function listSessions(
 
   const trimmedProject = options.project?.trim() ?? ''
   if (trimmedProject.length > 0) {
-    clauses.push('h.project = ?')
-    params.push(trimmedProject)
+    const pf = buildProjectFilterSql('h.project', trimmedProject)
+    clauses.push(pf.clause)
+    params.push(...pf.params)
   }
 
   if (typeof options.days === 'number' && Number.isFinite(options.days) && options.days > 0) {
@@ -1156,11 +1159,19 @@ function buildPoolOverviewMetrics(
     global: poolStats.byScope.global ?? 0
   }
 
-  const projectMap = new Map<string, { memoryCount: number; sessionCount: number }>()
+  const projectMap = new Map<string, { project: string; memoryCount: number; sessionCount: number }>()
   for (const [rawKey, count] of Object.entries(poolStats.byProject)) {
-    const key = rawKey.trim()
-    if (!key || key === GLOBAL_STATS_PROJECT_LABEL) continue
-    projectMap.set(key, { memoryCount: count, sessionCount: 0 })
+    const trimmed = rawKey.trim()
+    if (!trimmed || trimmed === GLOBAL_STATS_PROJECT_LABEL) continue
+    const display = extractProjectDisplayName(trimmed)
+    if (!display) continue
+    const normKey = display.toLowerCase()
+    const existing = projectMap.get(normKey)
+    if (existing) {
+      existing.memoryCount += count
+    } else {
+      projectMap.set(normKey, { project: display, memoryCount: count, sessionCount: 0 })
+    }
   }
   for (const row of db
     .query<{ project: string; cnt: number }, []>(
@@ -1170,21 +1181,17 @@ function buildPoolOverviewMetrics(
        GROUP BY project`
     )
     .all()) {
-    const key = row.project.trim()
-    if (!key) continue
-    const existing = projectMap.get(key)
+    const display = extractProjectDisplayName(row.project)
+    if (!display) continue
+    const normKey = display.toLowerCase()
+    const existing = projectMap.get(normKey)
     if (existing) {
-      existing.sessionCount = row.cnt
+      existing.sessionCount += row.cnt
     } else {
-      projectMap.set(key, { memoryCount: 0, sessionCount: row.cnt })
+      projectMap.set(normKey, { project: display, memoryCount: 0, sessionCount: row.cnt })
     }
   }
-  const byProject = Array.from(projectMap.entries())
-    .map(([project, counts]) => ({
-      project,
-      memoryCount: counts.memoryCount,
-      sessionCount: counts.sessionCount
-    }))
+  const byProject = Array.from(projectMap.values())
     .sort((a, b) =>
       b.memoryCount - a.memoryCount
       || b.sessionCount - a.sessionCount
@@ -1602,8 +1609,8 @@ function queryOverviewTopHelpful(
     .query<StoredMemoryRow, [number]>(
       `SELECT ${BASE_SELECT_SQL}
        FROM memories
-       WHERE deprecated = 0 AND retrieval_count > 0
-       ORDER BY CAST(usage_count AS REAL) / retrieval_count DESC,
+       WHERE deprecated = 0 AND retrieval_count > 0 AND usage_count > 0
+       ORDER BY CAST(usage_count + 1 AS REAL) / (retrieval_count + 3) DESC,
                 usage_count DESC,
                 retrieval_count DESC,
                 last_used DESC,

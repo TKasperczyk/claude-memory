@@ -2066,4 +2066,160 @@ describe('Simple Mode data quality — prompt cleanup, readable memories, recent
       pool.closeAll()
     }
   })
+
+  it('merges duplicate project path variants in overview byProject, matches canonical filters without suffix leaks, and Bayesian-ranks topHelpful', async () => {
+    const now = 1_764_100_000_000
+    const { pool, adapters, db } = createHarness('proj_merge_ns', now)
+    try {
+      // 1. Memories spread across repo:varde, /mnt/Programming/varde/, C:\work\varde, bare varde,
+      //    plus prefix/suffix lookalikes (repo:varde-msg, repo:myvarde) that MUST stay excluded.
+      await adapters.store.insert({
+        id: 'm-varde-1',
+        type: 'discovery',
+        scope: 'project',
+        what: 'Varde discovery via repo prefix',
+        where: 'src/varde.ts',
+        evidence: 'Observed in repo:varde',
+        confidence: 'verified',
+        project: 'repo:varde',
+        timestamp: now - 6_000,
+        retrievalCount: 1,
+        usageCount: 1
+      })
+      await adapters.store.insert({
+        id: 'm-varde-2',
+        type: 'discovery',
+        scope: 'project',
+        what: 'Varde discovery via POSIX path with trailing slash',
+        where: 'src/varde-worker.ts',
+        evidence: 'Observed in /mnt/Programming/varde/',
+        confidence: 'verified',
+        project: '/mnt/Programming/varde/',
+        timestamp: now - 5_000,
+        retrievalCount: 9,
+        usageCount: 6
+      })
+      await adapters.store.insert({
+        id: 'm-varde-3',
+        type: 'warning',
+        scope: 'project',
+        avoid: 'Varde warning via bare name',
+        useInstead: 'Use canonical helper',
+        reason: 'Must stay scoped',
+        severity: 'warning',
+        project: 'varde',
+        timestamp: now - 4_000,
+        retrievalCount: 5,
+        usageCount: 0
+      })
+      await adapters.store.insert({
+        id: 'm-varde-win',
+        type: 'discovery',
+        scope: 'project',
+        what: 'Varde discovery via Windows path',
+        where: 'src/win.ts',
+        evidence: 'Observed in C:\\work\\varde',
+        confidence: 'verified',
+        project: 'C:\\work\\varde',
+        timestamp: now - 3_000,
+        retrievalCount: 0,
+        usageCount: 0
+      })
+      await adapters.store.insert({
+        id: 'm-other',
+        type: 'discovery',
+        scope: 'project',
+        what: 'Sibling project (tail suffix) must stay separate',
+        where: 'src/msg.ts',
+        evidence: 'Observed in repo:varde-msg',
+        confidence: 'verified',
+        project: 'repo:varde-msg',
+        timestamp: now - 2_000,
+        retrievalCount: 3,
+        usageCount: 2
+      })
+      await adapters.store.insert({
+        id: 'm-head-lookalike',
+        type: 'discovery',
+        scope: 'project',
+        what: 'Head-prefixed lookalike must NEVER match canonical varde filter',
+        where: 'src/myvarde.ts',
+        evidence: 'Observed in repo:myvarde',
+        confidence: 'verified',
+        project: 'repo:myvarde',
+        timestamp: now - 1_000,
+        retrievalCount: 0,
+        usageCount: 0
+      })
+
+      // 2. Sessions spread across path variants + lookalikes
+      recordObservedSessionActivity(db, {
+        sessionId: 's-v1',
+        provider: 'anthropic',
+        project: 'repo:varde',
+        userTurnDelta: 1,
+        firstPromptCandidate: 'Varde repo session',
+        nowMs: now - 5_000
+      })
+      recordObservedSessionActivity(db, {
+        sessionId: 's-v2',
+        provider: 'openai',
+        project: '/mnt/Programming/varde/',
+        userTurnDelta: 1,
+        firstPromptCandidate: 'Varde path session',
+        nowMs: now - 4_000
+      })
+      recordObservedSessionActivity(db, {
+        sessionId: 's-other',
+        provider: 'anthropic',
+        project: 'repo:varde-msg',
+        userTurnDelta: 1,
+        firstPromptCandidate: 'Sibling session',
+        nowMs: now - 3_000
+      })
+      recordObservedSessionActivity(db, {
+        sessionId: 's-lookalike',
+        provider: 'anthropic',
+        project: 'repo:myvarde',
+        userTurnDelta: 1,
+        firstPromptCandidate: 'Lookalike session',
+        nowMs: now - 2_000
+      })
+
+      const ov = getMemoryOverview({
+        db,
+        namespace: 'proj_merge_ns',
+        settings: adapters.settingsStore.loadSettings(),
+        inProgressExtractions: 0,
+        maintenanceRunning: false,
+        nowMs: now
+      })
+
+      // Overview byProject merges all 4 varde variants into one clean 'varde' entry (4 memories, 2 sessions)
+      expect(ov.breakdowns.byProject).toEqual([
+        { project: 'varde', memoryCount: 4, sessionCount: 2 },
+        { project: 'myvarde', memoryCount: 1, sessionCount: 1 },
+        { project: 'varde-msg', memoryCount: 1, sessionCount: 1 }
+      ])
+
+      // Bayesian-smoothed (u+1)/(r+3) topHelpful: 6/9 (0.583) > 2/3 (0.50, u=2) > 1/1 (0.50, u=1), and 0/5 is excluded!
+      expect(ov.topHelpful.map(r => r.id)).toEqual(['m-varde-2', 'm-other', 'm-varde-1'])
+
+      // Canonical project filter 'varde' matches all 4 memory variants + both sessions, NOT 'varde-msg' or 'repo:myvarde'
+      const recsVarde = adapters.store.listRecordsPage({ project: 'varde' })
+      expect(recsVarde.total).toBe(4)
+      expect(recsVarde.records.map(r => r.id).sort()).toEqual(['m-varde-1', 'm-varde-2', 'm-varde-3', 'm-varde-win'])
+
+      // Qualified filter stays exact
+      const recsExact = adapters.store.listRecordsPage({ project: '/mnt/Programming/varde/' })
+      expect(recsExact.total).toBe(1)
+      expect(recsExact.records[0]!.id).toBe('m-varde-2')
+
+      const sessVarde = listSessions(db, 'proj_merge_ns', { project: 'varde', nowMs: now })
+      expect(sessVarde.total).toBe(2)
+      expect(sessVarde.sessions.map(s => s.sessionId).sort()).toEqual(['s-v1', 's-v2'])
+    } finally {
+      pool.closeAll()
+    }
+  })
 })
