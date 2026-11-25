@@ -1,7 +1,9 @@
 import type { Database, SQLQueryBindings } from 'bun:sqlite'
 import {
+  DAY_MS,
   DEFAULT_SERVER_EMBEDDING_DIM,
   DEFAULT_SETTINGS,
+  HOUR_MS,
   appendRecentlyInjectedIds,
   coerceMemoryEntries,
   coerceSessionRecord,
@@ -17,6 +19,11 @@ import {
 } from '@claude-memory/core'
 import { validateNamespace, type NamespaceDbPool } from './db.js'
 import {
+  normalizeProvider,
+  recordCompactionInSessionHistory,
+  recordObservedSessionActivity
+} from './sqlite-analytics.js'
+import {
   clampSafeInt,
   clampSafeNonNegativeInt,
   parseJsonArraySafe,
@@ -27,8 +34,8 @@ import type { WireProvider } from './wire-types.js'
 
 export const DEFAULT_MAX_RETAINED_EXTRACTED_EVENTS = 200
 export const DEFAULT_EXTRACTION_BACKOFF_BASE_MS = 60_000
-export const DEFAULT_EXTRACTION_BACKOFF_MAX_MS = 60 * 60_000
-export const DEFAULT_FAILED_SESSION_RETENTION_MS = 24 * 60 * 60 * 1000
+export const DEFAULT_EXTRACTION_BACKOFF_MAX_MS = HOUR_MS
+export const DEFAULT_FAILED_SESSION_RETENTION_MS = DAY_MS
 
 export interface StoredInjectionRow {
   anchorKey: string
@@ -78,7 +85,16 @@ export interface SessionInjectionRepo {
     occurrenceIdx: number
     injectedText: string
     memoryIds: string[]
-    injectedMemories?: Array<{ id: string; type: string; snippet: string; injectedAt: number; prompt?: string }>
+    injectedMemories?: Array<{
+      id: string
+      type: string
+      snippet: string
+      injectedAt: number
+      prompt?: string
+      similarity?: number
+      keywordMatch?: boolean
+      score?: number
+    }>
     cwd?: string
     project?: string
     progressBytes?: number
@@ -326,6 +342,14 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
 
         newEpoch = row?.compaction_epoch ?? targetEpoch
         upsertSessionEpochRow(db, params.sessionId, params.provider, newEpoch, nowMs)
+        recordCompactionInSessionHistory(db, {
+          sessionId: params.sessionId,
+          provider: normalizeProvider(params.provider),
+          project: cleanProject,
+          cwd: cleanCwd,
+          nowMs,
+          newEpoch
+        })
       })
       tx.immediate()
 
@@ -347,7 +371,14 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
               ...(entry.type ? { type: entry.type as InjectedMemoryEntry['type'] } : {}),
               snippet: entry.snippet,
               injectedAt: clampSafeInt(entry.injectedAt, now),
-              ...(entry.prompt !== undefined ? { prompt: entry.prompt } : {})
+              ...(entry.prompt !== undefined ? { prompt: entry.prompt } : {}),
+              ...(typeof entry.similarity === 'number' && Number.isFinite(entry.similarity)
+                ? { similarity: entry.similarity }
+                : {}),
+              ...(typeof entry.keywordMatch === 'boolean' ? { keywordMatch: entry.keywordMatch } : {}),
+              ...(typeof entry.score === 'number' && Number.isFinite(entry.score)
+                ? { score: entry.score }
+                : {})
             }))
           : params.memoryIds.map(id => ({
               id,
@@ -902,7 +933,7 @@ export class SqliteSessionObserverStore {
   ): ObservedSessionState {
     return {
       sessionId: row.session_id,
-      provider: row.provider === 'openai' ? 'openai' : 'anthropic',
+      provider: normalizeProvider(row.provider),
       project: row.project ?? null,
       cwd: row.cwd ?? null,
       createdAt: row.created_at,
@@ -961,7 +992,7 @@ export class SqliteSessionObserverStore {
          ORDER BY last_seen_at DESC`
       )
       .all(sessionId)
-    return rows.map(row => (row.provider === 'openai' ? 'openai' : 'anthropic'))
+    return rows.map(row => normalizeProvider(row.provider))
   }
 
   appendEvents(params: {
@@ -1031,6 +1062,26 @@ export class SqliteSessionObserverStore {
         nextIngestedTailHash,
         JSON.stringify(mergedEvents)
       )
+
+      let userTurnDelta = 0
+      let firstPromptCandidate: string | null = null
+      for (const ev of params.events) {
+        if (ev.type === 'user' && ev.text.trim().length > 0) {
+          userTurnDelta += 1
+          if (firstPromptCandidate === null) {
+            firstPromptCandidate = ev.text
+          }
+        }
+      }
+      recordObservedSessionActivity(db, {
+        sessionId: params.sessionId,
+        provider: params.provider,
+        project: cleanProject,
+        cwd: cleanCwd,
+        userTurnDelta,
+        firstPromptCandidate,
+        nowMs: now
+      })
 
       if (existing) {
         result = this.rowToObservedState(
@@ -1418,7 +1469,7 @@ export class SqliteSessionObserverStore {
 
     return rows.map(row => ({
       sessionId: row.session_id,
-      provider: row.provider === 'openai' ? 'openai' : 'anthropic',
+      provider: normalizeProvider(row.provider),
       lastSeenAt: row.last_seen_at
     }))
   }

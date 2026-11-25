@@ -26,6 +26,11 @@ import {
   countSubstantiveEvents,
   measureEventsChars
 } from './session-wire-mapper.js'
+import {
+  applyAutoSessionVerdicts,
+  recordExtractionInSessionHistory,
+  upsertDailyStatsSnapshot
+} from './sqlite-analytics.js'
 import type {
   RecordExtractionFailureOptions,
   RecordExtractionFailureResult
@@ -406,19 +411,21 @@ export async function extractSessionDelta(
       }
 
       if (ratedSucceeded && !dbPool.isClosed()) {
-        const uniqueHelpfulIds = Array.from(
-          new Set(rawHelpfulIds.filter(id => typeof id === 'string' && allowedIds.has(id)))
+        const ratedAt = clock.now()
+        const helpfulIds = new Set(
+          rawHelpfulIds.filter(id => typeof id === 'string' && allowedIds.has(id))
         )
-        if (uniqueHelpfulIds.length > 0) {
-          const ratedAt = clock.now()
-          await adapters.store.incrementCounters(
-            uniqueHelpfulIds.map(id => ({
-              id,
-              usageDelta: 1,
-              lastUsed: ratedAt
-            }))
-          )
-        }
+        applyAutoSessionVerdicts({
+          db: dbPool.getDb(namespace),
+          store: adapters.store,
+          sessionId,
+          provider: effectiveProvider,
+          project: session.project,
+          cwd: session.cwd,
+          memories: unratedMemories,
+          helpfulIds,
+          ratedAt
+        })
         observerStore.markMemoriesRated(
           sessionId,
           unratedMemories.map(m => m.id),
@@ -493,7 +500,27 @@ export async function extractSessionDelta(
     namespace,
     dbPool,
     clock
-  }).saveRun(runRecord)
+  }).saveRun(runRecord, {
+    provider: effectiveProvider,
+    project: session.project
+  })
+
+  try {
+    const db = dbPool.getDb(namespace)
+    recordExtractionInSessionHistory(db, {
+      sessionId,
+      provider: effectiveProvider,
+      project: session.project,
+      cwd: session.cwd,
+      extractedCountDelta: uniquePersistedIds.length,
+      timestamp: runRecord.timestamp,
+      succeeded: !runFailure,
+      firstPrompt
+    })
+    upsertDailyStatsSnapshot(db, runRecord.timestamp)
+  } catch {
+    // Non-fatal analytics rollup failure
+  }
 
   if ((ingestResult ? ingestResult.inserted + ingestResult.updated : 0) > 0) {
     onNamespaceDirty?.(namespace)

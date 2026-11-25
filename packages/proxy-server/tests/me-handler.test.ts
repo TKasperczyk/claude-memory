@@ -3,18 +3,39 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'bun:test'
 import {
+  DAY_MS,
   DEFAULT_SERVER_EMBEDDING_DIM,
+  type CommandRecord,
   type DiscoveryRecord,
-  type EmbeddingClient
+  type EmbeddingClient,
+  type ErrorRecord,
+  type ExtractionRun,
+  type LlmCompletionRequest,
+  type LlmCompletionResponse,
+  type LlmTransport,
+  type MaintenanceRun
 } from '@claude-memory/core'
+import { loadProxyServerConfig } from '../src/config.js'
 import { NamespaceDbPool } from '../src/db.js'
 import { handleMeRoute } from '../src/me-handler.js'
 import { createOpenRouterEmbedder } from '../src/openrouter-embed.js'
-import { createNamespaceAdapters } from '../src/store-adapter.js'
+import { createSidecarServer, type MemorySidecarServer } from '../src/server.js'
+import {
+  applyAutoSessionVerdicts,
+  recordExtractionInSessionHistory,
+  recordObservedSessionActivity,
+  recordSessionInjectionEvent
+} from '../src/sqlite-analytics.js'
+import {
+  SqliteExtractionRunStore,
+  SqliteMaintenanceRunStore,
+  createNamespaceAdapters
+} from '../src/store-adapter.js'
 import { VectorIndexCache } from '../src/vector-index.js'
 
 const tempDirs: string[] = []
 const pools: NamespaceDbPool[] = []
+const runningServers: MemorySidecarServer[] = []
 
 function makeTempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-proxy-me-test-'))
@@ -28,7 +49,10 @@ function unitBasis(index: number): number[] {
   return vec
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (runningServers.length > 0) {
+    await runningServers.pop()!.stop()
+  }
   while (pools.length > 0) {
     pools.pop()!.closeAll()
   }
@@ -871,5 +895,1249 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
     })
     expect(rejectCatchAll.status).toBe(400)
     expect((await adapters.store.getById('norm-rec-1'))?.project).toBe('repo:dashboard')
+  })
+
+  it('upgrades GET /v1/memory/me/records with project filter, sort (recent|helpful|retrieved), and projects[]', async () => {
+    const dir = makeTempDir()
+    const dbPool = new NamespaceDbPool({ dataDir: dir })
+    pools.push(dbPool)
+    const vectorCache = new VectorIndexCache({ dim: DEFAULT_SERVER_EMBEDDING_DIM })
+    const baseEmbedder: EmbeddingClient = {
+      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+      async embed(texts) {
+        return texts.map(() => new Float32Array(unitBasis(1)))
+      }
+    }
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'user_rec_upgrade',
+      dbPool,
+      vectorCache,
+      embedder: baseEmbedder
+    })
+
+    await adapters.store.insert({
+      id: 'r-helpful',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:alpha',
+      what: 'Alpha highest helpfulness ratio',
+      where: 'a.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 1000,
+      retrievalCount: 10,
+      usageCount: 9,
+      embedding: unitBasis(1)
+    })
+    await adapters.store.insert({
+      id: 'r-retrieved',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:beta',
+      what: 'Beta most retrieved record',
+      where: 'b.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 2000,
+      retrievalCount: 30,
+      usageCount: 3,
+      embedding: unitBasis(2)
+    })
+    await adapters.store.insert({
+      id: 'r-newest',
+      type: 'command',
+      scope: 'global',
+      project: '',
+      command: 'bun test',
+      exitCode: 0,
+      outcome: 'success',
+      context: { project: '', cwd: '', intent: 'test' },
+      timestamp: 3000,
+      retrievalCount: 0,
+      usageCount: 0,
+      embedding: unitBasis(3)
+    })
+
+    const callMe = (reqPath: string) =>
+      handleMeRoute({
+        req: new Request(`http://127.0.0.1${reqPath}`),
+        url: new URL(`http://127.0.0.1${reqPath}`),
+        namespace: 'user_rec_upgrade',
+        dbPool,
+        vectorCache,
+        baseEmbedder
+      })
+
+    const recentRes = await callMe('/v1/memory/me/records?sort=recent')
+    expect(recentRes.status).toBe(200)
+    expect(recentRes.headers.get('cache-control')).toBe('no-store')
+    const recentBody = (await recentRes.json()) as {
+      records: Array<Record<string, unknown>>
+      total: number
+      namespace: string
+      projects: string[]
+    }
+    expect(recentBody.namespace).toBe('user_rec_upgrade')
+    expect(recentBody.total).toBe(3)
+    expect(recentBody.projects).toEqual(['repo:alpha', 'repo:beta'])
+    expect(recentBody.records.map(r => r.id)).toEqual(['r-newest', 'r-retrieved', 'r-helpful'])
+    expect(recentBody.records.every(r => r.embedding === undefined)).toBe(true)
+
+    const helpfulBody = (await (await callMe('/v1/memory/me/records?sort=helpful')).json()) as {
+      records: Array<{ id: string }>
+    }
+    expect(helpfulBody.records.map(r => r.id)).toEqual(['r-helpful', 'r-retrieved', 'r-newest'])
+
+    const retrievedBody = (await (await callMe('/v1/memory/me/records?sort=retrieved')).json()) as {
+      records: Array<{ id: string }>
+    }
+    expect(retrievedBody.records.map(r => r.id)).toEqual(['r-retrieved', 'r-helpful', 'r-newest'])
+
+    const projBody = (await (await callMe('/v1/memory/me/records?project=repo:alpha')).json()) as {
+      records: Array<{ id: string }>
+      total: number
+      projects: string[]
+    }
+    expect(projBody.total).toBe(1)
+    expect(projBody.records.map(r => r.id)).toEqual(['r-helpful'])
+    expect(projBody.projects).toEqual(['repo:alpha', 'repo:beta'])
+
+    const badSort = await callMe('/v1/memory/me/records?sort=invalid_sort')
+    expect(badSort.status).toBe(400)
+    expect(badSort.headers.get('cache-control')).toBe('no-store')
+  })
+
+  it('serves GET /v1/memory/me/overview with days clamping, KPIs, strict input+output tokens, and health callbacks', async () => {
+    const dir = makeTempDir()
+    const now = Date.UTC(2026, 10, 25, 14, 0, 0)
+    const clock = { now: () => now }
+    const dbPool = new NamespaceDbPool({ dataDir: dir, clock })
+    pools.push(dbPool)
+    const vectorCache = new VectorIndexCache({ dim: DEFAULT_SERVER_EMBEDDING_DIM, clock })
+    const baseEmbedder: EmbeddingClient = {
+      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+      async embed(texts) {
+        return texts.map(() => new Float32Array(unitBasis(2)))
+      }
+    }
+
+    const nsA = createNamespaceAdapters({
+      namespace: 'user_ov_a',
+      dbPool,
+      vectorCache,
+      embedder: baseEmbedder,
+      clock
+    })
+    const nsB = createNamespaceAdapters({
+      namespace: 'user_ov_b',
+      dbPool,
+      vectorCache,
+      embedder: baseEmbedder,
+      clock
+    })
+
+    await nsA.store.insert({
+      id: 'ov-mem-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:app',
+      what: 'Enable WAL mode for concurrency',
+      where: 'db.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: now - 2 * DAY_MS,
+      retrievalCount: 5,
+      usageCount: 4,
+      lastUsed: now - 1000,
+      embedding: unitBasis(2)
+    })
+    await nsB.store.insert({
+      id: 'ov-mem-secret-b',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:secret',
+      what: 'Tenant B secret discovery',
+      where: 'b.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: now - 1000,
+      embedding: unitBasis(2)
+    })
+
+    const dbA = dbPool.getDb('user_ov_a')
+    recordSessionInjectionEvent(dbA, {
+      sessionId: 'sess-ov-1',
+      provider: 'anthropic',
+      compactionEpoch: 0,
+      project: 'repo:app',
+      kind: 'prompt',
+      status: 'injected',
+      pipeline: 'stage2-rerank',
+      triggerPreview: 'How does WAL concurrency work?',
+      injectedCount: 1,
+      contextChars: 180,
+      totalMs: 210,
+      matches: [{ id: 'ov-mem-1', type: 'discovery', snippet: 'Enable WAL mode', similarity: 0.88, score: 0.9 }],
+      nowMs: now - 60_000
+    })
+    nsA.tokenUsage.record({
+      timestamp: now - 30_000,
+      source: 'extraction',
+      model: 'claude-sonnet-5-5',
+      sessionId: 'sess-ov-1',
+      inputTokens: 10_000,
+      outputTokens: 2_000,
+      cacheCreationInputTokens: 3_000,
+      cacheReadInputTokens: 6_000
+    })
+
+    const callMe = (reqPath: string) =>
+      handleMeRoute({
+        req: new Request(`http://127.0.0.1${reqPath}`),
+        url: new URL(`http://127.0.0.1${reqPath}`),
+        namespace: 'user_ov_a',
+        dbPool,
+        vectorCache,
+        baseEmbedder,
+        getInProgressExtractionCount: (ns) => (ns === 'user_ov_a' ? 2 : 99),
+        isMaintenanceRunning: (ns) => ns === 'user_ov_a',
+        clock
+      })
+
+    // Default days=30
+    const resDefault = await callMe('/v1/memory/me/overview')
+    expect(resDefault.status).toBe(200)
+    expect(resDefault.headers.get('cache-control')).toBe('no-store')
+    const body = (await resDefault.json()) as {
+      namespace: string
+      days: number
+      kpis: {
+        activeMemories: number
+        injectionsInWindow: number
+        tokensInWindow: {
+          inputTokens: number
+          outputTokens: number
+          totalTokens: number
+          cacheReadInputTokens: number
+          cacheCreationInputTokens: number
+        }
+      }
+      timeseries: unknown[]
+      health: {
+        inProgressExtractions: number
+        maintenanceRunning: boolean
+        autoInject: boolean
+        autoExtract: boolean
+      }
+    }
+    expect(body.namespace).toBe('user_ov_a')
+    expect(body.days).toBe(30)
+    expect(body.timeseries.length).toBe(30)
+    expect(body.kpis.activeMemories).toBe(1)
+    expect(body.kpis.injectionsInWindow).toBe(1)
+    // Strict input + output ONLY (never double-counting cache tokens)
+    expect(body.kpis.tokensInWindow).toEqual({
+      inputTokens: 10_000,
+      outputTokens: 2_000,
+      totalTokens: 12_000,
+      cacheReadInputTokens: 6_000,
+      cacheCreationInputTokens: 3_000
+    })
+    expect(body.health.inProgressExtractions).toBe(2)
+    expect(body.health.maintenanceRunning).toBe(true)
+    expect(JSON.stringify(body)).not.toContain('ov-mem-secret-b')
+
+    // Days clamping: 2 -> 7, 180 -> 90, non-int -> 400
+    const resMin = await callMe('/v1/memory/me/overview?days=2')
+    expect(resMin.status).toBe(200)
+    expect(((await resMin.json()) as { days: number }).days).toBe(7)
+
+    const resMax = await callMe('/v1/memory/me/overview?days=180')
+    expect(resMax.status).toBe(200)
+    expect(((await resMax.json()) as { days: number }).days).toBe(90)
+
+    const resBadDays = await callMe('/v1/memory/me/overview?days=abc')
+    expect(resBadDays.status).toBe(400)
+    expect(resBadDays.headers.get('cache-control')).toBe('no-store')
+  })
+
+  it('serves /sessions, /sessions/:sessionId, and POST /sessions/:sessionId/verdicts roundtrip (helpful -> unhelpful -> null clear, ambiguity, 404/400)', async () => {
+    const dir = makeTempDir()
+    const now = 1_764_000_000_000
+    const clock = { now: () => now }
+    const dbPool = new NamespaceDbPool({ dataDir: dir, clock })
+    pools.push(dbPool)
+    const vectorCache = new VectorIndexCache({ dim: DEFAULT_SERVER_EMBEDDING_DIM, clock })
+    const baseEmbedder: EmbeddingClient = {
+      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+      async embed(texts) {
+        return texts.map(() => new Float32Array(unitBasis(4)))
+      }
+    }
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'user_sess',
+      dbPool,
+      vectorCache,
+      embedder: baseEmbedder,
+      clock
+    })
+    const db = dbPool.getDb('user_sess')
+
+    await adapters.store.insert({
+      id: 'mem-s1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:alpha',
+      what: 'SQLite WAL checkpointing discovery',
+      where: 'db.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: now - 10_000,
+      retrievalCount: 2,
+      usageCount: 0,
+      sourceSessionId: 'sess-cc-1',
+      embedding: unitBasis(4)
+    })
+
+    // Seed Anthropic active session with injection + extraction
+    recordObservedSessionActivity(db, {
+      sessionId: 'sess-cc-1',
+      provider: 'anthropic',
+      project: 'repo:alpha',
+      cwd: '/work/alpha',
+      userTurnDelta: 4,
+      firstPromptCandidate: 'Debug WAL locking in alpha',
+      nowMs: now - 5_000
+    })
+    recordSessionInjectionEvent(db, {
+      sessionId: 'sess-cc-1',
+      provider: 'anthropic',
+      compactionEpoch: 0,
+      project: 'repo:alpha',
+      cwd: '/work/alpha',
+      kind: 'prompt',
+      status: 'injected',
+      pipeline: 'stage2-rerank',
+      triggerPreview: 'Debug WAL locking in alpha',
+      injectedCount: 1,
+      contextChars: 140,
+      totalMs: 110,
+      matches: [{ id: 'mem-s1', type: 'discovery', snippet: 'SQLite WAL checkpointing', similarity: 0.91, score: 0.93, keywordMatch: true }],
+      nowMs: now - 4_000
+    })
+    recordExtractionInSessionHistory(db, {
+      sessionId: 'sess-cc-1',
+      provider: 'anthropic',
+      project: 'repo:alpha',
+      extractedCountDelta: 1,
+      timestamp: now - 3_000,
+      succeeded: true
+    })
+    // Set automated autoVerdict='helpful' so we can verify null-clear fallback!
+    applyAutoSessionVerdicts({
+      db,
+      store: adapters.store,
+      sessionId: 'sess-cc-1',
+      provider: 'anthropic',
+      project: 'repo:alpha',
+      memories: [{ id: 'mem-s1', snippet: 'SQLite WAL checkpointing', injectedAt: now - 4_000 }],
+      helpfulIds: new Set(['mem-s1']),
+      ratedAt: now - 3_000
+    })
+    db.run(
+      `INSERT INTO active_sessions (session_id, provider, project, created_at, last_seen_at)
+       VALUES ('sess-cc-1', 'anthropic', 'repo:alpha', ?, ?)`,
+      now - 5_000,
+      now - 2_000
+    )
+
+    // Seed Codex idle session (no injections, older)
+    recordObservedSessionActivity(db, {
+      sessionId: 'sess-cx-1',
+      provider: 'openai',
+      project: 'repo:beta',
+      cwd: '/work/beta',
+      userTurnDelta: 2,
+      firstPromptCandidate: 'Review beta deployment script',
+      nowMs: now - 10 * DAY_MS
+    })
+
+    const callMe = (reqPath: string, init?: RequestInit) =>
+      handleMeRoute({
+        req: new Request(`http://127.0.0.1${reqPath}`, init),
+        url: new URL(`http://127.0.0.1${reqPath}`),
+        namespace: 'user_sess',
+        dbPool,
+        vectorCache,
+        baseEmbedder,
+        clock
+      })
+
+    // 1. List sessions with various filters
+    const listAllRes = await callMe('/v1/memory/me/sessions')
+    expect(listAllRes.status).toBe(200)
+    expect(listAllRes.headers.get('cache-control')).toBe('no-store')
+    const listAll = (await listAllRes.json()) as {
+      namespace: string
+      total: number
+      projects: string[]
+      sessions: Array<{ sessionId: string; client: string; isActive: boolean }>
+    }
+    expect(listAll.namespace).toBe('user_sess')
+    expect(listAll.total).toBe(2)
+    expect(listAll.projects).toEqual(['repo:alpha', 'repo:beta'])
+    expect(listAll.sessions.map(s => s.sessionId)).toEqual(['sess-cc-1', 'sess-cx-1'])
+
+    const codexOnly = (await (await callMe('/v1/memory/me/sessions?client=codex&status=idle')).json()) as {
+      total: number
+      sessions: Array<{ sessionId: string; client: string }>
+    }
+    expect(codexOnly.total).toBe(1)
+    expect(codexOnly.sessions[0]!.sessionId).toBe('sess-cx-1')
+    expect(codexOnly.sessions[0]!.client).toBe('codex')
+
+    const activeInjected = (await (await callMe(
+      '/v1/memory/me/sessions?status=active&hasInjections=1&hasExtractions=1&days=7&project=repo:alpha&sort=helpful&q=WAL'
+    )).json()) as { total: number; sessions: Array<{ sessionId: string }> }
+    expect(activeInjected.total).toBe(1)
+    expect(activeInjected.sessions[0]!.sessionId).toBe('sess-cc-1')
+
+    // Invalid session list query params -> 400
+    for (const badQs of [
+      '?client=invalid',
+      '?status=invalid',
+      '?sort=invalid',
+      '?days=0',
+      '?days=-3',
+      '?days=nope',
+      '?hasInjections=maybe',
+      '?hasExtractions=maybe',
+      '?limit=abc',
+      '?offset=1.5'
+    ]) {
+      const badRes = await callMe(`/v1/memory/me/sessions${badQs}`)
+      expect(badRes.status).toBe(400)
+      expect(badRes.headers.get('cache-control')).toBe('no-store')
+    }
+
+    // 2. Session detail
+    const detailRes = await callMe('/v1/memory/me/sessions/sess-cc-1?provider=anthropic')
+    expect(detailRes.status).toBe(200)
+    expect(detailRes.headers.get('cache-control')).toBe('no-store')
+    const detail = (await detailRes.json()) as {
+      namespace: string
+      session: { sessionId: string; helpfulCount: number; unhelpfulCount: number }
+      injectedMemories: Array<{ memoryId: string; autoVerdict: string | null; userVerdict: string | null; effectiveVerdict: string | null }>
+      extractedRecords: Array<{ relation: string; record: Record<string, unknown> }>
+    }
+    expect(detail.namespace).toBe('user_sess')
+    expect(detail.session.sessionId).toBe('sess-cc-1')
+    expect(detail.injectedMemories[0]!.autoVerdict).toBe('helpful')
+    expect(detail.injectedMemories[0]!.effectiveVerdict).toBe('helpful')
+    expect(detail.extractedRecords.length).toBe(1)
+    expect(detail.extractedRecords[0]!.record.embedding).toBeUndefined()
+
+    // Missing session -> 404, invalid provider/sessionId -> 400
+    expect((await callMe('/v1/memory/me/sessions/nonexistent')).status).toBe(404)
+    expect((await callMe('/v1/memory/me/sessions/sess-cc-1?provider=openai')).status).toBe(404)
+    expect((await callMe('/v1/memory/me/sessions/sess-cc-1?provider=bogus')).status).toBe(400)
+    expect((await callMe('/v1/memory/me/sessions/bad%2fsess')).status).toBe(400)
+
+    // 3. Manual verdict roundtrip: starts with auto='helpful' (usageCount=1)
+    //    a) Explicit helpful -> idempotent (usageCount stays 1)
+    const vHelpful = await callMe('/v1/memory/me/sessions/sess-cc-1/verdicts', {
+      method: 'POST',
+      body: JSON.stringify({ memoryId: 'mem-s1', verdict: 'helpful' })
+    })
+    expect(vHelpful.status).toBe(200)
+    expect(vHelpful.headers.get('cache-control')).toBe('no-store')
+    const vhJson = (await vHelpful.json()) as {
+      ok: boolean
+      autoVerdict: string | null
+      userVerdict: string | null
+      effectiveVerdict: string | null
+      sessionCounts: { helpfulCount: number; unhelpfulCount: number; ratedCount: number }
+      recordStats: { usageCount: number } | null
+    }
+    expect(vhJson.ok).toBe(true)
+    expect(vhJson.autoVerdict).toBe('helpful')
+    expect(vhJson.userVerdict).toBe('helpful')
+    expect(vhJson.effectiveVerdict).toBe('helpful')
+    expect(vhJson.recordStats?.usageCount).toBe(1)
+
+    //    b) Flip to unhelpful -> decrements usageCount to 0 and updates sessionCounts
+    const vUnhelpful = await callMe('/v1/memory/me/sessions/sess-cc-1/verdicts', {
+      method: 'POST',
+      body: JSON.stringify({ memoryId: 'mem-s1', verdict: 'unhelpful' })
+    })
+    expect(vUnhelpful.status).toBe(200)
+    const vuJson = (await vUnhelpful.json()) as typeof vhJson
+    expect(vuJson.userVerdict).toBe('unhelpful')
+    expect(vuJson.effectiveVerdict).toBe('unhelpful')
+    expect(vuJson.recordStats?.usageCount).toBe(0)
+    expect(vuJson.sessionCounts).toEqual({ helpfulCount: 0, unhelpfulCount: 1, ratedCount: 1 })
+
+    //    c) Clear with verdict: null -> falls back to autoVerdict='helpful', increments usageCount back to 1
+    const vClear = await callMe('/v1/memory/me/sessions/sess-cc-1/verdicts', {
+      method: 'POST',
+      body: JSON.stringify({ memoryId: 'mem-s1', verdict: null })
+    })
+    expect(vClear.status).toBe(200)
+    const vcJson = (await vClear.json()) as typeof vhJson
+    expect(vcJson.autoVerdict).toBe('helpful')
+    expect(vcJson.userVerdict).toBeNull()
+    expect(vcJson.effectiveVerdict).toBe('helpful')
+    expect(vcJson.recordStats?.usageCount).toBe(1)
+    expect(vcJson.sessionCounts).toEqual({ helpfulCount: 1, unhelpfulCount: 0, ratedCount: 1 })
+
+    //    d) Validation & error mapping (400 invalid inputs, 404 not_found, 400 ambiguous_provider)
+    for (const badBody of [
+      { memoryId: '', verdict: 'helpful' },
+      { memoryId: 'mem-s1', verdict: 'invalid' },
+      { memoryId: 'mem-s1' },
+      { memoryId: 'mem-s1', verdict: 'helpful', provider: 'bogus' },
+      { verdict: 'helpful' }
+    ]) {
+      const r = await callMe('/v1/memory/me/sessions/sess-cc-1/verdicts', {
+        method: 'POST',
+        body: JSON.stringify(badBody)
+      })
+      expect(r.status).toBe(400)
+      expect(r.headers.get('cache-control')).toBe('no-store')
+    }
+
+    const notFoundVerdict = await callMe('/v1/memory/me/sessions/sess-cc-1/verdicts', {
+      method: 'POST',
+      body: JSON.stringify({ memoryId: 'nonexistent-mem', verdict: 'helpful' })
+    })
+    expect(notFoundVerdict.status).toBe(404)
+
+    // Add same sessionId + memoryId under openai to trigger ambiguous_provider -> 400
+    recordSessionInjectionEvent(db, {
+      sessionId: 'sess-cc-1',
+      provider: 'openai',
+      compactionEpoch: 0,
+      project: 'repo:alpha',
+      kind: 'prompt',
+      status: 'injected',
+      pipeline: 'legacy',
+      triggerPreview: 'Codex overlap turn',
+      injectedCount: 1,
+      contextChars: 80,
+      totalMs: 40,
+      matches: [{ id: 'mem-s1', type: 'discovery', snippet: 'SQLite WAL', similarity: 0.85, score: 0.86 }],
+      nowMs: now - 100
+    })
+    const ambigRes = await callMe('/v1/memory/me/sessions/sess-cc-1/verdicts', {
+      method: 'POST',
+      body: JSON.stringify({ memoryId: 'mem-s1', verdict: 'helpful' })
+    })
+    expect(ambigRes.status).toBe(400)
+
+    const disambigRes = await callMe('/v1/memory/me/sessions/sess-cc-1/verdicts', {
+      method: 'POST',
+      body: JSON.stringify({ memoryId: 'mem-s1', provider: 'openai', verdict: 'helpful' })
+    })
+    expect(disambigRes.status).toBe(200)
+    expect(((await disambigRes.json()) as { provider: string }).provider).toBe('openai')
+  })
+
+  it('serves /extractions, /extractions/:runId, and /maintenance with filters, callbacks, and 400/404 checks', async () => {
+    const dir = makeTempDir()
+    const now = 1_764_000_000_000
+    const clock = { now: () => now }
+    const dbPool = new NamespaceDbPool({ dataDir: dir, clock })
+    pools.push(dbPool)
+    const vectorCache = new VectorIndexCache({ dim: DEFAULT_SERVER_EMBEDDING_DIM, clock })
+    const baseEmbedder: EmbeddingClient = {
+      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+      async embed(texts) {
+        return texts.map(() => new Float32Array(unitBasis(5)))
+      }
+    }
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'user_act',
+      dbPool,
+      vectorCache,
+      embedder: baseEmbedder,
+      clock
+    })
+    await adapters.store.insert({
+      id: 'ext-rec-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:app',
+      what: 'Extracted durable fact',
+      where: 'src/app.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: now - 1000,
+      embedding: unitBasis(5)
+    })
+
+    const extStore = new SqliteExtractionRunStore({ namespace: 'user_act', dbPool, clock })
+    const runCompleted: ExtractionRun = {
+      runId: 'run-ok-1',
+      sessionId: 'sess-act-1',
+      transcriptPath: '',
+      timestamp: now - 2_000,
+      recordCount: 1,
+      parseErrorCount: 0,
+      extractedRecordIds: ['ext-rec-1'],
+      duration: 600,
+      firstPrompt: 'Build activity panel',
+      tokenUsage: {
+        inputTokens: 5_000,
+        outputTokens: 600,
+        cacheCreationInputTokens: 1_000,
+        cacheReadInputTokens: 2_500
+      }
+    }
+    const runFailed: ExtractionRun = {
+      runId: 'run-fail-1',
+      sessionId: 'sess-act-2',
+      transcriptPath: '',
+      timestamp: now - 20 * DAY_MS,
+      recordCount: 0,
+      parseErrorCount: 0,
+      extractedRecordIds: [],
+      duration: 250,
+      error: { kind: 'api_error', status: 500, message: 'upstream error' }
+    }
+    extStore.saveRun(runCompleted, { provider: 'anthropic', project: 'repo:app' })
+    extStore.saveRun(runFailed, { provider: 'openai', project: 'repo:beta' })
+
+    const maintStore = new SqliteMaintenanceRunStore({ namespace: 'user_act', dbPool, clock })
+    const maintRun: MaintenanceRun = {
+      runId: 'maint-act-1',
+      timestamp: now - 5_000,
+      dryRun: false,
+      trigger: 'auto',
+      operations: ['stale-check'],
+      results: [
+        {
+          operation: 'stale-check',
+          dryRun: false,
+          actions: [],
+          summary: { checked: 1 },
+          candidates: [],
+          duration: 42
+        }
+      ],
+      summary: {
+        totalActions: 0,
+        totalDeprecated: 0,
+        totalUpdated: 0,
+        totalMerged: 0,
+        totalPromoted: 0,
+        totalSuggestions: 0,
+        operationsRun: 1,
+        operationsFailed: 0
+      },
+      duration: 42,
+      hasErrors: false
+    }
+    maintStore.saveRun(maintRun)
+
+    const callMe = (reqPath: string, overrides: Partial<{ autoMaintenanceIntervalHours: number }> = {}) =>
+      handleMeRoute({
+        req: new Request(`http://127.0.0.1${reqPath}`),
+        url: new URL(`http://127.0.0.1${reqPath}`),
+        namespace: 'user_act',
+        dbPool,
+        vectorCache,
+        baseEmbedder,
+        getInProgressExtractionCount: () => 3,
+        isMaintenanceRunning: () => true,
+        ...overrides,
+        clock
+      })
+
+    // 1. Extractions list + filters
+    const extListRes = await callMe('/v1/memory/me/extractions')
+    expect(extListRes.status).toBe(200)
+    expect(extListRes.headers.get('cache-control')).toBe('no-store')
+    const extList = (await extListRes.json()) as {
+      namespace: string
+      total: number
+      inProgressCount: number
+      summary: { totalTokens: number }
+      runs: Array<{ runId: string; status: string }>
+    }
+    expect(extList.namespace).toBe('user_act')
+    expect(extList.total).toBe(2)
+    expect(extList.inProgressCount).toBe(3)
+    expect(extList.summary.totalTokens).toBe(5_600) // input + output only
+
+    const extFiltered = (await (await callMe('/v1/memory/me/extractions?sessionId=sess-act-1&status=completed&days=7')).json()) as {
+      total: number
+      runs: Array<{ runId: string }>
+    }
+    expect(extFiltered.total).toBe(1)
+    expect(extFiltered.runs[0]!.runId).toBe('run-ok-1')
+
+    expect((await callMe('/v1/memory/me/extractions?status=bogus')).status).toBe(400)
+    expect((await callMe('/v1/memory/me/extractions?days=-1')).status).toBe(400)
+
+    // 2. Extraction detail + sanitized records + 404/400
+    const extDetailRes = await callMe('/v1/memory/me/extractions/run-ok-1')
+    expect(extDetailRes.status).toBe(200)
+    expect(extDetailRes.headers.get('cache-control')).toBe('no-store')
+    const extDetail = (await extDetailRes.json()) as {
+      namespace: string
+      run: { runId: string; extractedRecordIds: string[] }
+      records: Array<Record<string, unknown>>
+    }
+    expect(extDetail.run.runId).toBe('run-ok-1')
+    expect(extDetail.records.length).toBe(1)
+    expect(extDetail.records[0]!.id).toBe('ext-rec-1')
+    expect(extDetail.records[0]!.embedding).toBeUndefined()
+
+    expect((await callMe('/v1/memory/me/extractions/missing-run')).status).toBe(404)
+    expect((await callMe('/v1/memory/me/extractions/bad%2frun')).status).toBe(400)
+
+    // 3. Maintenance list + limit clamping + autoMaintenanceIntervalHours default & override
+    const maintRes = await callMe('/v1/memory/me/maintenance?limit=999&offset=0')
+    expect(maintRes.status).toBe(200)
+    expect(maintRes.headers.get('cache-control')).toBe('no-store')
+    const maintBody = (await maintRes.json()) as {
+      namespace: string
+      total: number
+      limit: number
+      running: boolean
+      autoMaintenanceIntervalHours: number
+      lastRunAt: number | null
+      runs: Array<{ runId: string }>
+    }
+    expect(maintBody.namespace).toBe('user_act')
+    expect(maintBody.total).toBe(1)
+    expect(maintBody.limit).toBe(50)
+    expect(maintBody.running).toBe(true)
+    expect(maintBody.autoMaintenanceIntervalHours).toBe(24)
+    expect(maintBody.lastRunAt).toBe(now - 5_000)
+    expect(maintBody.runs.map(r => r.runId)).toEqual(['maint-act-1'])
+
+    const maintOverride = (await (await callMe('/v1/memory/me/maintenance', { autoMaintenanceIntervalHours: 6 })).json()) as {
+      autoMaintenanceIntervalHours: number
+    }
+    expect(maintOverride.autoMaintenanceIntervalHours).toBe(6)
+    expect((await callMe('/v1/memory/me/maintenance?limit=nope')).status).toBe(400)
+  })
+
+  it('runs read-only dry-run POST /v1/memory/me/simulate (422 without key, zero DB writes, settings allowlist, near-misses, sanitized records)', async () => {
+    const dir = makeTempDir()
+    const now = 1_764_000_000_000
+    const clock = { now: () => now }
+    const dbPool = new NamespaceDbPool({ dataDir: dir, clock })
+    pools.push(dbPool)
+    const vectorCache = new VectorIndexCache({ dim: DEFAULT_SERVER_EMBEDDING_DIM, clock })
+
+    // Vector embedder: returns basis 10 (exact match to rec-sim-hit, orthogonal to rec-sim-miss)
+    const baseEmbedder: EmbeddingClient = {
+      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+      async embed(texts) {
+        return texts.map(() => new Float32Array(unitBasis(10)))
+      }
+    }
+
+    // Reranker selects only candidate 0, making candidate 1 a rerank_abstained near-miss!
+    let llmCalls = 0
+    const mockLlm: LlmTransport = {
+      async complete(request: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        llmCalls += 1
+        const toolName = request.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 120, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          text: 'ok',
+          usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'user_sim',
+      dbPool,
+      vectorCache,
+      embedder: baseEmbedder,
+      clock
+    })
+    const recHit: DiscoveryRecord = {
+      id: 'rec-sim-hit',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:simapp',
+      what: 'Configure SQLITE_BUSY busy_timeout=5000 for bun:sqlite writers',
+      where: 'src/db.ts',
+      evidence: 'Measured zero lock errors under concurrency',
+      confidence: 'verified',
+      timestamp: now - 10_000,
+      embedding: unitBasis(10)
+    }
+    const recNearMiss: ErrorRecord = {
+      id: 'rec-sim-nearmiss',
+      type: 'error',
+      scope: 'project',
+      project: 'repo:simapp',
+      errorText: 'SQLITE_BUSY secondary lock warning in bun:sqlite WAL',
+      errorType: 'SQLITE_BUSY',
+      resolution: 'Increase busy_timeout and keep transactions short',
+      context: { project: 'repo:simapp', tool: 'bun' },
+      timestamp: now - 9_000,
+      embedding: unitBasis(10)
+    }
+    const recOtherProj: CommandRecord = {
+      id: 'rec-sim-otherproj',
+      type: 'command',
+      scope: 'project',
+      project: 'repo:unrelated',
+      command: 'cargo build --release',
+      exitCode: 0,
+      outcome: 'success',
+      context: { project: 'repo:unrelated', cwd: '/work/other', intent: 'build' },
+      timestamp: now - 8_000,
+      embedding: unitBasis(10)
+    }
+    await adapters.store.insert(recHit)
+    await adapters.store.insert(recNearMiss)
+    await adapters.store.insert(recOtherProj)
+
+    const callSim = (body: unknown, apiKey?: string, llm: LlmTransport | undefined = mockLlm) =>
+      handleMeRoute({
+        req: new Request('http://127.0.0.1/v1/memory/me/simulate', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body)
+        }),
+        url: new URL('http://127.0.0.1/v1/memory/me/simulate'),
+        namespace: 'user_sim',
+        openRouterApiKey: apiKey,
+        dbPool,
+        vectorCache,
+        baseEmbedder,
+        llm,
+        clock
+      })
+
+    // 1. Missing OpenRouter key -> 422
+    const noKeyRes = await callSim({ prompt: 'SQLITE_BUSY busy_timeout in bun:sqlite' }, undefined)
+    expect(noKeyRes.status).toBe(422)
+    expect(noKeyRes.headers.get('cache-control')).toBe('no-store')
+
+    // 2. Prompt & settings validation -> 400
+    expect((await callSim({ prompt: '' }, 'sk-sim')).status).toBe(400)
+    expect((await callSim({ prompt: '   ' }, 'sk-sim')).status).toBe(400)
+    expect((await callSim({ prompt: 'a'.repeat(4001) }, 'sk-sim')).status).toBe(400)
+    expect((await callSim({ prompt: 'valid prompt', project: 123 }, 'sk-sim')).status).toBe(400)
+    expect((await callSim({ prompt: 'valid prompt', diagnostic: 'yes' }, 'sk-sim')).status).toBe(400)
+    expect((await callSim({ prompt: 'valid prompt', settings: 'bad' }, 'sk-sim')).status).toBe(400)
+
+    // Disallowed settings rejected strictly via filterServerUserEditableSettings
+    for (const badSettings of [
+      { extractionModel: 'claude-opus-5-5' },
+      { enableHaikuRetrieval: true },
+      { prePromptTimeoutMs: 60_000 },
+      { openRouterApiKey: 'sk-leak' },
+      { minSemanticSimilarity: 2.5 },
+      { topK: 999 }
+    ]) {
+      const badSetRes = await callSim(
+        { prompt: 'SQLITE_BUSY busy_timeout', settings: badSettings },
+        'sk-sim'
+      )
+      expect(badSetRes.status).toBe(400)
+      expect(badSetRes.headers.get('cache-control')).toBe('no-store')
+    }
+
+    // 3. Valid dry-run simulation with project + topK + minSemanticSimilarity overrides
+    const simRes = await callSim(
+      {
+        prompt: 'Getting SQLITE_BUSY error when running bun test on bun:sqlite',
+        project: 'repo:simapp',
+        diagnostic: true,
+        settings: { topK: 3, minSemanticSimilarity: 0.5 }
+      },
+      'sk-sim-secret-key'
+    )
+    expect(simRes.status).toBe(200)
+    expect(simRes.headers.get('cache-control')).toBe('no-store')
+    expect(llmCalls).toBe(1)
+
+    const simBody = (await simRes.json()) as {
+      namespace: string
+      durationMs: number
+      timedOut: boolean
+      pipeline: string
+      signals: { errors: string[]; commands: string[] }
+      queryInfo: { semanticQuery: string; keywordQueries: string[]; effectivePrompt: string; haikuUsed: boolean } | null
+      telemetry: Record<string, unknown> | null
+      results: Array<{ record: Record<string, unknown>; score: number; similarity: number; keywordMatch: boolean }>
+      injectedRecords: Array<Record<string, unknown>>
+      nearMisses: Array<{ record: Record<string, unknown>; score: number; similarity: number; keywordMatch: boolean; exclusionReasons: Array<{ reason: string }> }>
+      context: string | null
+    }
+    expect(simBody.namespace).toBe('user_sim')
+    expect(typeof simBody.durationMs).toBe('number')
+    expect(simBody.timedOut).toBe(false)
+    expect(simBody.pipeline).toBe('stage2-rerank')
+    expect(Array.isArray(simBody.signals.errors)).toBe(true)
+    expect(Array.isArray(simBody.signals.commands)).toBe(true)
+    expect(simBody.queryInfo).not.toBeNull()
+    expect(simBody.queryInfo?.haikuUsed).toBe(true)
+    expect(simBody.telemetry).not.toBeNull()
+    expect(simBody.results.length).toBe(1)
+    expect(simBody.injectedRecords.length).toBe(1)
+    expect(simBody.nearMisses.length).toBe(1)
+    expect(simBody.nearMisses[0]!.exclusionReasons.some(r => r.reason === 'rerank_abstained')).toBe(true)
+    expect(simBody.context).toContain('<prior-knowledge>')
+
+    // Project scoping excluded repo:unrelated, zero embedding blobs & zero API keys in payload
+    const rawSimJson = JSON.stringify(simBody)
+    expect(rawSimJson).not.toContain('rec-sim-otherproj')
+    expect(rawSimJson).not.toContain('sk-sim-secret-key')
+    expect(simBody.results.every(r => r.record.embedding === undefined)).toBe(true)
+    expect(simBody.injectedRecords.every(r => r.embedding === undefined)).toBe(true)
+    expect(simBody.nearMisses.every(nm => nm.record.embedding === undefined)).toBe(true)
+
+    // 4. Verify ZERO DB / telemetry / event / token / settings writes occurred!
+    const db = dbPool.getDb('user_sim')
+    const countOf = (table: string): number =>
+      db.query<{ c: number }, []>(`SELECT COUNT(*) AS c FROM ${table}`).get()!.c
+    expect(countOf('retrieval_telemetry')).toBe(0)
+    expect(countOf('retrieval_events')).toBe(0)
+    expect(countOf('token_usage_events')).toBe(0)
+    expect(countOf('session_history')).toBe(0)
+    expect(countOf('session_injection_events')).toBe(0)
+    expect(countOf('session_memory_verdicts')).toBe(0)
+    expect(countOf('active_sessions')).toBe(0)
+    expect(countOf('user_settings')).toBe(0)
+    expect(adapters.settingsStore.loadSettings().topK).toBe(8) // unchanged default
+
+    // 5. Legacy pipeline override (enablePostRetrievalRerank: false) works without LLM & respects topK/minSemanticSimilarity
+    const legacySimRes = await callSim(
+      {
+        prompt: 'SQLITE_BUSY busy_timeout',
+        project: 'repo:simapp',
+        settings: { enablePostRetrievalRerank: false, topK: 1, maxTokens: 20 }
+      },
+      'sk-sim',
+      undefined
+    )
+    expect(legacySimRes.status).toBe(200)
+    const legacySim = (await legacySimRes.json()) as {
+      pipeline: string
+      results: Array<unknown>
+      injectedRecords: Array<unknown>
+      nearMisses: Array<{ exclusionReasons: Array<{ reason: string }> }>
+    }
+    expect(legacySim.pipeline).toBe('legacy')
+    expect(legacySim.results.length).toBe(1)
+    expect(legacySim.injectedRecords.length).toBe(0)
+    expect(legacySim.nearMisses.length).toBeGreaterThanOrEqual(1)
+    expect(
+      legacySim.nearMisses.some(nm =>
+        nm.exclusionReasons.some(r => r.reason === 'exceeded_token_budget')
+      )
+    ).toBe(true)
+  })
+
+  it('enforces 405 Method Not Allowed with Allow & Cache-Control: no-store across all /me/* routes and wires server.ts end-to-end', async () => {
+    const dir = makeTempDir()
+    const dataDir = path.join(dir, 'data')
+
+    const mockLlm: LlmTransport = {
+      async complete(request: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        if (request.tools?.[0]?.name === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 40, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          text: 'ok',
+          usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dataDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: 'srv-me-routes-secret',
+        MEMORY_MAINTENANCE_INTERVAL_MS: String(6 * 60 * 60 * 1000)
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm: mockLlm,
+      fetchFn: async () =>
+        Response.json({
+          data: [{ index: 0, embedding: unitBasis(15) }]
+        })
+    })
+    runningServers.push(server)
+    await server.start()
+
+    const baseUrl = `http://127.0.0.1:${server.port}`
+    const authHeaders = (ns: string, extra: Record<string, string> = {}): Record<string, string> => ({
+      'X-Memory-Internal-Secret': 'srv-me-routes-secret',
+      'X-Memory-Namespace': ns,
+      ...extra
+    })
+
+    // Seed one memory in ns_srv_me
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_srv_me',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(15)))
+        }
+      }
+    })
+    await adapters.store.insert({
+      id: 'srv-mem-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:wired',
+      what: 'Server wired simulate discovery',
+      where: 'server.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 10_000,
+      embedding: unitBasis(15)
+    })
+
+    // 405 Method Not Allowed matrix + Cache-Control: no-store (driven by declarative route table)
+    const methodChecks: Array<{ path: string; method: string; expectedAllow: string }> = [
+      { path: '/v1/memory/me/stats', method: 'POST', expectedAllow: 'GET' },
+      { path: '/v1/memory/me/overview', method: 'POST', expectedAllow: 'GET' },
+      { path: '/v1/memory/me/sessions', method: 'POST', expectedAllow: 'GET' },
+      { path: '/v1/memory/me/sessions/sess-1', method: 'POST', expectedAllow: 'GET' },
+      { path: '/v1/memory/me/sessions/sess-1/verdicts', method: 'GET', expectedAllow: 'POST' },
+      { path: '/v1/memory/me/extractions', method: 'POST', expectedAllow: 'GET' },
+      { path: '/v1/memory/me/extractions/run-1', method: 'DELETE', expectedAllow: 'GET' },
+      { path: '/v1/memory/me/maintenance', method: 'POST', expectedAllow: 'GET' },
+      { path: '/v1/memory/me/simulate', method: 'GET', expectedAllow: 'POST' },
+      { path: '/v1/memory/me/records', method: 'POST', expectedAllow: 'GET' },
+      { path: '/v1/memory/me/records/srv-mem-1', method: 'DELETE', expectedAllow: 'GET, PATCH' },
+      { path: '/v1/memory/me/records/srv-mem-1/deprecate', method: 'GET', expectedAllow: 'POST' },
+      { path: '/v1/memory/me/records/srv-mem-1/restore', method: 'GET', expectedAllow: 'POST' },
+      { path: '/v1/memory/me/export', method: 'POST', expectedAllow: 'GET' },
+      { path: '/v1/memory/me/settings', method: 'DELETE', expectedAllow: 'GET, PUT' }
+    ]
+    for (const check of methodChecks) {
+      const res = await fetch(`${baseUrl}${check.path}`, {
+        method: check.method,
+        headers: authHeaders('ns_srv_me')
+      })
+      expect(res.status).toBe(405)
+      expect(res.headers.get('allow')).toBe(check.expectedAllow)
+      expect(res.headers.get('cache-control')).toBe('no-store')
+    }
+
+    // End-to-end GET /maintenance reflects explicit MEMORY_MAINTENANCE_INTERVAL_MS (6h) & running=false
+    const maintRes = await fetch(`${baseUrl}/v1/memory/me/maintenance`, {
+      headers: authHeaders('ns_srv_me')
+    })
+    expect(maintRes.status).toBe(200)
+    expect(maintRes.headers.get('cache-control')).toBe('no-store')
+    const maintBody = (await maintRes.json()) as {
+      namespace: string
+      running: boolean
+      autoMaintenanceIntervalHours: number
+    }
+    expect(maintBody.namespace).toBe('ns_srv_me')
+    expect(maintBody.running).toBe(false)
+    expect(maintBody.autoMaintenanceIntervalHours).toBe(6)
+
+    // End-to-end GET /overview returns 200 with Cache-Control: no-store
+    const ovRes = await fetch(`${baseUrl}/v1/memory/me/overview?days=14`, {
+      headers: authHeaders('ns_srv_me')
+    })
+    expect(ovRes.status).toBe(200)
+    expect(ovRes.headers.get('cache-control')).toBe('no-store')
+    expect(((await ovRes.json()) as { days: number; health: { inProgressExtractions: number } }).days).toBe(14)
+
+    // End-to-end POST /simulate without user/server OpenRouter key -> 422
+    const sim422 = await fetch(`${baseUrl}/v1/memory/me/simulate`, {
+      method: 'POST',
+      headers: authHeaders('ns_srv_me', {
+        'content-type': 'application/json',
+        'X-Memory-Has-OpenRouter-Key': '0'
+      }),
+      body: JSON.stringify({ prompt: 'Server wired simulate discovery', project: 'repo:wired' })
+    })
+    expect(sim422.status).toBe(422)
+    expect(sim422.headers.get('cache-control')).toBe('no-store')
+
+    // End-to-end POST /simulate with X-Memory-OpenRouter-Key -> 200 using wired llm + embedder
+    const sim200 = await fetch(`${baseUrl}/v1/memory/me/simulate`, {
+      method: 'POST',
+      headers: authHeaders('ns_srv_me', {
+        'content-type': 'application/json',
+        'X-Memory-OpenRouter-Key': 'sk-user-wired-live'
+      }),
+      body: JSON.stringify({ prompt: 'Server wired simulate discovery', project: 'repo:wired' })
+    })
+    expect(sim200.status).toBe(200)
+    expect(sim200.headers.get('cache-control')).toBe('no-store')
+    const simData = (await sim200.json()) as {
+      namespace: string
+      results: Array<{ record: { id: string } }>
+      context: string | null
+    }
+    expect(simData.namespace).toBe('ns_srv_me')
+    expect(simData.results.map(r => r.record.id)).toEqual(['srv-mem-1'])
+    expect(simData.context).toContain('<prior-knowledge>')
+    expect(JSON.stringify(simData)).not.toContain('sk-user-wired-live')
+  })
+
+  it('enforces query length caps (q<=256, project<=128, sessionId<=200), memoryId dot-rejection, and sanitizes simulate telemetry.abstainReason', async () => {
+    const dir = makeTempDir()
+    const now = 1_764_100_000_000
+    const clock = { now: () => now }
+    const dbPool = new NamespaceDbPool({ dataDir: dir, clock })
+    pools.push(dbPool)
+    const vectorCache = new VectorIndexCache({ dim: DEFAULT_SERVER_EMBEDDING_DIM, clock })
+    const baseEmbedder: EmbeddingClient = {
+      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+      async embed(texts) {
+        return texts.map(() => new Float32Array(unitBasis(7)))
+      }
+    }
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'user_caps',
+      dbPool,
+      vectorCache,
+      embedder: baseEmbedder,
+      clock
+    })
+    await adapters.store.insert({
+      id: 'cap-rec-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:caps',
+      what: 'SQLite WAL tuning discovery for caps test',
+      where: 'src/db.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: now - 5_000,
+      embedding: unitBasis(7)
+    })
+
+    // Mock LLM returning an abstainReason carrying secrets & an absolute host path
+    const dirtyLlm: LlmTransport = {
+      async complete(request: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        const toolName = request.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: {
+              name: 'emit_reranked_memories',
+              input: {
+                selectedIndices: [],
+                abstainReason:
+                  'Failed auth Bearer my-secret-bearer with sk-user-sim-secret-9999 at /home/luthriel/data/ns.sqlite'
+              }
+            },
+            usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          text: 'ok',
+          usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const callMe = (reqPath: string, init?: RequestInit, apiKey?: string) =>
+      handleMeRoute({
+        req: new Request(`http://127.0.0.1${reqPath}`, init),
+        url: new URL(`http://127.0.0.1${reqPath}`),
+        namespace: 'user_caps',
+        openRouterApiKey: apiKey,
+        dbPool,
+        vectorCache,
+        baseEmbedder,
+        llm: dirtyLlm,
+        clock
+      })
+
+    // Exact boundary lengths pass (200)
+    expect((await callMe(`/v1/memory/me/records?q=${'a'.repeat(256)}`)).status).toBe(200)
+    expect((await callMe(`/v1/memory/me/records?project=${'p'.repeat(128)}`)).status).toBe(200)
+    expect((await callMe(`/v1/memory/me/sessions?q=${'a'.repeat(256)}&project=${'p'.repeat(128)}`)).status).toBe(200)
+    expect((await callMe(`/v1/memory/me/extractions?sessionId=${'s'.repeat(200)}`)).status).toBe(200)
+
+    // Exceeding length caps returns 400 with Cache-Control: no-store
+    for (const overPath of [
+      `/v1/memory/me/records?q=${'a'.repeat(257)}`,
+      `/v1/memory/me/records?project=${'p'.repeat(129)}`,
+      `/v1/memory/me/sessions?q=${'a'.repeat(257)}`,
+      `/v1/memory/me/sessions?project=${'p'.repeat(129)}`,
+      `/v1/memory/me/extractions?sessionId=${'s'.repeat(201)}`
+    ]) {
+      const res = await callMe(overPath)
+      expect(res.status).toBe(400)
+      expect(res.headers.get('cache-control')).toBe('no-store')
+    }
+
+    // Oversized project in /simulate body also rejected with 400
+    const simLongProj = await callMe(
+      '/v1/memory/me/simulate',
+      {
+        method: 'POST',
+        body: JSON.stringify({ prompt: 'SQLite WAL tuning', project: 'p'.repeat(129) })
+      },
+      'sk-user-sim-secret-9999'
+    )
+    expect(simLongProj.status).toBe(400)
+
+    // Reused validatePathIdParam rejects "." and ".." as body.memoryId
+    for (const badMemId of ['.', '..', 'a/b', 'x'.repeat(201)]) {
+      const res = await callMe('/v1/memory/me/sessions/sess-1/verdicts', {
+        method: 'POST',
+        body: JSON.stringify({ memoryId: badMemId, verdict: 'helpful' })
+      })
+      expect(res.status).toBe(400)
+    }
+
+    // P1-3: /simulate sanitizes telemetry.abstainReason (redacting keys, Bearer tokens, and host paths)
+    const simRes = await callMe(
+      '/v1/memory/me/simulate',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: 'SQLite WAL tuning discovery for caps test',
+          project: 'repo:caps',
+          diagnostic: true
+        })
+      },
+      'sk-user-sim-secret-9999'
+    )
+    expect(simRes.status).toBe(200)
+    expect(simRes.headers.get('cache-control')).toBe('no-store')
+    const simJson = (await simRes.json()) as {
+      telemetry: { abstainReason?: string } | null
+    }
+    expect(simJson.telemetry?.abstainReason).toBeDefined()
+    const rawText = JSON.stringify(simJson)
+    expect(rawText).not.toContain('sk-user-sim-secret-9999')
+    expect(rawText).not.toContain('my-secret-bearer')
+    expect(rawText).not.toContain('/home/luthriel/data/ns.sqlite')
+    expect(simJson.telemetry?.abstainReason).toContain('[REDACTED]')
+    expect(simJson.telemetry?.abstainReason).toContain('[path]')
   })
 })

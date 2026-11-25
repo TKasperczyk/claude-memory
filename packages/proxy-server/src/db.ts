@@ -7,11 +7,12 @@ import {
   systemClock,
   type Clock
 } from '@claude-memory/core'
+import { backfillV4FromV3, ensureExtractionRunsV4Columns } from './migrations/v4.js'
 
 export const NAMESPACE_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
 export const DEFAULT_MAX_OPEN_DBS = 32
 export const DEFAULT_DB_IDLE_TTL_MS = 15 * 60 * 1000
-export const SCHEMA_VERSION = '3'
+export const SCHEMA_VERSION = '4'
 
 export class InvalidNamespaceError extends Error {
   constructor(message: string) {
@@ -345,7 +346,14 @@ CREATE TABLE IF NOT EXISTS extraction_runs (
   timestamp INTEGER NOT NULL,
   record_count INTEGER NOT NULL DEFAULT 0,
   duration_ms INTEGER NOT NULL DEFAULT 0,
-  payload_json TEXT NOT NULL
+  payload_json TEXT NOT NULL,
+  provider TEXT,
+  project TEXT,
+  status TEXT,
+  created_count INTEGER NOT NULL DEFAULT 0,
+  updated_count INTEGER NOT NULL DEFAULT 0,
+  skipped_count INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_extraction_runs_ts
@@ -436,6 +444,126 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 );
 `
 
+const SCHEMA_V4_ADDITIVE_DDL = `
+CREATE TABLE IF NOT EXISTS session_history (
+  session_id TEXT NOT NULL,
+  provider TEXT NOT NULL CHECK(provider IN ('anthropic', 'openai')),
+  project TEXT,
+  cwd TEXT,
+  first_prompt TEXT,
+  created_at INTEGER NOT NULL,
+  last_activity_at INTEGER NOT NULL,
+  turn_count INTEGER NOT NULL DEFAULT 0,
+  prompt_eval_count INTEGER NOT NULL DEFAULT 0,
+  injection_event_count INTEGER NOT NULL DEFAULT 0,
+  prompt_injection_count INTEGER NOT NULL DEFAULT 0,
+  failure_injection_count INTEGER NOT NULL DEFAULT 0,
+  unique_injected_count INTEGER NOT NULL DEFAULT 0,
+  helpful_count INTEGER NOT NULL DEFAULT 0,
+  unhelpful_count INTEGER NOT NULL DEFAULT 0,
+  rated_count INTEGER NOT NULL DEFAULT 0,
+  extracted_count INTEGER NOT NULL DEFAULT 0,
+  extraction_run_count INTEGER NOT NULL DEFAULT 0,
+  compaction_count INTEGER NOT NULL DEFAULT 0,
+  last_status TEXT,
+  last_extracted_at INTEGER,
+  PRIMARY KEY (session_id, provider)
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_history_activity
+  ON session_history(last_activity_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_session_history_project
+  ON session_history(project, last_activity_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_session_history_provider
+  ON session_history(provider, last_activity_at DESC);
+
+CREATE TABLE IF NOT EXISTS session_injection_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  provider TEXT NOT NULL CHECK(provider IN ('anthropic', 'openai')),
+  compaction_epoch INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL CHECK(kind IN ('prompt', 'failure')),
+  status TEXT NOT NULL CHECK(status IN ('injected', 'no_matches', 'empty_prompt', 'trivial_prompt', 'timeout', 'error')),
+  pipeline TEXT NOT NULL DEFAULT 'short-circuit',
+  trigger_preview TEXT NOT NULL DEFAULT '',
+  abstain_reason TEXT,
+  stage1_candidates INTEGER NOT NULL DEFAULT 0,
+  bm25_hits INTEGER NOT NULL DEFAULT 0,
+  vector_hits INTEGER NOT NULL DEFAULT 0,
+  suppressed_count INTEGER NOT NULL DEFAULT 0,
+  reranker_called INTEGER NOT NULL DEFAULT 0,
+  reranker_abstained INTEGER NOT NULL DEFAULT 0,
+  injected_count INTEGER NOT NULL DEFAULT 0,
+  context_chars INTEGER NOT NULL DEFAULT 0,
+  total_ms INTEGER NOT NULL DEFAULT 0,
+  matches_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_inj_events_session
+  ON session_injection_events(session_id, provider, created_at ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_session_inj_events_ts
+  ON session_injection_events(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS session_memory_verdicts (
+  session_id TEXT NOT NULL,
+  provider TEXT NOT NULL CHECK(provider IN ('anthropic', 'openai')),
+  memory_id TEXT NOT NULL,
+  memory_type TEXT,
+  snippet TEXT NOT NULL DEFAULT '',
+  first_injected_at INTEGER NOT NULL,
+  last_injected_at INTEGER NOT NULL,
+  inject_count INTEGER NOT NULL DEFAULT 1,
+  trigger_kind TEXT NOT NULL DEFAULT 'prompt' CHECK(trigger_kind IN ('prompt', 'failure')),
+  similarity REAL,
+  score REAL,
+  keyword_match INTEGER NOT NULL DEFAULT 0,
+  auto_verdict TEXT CHECK(auto_verdict IN ('helpful', 'unhelpful')),
+  auto_rated_at INTEGER,
+  user_verdict TEXT CHECK(user_verdict IN ('helpful', 'unhelpful')),
+  user_rated_at INTEGER,
+  usage_counted INTEGER NOT NULL DEFAULT 0 CHECK(usage_counted IN (0, 1)),
+  PRIMARY KEY (session_id, provider, memory_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_verdicts_session
+  ON session_memory_verdicts(session_id, provider, first_injected_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_session_verdicts_memory
+  ON session_memory_verdicts(memory_id, last_injected_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_session_verdicts_last_inj
+  ON session_memory_verdicts(last_injected_at DESC);
+
+CREATE TABLE IF NOT EXISTS daily_stats_snapshots (
+  day_key TEXT PRIMARY KEY,
+  timestamp INTEGER NOT NULL,
+  active_count INTEGER NOT NULL DEFAULT 0,
+  deprecated_count INTEGER NOT NULL DEFAULT 0,
+  total_count INTEGER NOT NULL DEFAULT 0,
+  avg_retrieval_count REAL NOT NULL DEFAULT 0,
+  avg_usage_count REAL NOT NULL DEFAULT 0,
+  avg_usage_ratio REAL NOT NULL DEFAULT 0,
+  by_type_json TEXT NOT NULL DEFAULT '{}',
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memories_source_session
+  ON memories(source_session_id) WHERE source_session_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_retrieval_telemetry_session_ts
+  ON retrieval_telemetry(session_id, timestamp DESC) WHERE session_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_token_usage_events_session
+  ON token_usage_events(session_id, timestamp DESC) WHERE session_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_extraction_runs_status_ts
+  ON extraction_runs(status, timestamp DESC);
+`
+
 interface SchemaMetaSnapshot {
   schemaVersion?: string
   embeddingDim?: string
@@ -492,6 +620,37 @@ function sleepSyncMs(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
+function migrateV3ToV4(db: Database, embeddingDim: number): void {
+  const tx = db.transaction(() => {
+    const currentMeta = readSchemaMeta(db)
+    if (currentMeta?.embeddingDim !== undefined) {
+      assertEmbeddingDimMatches(currentMeta.embeddingDim, embeddingDim)
+    }
+    if (currentMeta?.schemaVersion === SCHEMA_VERSION) {
+      return
+    }
+    if (currentMeta?.schemaVersion !== '3') {
+      throw new SchemaVersionMismatchError(SCHEMA_VERSION, currentMeta?.schemaVersion ?? 'unknown')
+    }
+
+    ensureExtractionRunsV4Columns(db)
+    db.exec(SCHEMA_V4_ADDITIVE_DDL)
+    backfillV4FromV3(db)
+
+    if (currentMeta?.embeddingDim === undefined) {
+      db.run(
+        `INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('embedding_dim', ?)`,
+        String(embeddingDim)
+      )
+    }
+    db.run(
+      `INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?)`,
+      SCHEMA_VERSION
+    )
+  })
+  tx.immediate()
+}
+
 export function initializeNamespaceSchema(
   db: Database,
   embeddingDim: number = DEFAULT_SERVER_EMBEDDING_DIM
@@ -511,17 +670,23 @@ export function initializeNamespaceSchema(
   if (existingMeta?.embeddingDim !== undefined) {
     assertEmbeddingDimMatches(existingMeta.embeddingDim, embeddingDim)
   }
-  if (existingMeta?.schemaVersion !== undefined && existingMeta.schemaVersion !== SCHEMA_VERSION) {
-    throw new SchemaVersionMismatchError(SCHEMA_VERSION, existingMeta.schemaVersion)
-  }
   if (
     existingMeta?.schemaVersion === SCHEMA_VERSION
     && existingMeta.embeddingDim === String(embeddingDim)
   ) {
     return
   }
+  if (existingMeta?.schemaVersion === '3') {
+    migrateV3ToV4(db, embeddingDim)
+    return
+  }
+  if (existingMeta?.schemaVersion !== undefined && existingMeta.schemaVersion !== SCHEMA_VERSION) {
+    throw new SchemaVersionMismatchError(SCHEMA_VERSION, existingMeta.schemaVersion)
+  }
 
   db.exec(SCHEMA_DDL)
+  ensureExtractionRunsV4Columns(db)
+  db.exec(SCHEMA_V4_ADDITIVE_DDL)
 
   db.run(
     'INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, ?)',

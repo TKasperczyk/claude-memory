@@ -508,6 +508,12 @@ export function createSidecarServer(
       dbPool,
       vectorCache,
       baseEmbedder,
+      llm,
+      getInProgressExtractionCount: (ns) => observer.getInProgressExtractionCount(ns),
+      isMaintenanceRunning: (ns) => maintenanceScheduler.isRunning(ns),
+      ...(config.hasExplicitMaintenanceIntervalOverride
+        ? { autoMaintenanceIntervalHours: config.maintenanceIntervalMs / (60 * 60 * 1000) }
+        : {}),
       clock
     })
   }

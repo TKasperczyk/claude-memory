@@ -3,6 +3,7 @@ import {
   CONSOLIDATION_VERIFIER_POLICY_VERSION,
   CURRENTNESS_VERIFIER_POLICY_VERSION,
   DAY_MS,
+  HOUR_MS,
   buildConsolidationDurableContentHash,
   buildConsolidationVerdictKey,
   buildConsolidationVerdictKeyFromMemberIds,
@@ -32,8 +33,14 @@ import {
   type TokenUsageRecorder,
   type VerdictCache
 } from '@claude-memory/core'
+import {
+  computeExtractionRunDenormColumns,
+  normalizeNullableProvider,
+  normalizeNullableText
+} from './analytics/helpers.js'
 import { validateNamespace, type NamespaceDbPool } from './db.js'
 import { clampSafeInt, clampSafeNonNegativeInt } from './sqlite-bm25.js'
+import type { WireProvider } from './wire-types.js'
 
 export const DEFAULT_PRUNED_SESSION_RETENTION_HOURS = 24
 export const DEFAULT_SESSION_INJECTION_RETENTION_DAYS = 14
@@ -42,8 +49,11 @@ export const DEFAULT_RETRIEVAL_TELEMETRY_RETENTION_DAYS = 30
 export const DEFAULT_RETRIEVAL_EVENTS_RETENTION_DAYS = 30
 export const DEFAULT_TOKEN_USAGE_RETENTION_DAYS = 90
 export const DEFAULT_MAX_RETRIEVAL_TELEMETRY_ROWS = 10_000
-
-const HOUR_MS = 60 * 60 * 1000
+export const DEFAULT_SESSION_HISTORY_RETENTION_DAYS = 90
+export const DEFAULT_MAX_SESSION_HISTORY_ROWS = 2_000
+export const DEFAULT_SESSION_INJECTION_EVENTS_RETENTION_DAYS = 30
+export const DEFAULT_MAX_SESSION_INJECTION_EVENTS_ROWS = 10_000
+export const DEFAULT_DAILY_SNAPSHOTS_RETENTION_DAYS = 180
 
 export interface RetentionPruneOptions {
   prunedSessionRetentionHours?: number
@@ -62,16 +72,21 @@ export interface RetentionPruneResult {
   retrievalTelemetryDeleted: number
   retrievalEventsDeleted: number
   tokenUsageEventsDeleted: number
+  sessionHistoryDeleted: number
+  sessionVerdictsDeleted: number
+  sessionInjectionEventsDeleted: number
+  dailySnapshotsDeleted: number
 }
 
 /**
- * Prunes aged rows from `active_sessions` (pruned rows past 24h) and append-only auxiliary
+ * Prunes aged rows from `active_sessions` (pruned rows past 24h) and append-only/history
  * tables (`session_injections`, `session_extraction_watermarks`, `retrieval_telemetry`,
- * `retrieval_events`, `token_usage_events`) so per-namespace SQLite files stay bounded under
- * long-running operation.
+ * `retrieval_events`, `token_usage_events`, `session_history`, `session_memory_verdicts`,
+ * `session_injection_events`, `daily_stats_snapshots`) so per-namespace SQLite files stay
+ * bounded under long-running operation.
  *
- * Preserves `session_injections` and `session_extraction_watermarks` rows for any
- * session still present in `active_sessions`.
+ * Preserves `session_injections`, `session_extraction_watermarks`, and `session_history` rows
+ * for any session still present in `active_sessions`.
  */
 export function pruneRetentionData(
   db: Database,
@@ -89,6 +104,11 @@ export function pruneRetentionData(
   const evDays = Math.max(1, options.retrievalEventsRetentionDays ?? DEFAULT_RETRIEVAL_EVENTS_RETENTION_DAYS)
   const tokDays = Math.max(1, options.tokenUsageRetentionDays ?? DEFAULT_TOKEN_USAGE_RETENTION_DAYS)
   const maxTelRows = Math.max(0, Math.trunc(options.maxRetrievalTelemetryRows ?? DEFAULT_MAX_RETRIEVAL_TELEMETRY_ROWS))
+  const histDays = DEFAULT_SESSION_HISTORY_RETENTION_DAYS
+  const maxHistRows = DEFAULT_MAX_SESSION_HISTORY_ROWS
+  const injEvDays = DEFAULT_SESSION_INJECTION_EVENTS_RETENTION_DAYS
+  const maxInjEvRows = DEFAULT_MAX_SESSION_INJECTION_EVENTS_ROWS
+  const snapDays = DEFAULT_DAILY_SNAPSHOTS_RETENTION_DAYS
 
   const prunedSessionCutoff = clampSafeInt(now - prunedSessionHours * HOUR_MS, 0)
   const injCutoff = clampSafeInt(now - injDays * DAY_MS, 0)
@@ -96,6 +116,9 @@ export function pruneRetentionData(
   const telCutoff = clampSafeInt(now - telDays * DAY_MS, 0)
   const evCutoff = clampSafeInt(now - evDays * DAY_MS, 0)
   const tokCutoff = clampSafeInt(now - tokDays * DAY_MS, 0)
+  const histCutoff = clampSafeInt(now - histDays * DAY_MS, 0)
+  const injEvCutoff = clampSafeInt(now - injEvDays * DAY_MS, 0)
+  const snapCutoff = clampSafeInt(now - snapDays * DAY_MS, 0)
 
   const result: RetentionPruneResult = {
     prunedSessionsDeleted: 0,
@@ -103,7 +126,11 @@ export function pruneRetentionData(
     sessionWatermarksDeleted: 0,
     retrievalTelemetryDeleted: 0,
     retrievalEventsDeleted: 0,
-    tokenUsageEventsDeleted: 0
+    tokenUsageEventsDeleted: 0,
+    sessionHistoryDeleted: 0,
+    sessionVerdictsDeleted: 0,
+    sessionInjectionEventsDeleted: 0,
+    dailySnapshotsDeleted: 0
   }
 
   const tx = db.transaction(() => {
@@ -159,6 +186,65 @@ export function pruneRetentionData(
     result.tokenUsageEventsDeleted = db.run(
       'DELETE FROM token_usage_events WHERE timestamp < ?',
       tokCutoff
+    ).changes
+
+    let histDeleted = db.run(
+      `DELETE FROM session_history
+       WHERE last_activity_at < ?
+         AND NOT EXISTS (
+           SELECT 1 FROM active_sessions a
+           WHERE a.session_id = session_history.session_id
+             AND a.provider = session_history.provider
+         )`,
+      histCutoff
+    ).changes
+    if (maxHistRows > 0) {
+      histDeleted += db.run(
+        `DELETE FROM session_history
+         WHERE rowid NOT IN (
+           SELECT rowid FROM session_history
+           ORDER BY last_activity_at DESC, session_id ASC
+           LIMIT ?
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM active_sessions a
+           WHERE a.session_id = session_history.session_id
+             AND a.provider = session_history.provider
+         )`,
+        maxHistRows
+      ).changes
+    }
+    result.sessionHistoryDeleted = histDeleted
+
+    result.sessionVerdictsDeleted = db.run(
+      `DELETE FROM session_memory_verdicts
+       WHERE NOT EXISTS (
+         SELECT 1 FROM session_history h
+         WHERE h.session_id = session_memory_verdicts.session_id
+           AND h.provider = session_memory_verdicts.provider
+       )`
+    ).changes
+
+    let injEvDeleted = db.run(
+      'DELETE FROM session_injection_events WHERE created_at < ?',
+      injEvCutoff
+    ).changes
+    if (maxInjEvRows > 0) {
+      injEvDeleted += db.run(
+        `DELETE FROM session_injection_events
+         WHERE id NOT IN (
+           SELECT id FROM session_injection_events
+           ORDER BY created_at DESC, id DESC
+           LIMIT ?
+         )`,
+        maxInjEvRows
+      ).changes
+    }
+    result.sessionInjectionEventsDeleted = injEvDeleted
+
+    result.dailySnapshotsDeleted = db.run(
+      'DELETE FROM daily_stats_snapshots WHERE timestamp < ?',
+      snapCutoff
     ).changes
   })
   tx.immediate()
@@ -513,18 +599,32 @@ export class SqliteExtractionRunStore {
     this.clock = options.clock ?? systemClock
   }
 
-  saveRun(run: ExtractionRun): void {
+  saveRun(
+    run: ExtractionRun,
+    meta?: { provider?: WireProvider; project?: string | null }
+  ): void {
     const db = this.dbPool.getDb(this.namespace)
+    const provider = normalizeNullableProvider(meta?.provider)
+    const project = normalizeNullableText(meta?.project)
+    const denorm = computeExtractionRunDenormColumns(run)
     db.run(
       `INSERT OR REPLACE INTO extraction_runs (
-        run_id, session_id, timestamp, record_count, duration_ms, payload_json
-      ) VALUES (?, ?, ?, ?, ?, ?)`,
+        run_id, session_id, timestamp, record_count, duration_ms, payload_json,
+        provider, project, status, created_count, updated_count, skipped_count, total_tokens
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       run.runId,
       run.sessionId,
       clampSafeInt(run.timestamp, 0),
       clampSafeNonNegativeInt(run.recordCount, 0),
       clampSafeNonNegativeInt(run.duration, 0),
-      JSON.stringify(run)
+      JSON.stringify(run),
+      provider,
+      project,
+      denorm.status,
+      denorm.createdCount,
+      denorm.updatedCount,
+      denorm.skippedCount,
+      denorm.totalTokens
     )
   }
 

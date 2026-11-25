@@ -123,7 +123,11 @@ describe('db.ts — namespace validation, security, schema & pool', () => {
         'retrieval_events',
         'token_usage_events',
         'user_settings',
-        'schema_meta'
+        'schema_meta',
+        'session_history',
+        'session_injection_events',
+        'session_memory_verdicts',
+        'daily_stats_snapshots'
       ]) {
         expect(tables).toContain(expectedTable)
       }
@@ -708,5 +712,531 @@ describe('db.ts — namespace validation, security, schema & pool', () => {
     registry.clearNamespace('ns_a')
     expect(registry.hasUserKey('ns_a')).toBe(false)
     expect(registry.resolveForNamespace('ns_b')).toBe('sk-b')
+  })
+
+  it('migrates schema v3 -> v4 in-place transactionally, backfills session_history/verdicts/extraction_runs, preserves active_sessions columns, and hits zero-DDL fast path on reopen', () => {
+    const root = makeTempDir()
+    const dbPath = resolveNamespaceDbPath(root, 'mig_v3_to_v4')
+    const v3Db = new Database(dbPath, { create: true, readwrite: true })
+
+    try {
+      // Create an authentic v3 schema (without the 4 v4 tables and without extraction_runs.{provider, project})
+      v3Db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE memories (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          type TEXT NOT NULL,
+          content_json TEXT NOT NULL,
+          exact_text TEXT NOT NULL,
+          search_text TEXT NOT NULL,
+          project TEXT NOT NULL DEFAULT '',
+          scope TEXT NOT NULL DEFAULT 'project',
+          timestamp INTEGER NOT NULL DEFAULT 0,
+          source_session_id TEXT,
+          deprecated INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE session_injections (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          anchor_key TEXT NOT NULL,
+          anchor_kind TEXT NOT NULL DEFAULT 'prompt',
+          occurrence_idx INTEGER NOT NULL DEFAULT 0,
+          injected_text TEXT NOT NULL,
+          memory_ids_json TEXT NOT NULL DEFAULT '[]',
+          compaction_epoch INTEGER NOT NULL DEFAULT 0,
+          previous_response_id TEXT,
+          created_at INTEGER NOT NULL,
+          UNIQUE(session_id, provider, compaction_epoch, anchor_key, occurrence_idx)
+        );
+        CREATE TABLE active_sessions (
+          session_id TEXT NOT NULL,
+          provider TEXT NOT NULL DEFAULT 'anthropic',
+          project TEXT,
+          cwd TEXT,
+          created_at INTEGER NOT NULL DEFAULT 0,
+          last_seen_at INTEGER NOT NULL DEFAULT 0,
+          last_progress_bytes INTEGER NOT NULL DEFAULT 0,
+          last_extracted_event_idx INTEGER NOT NULL DEFAULT 0,
+          extracted_high_water INTEGER NOT NULL DEFAULT 0,
+          last_ingested_msg_count INTEGER NOT NULL DEFAULT 0,
+          last_ingested_tail_hash TEXT NOT NULL DEFAULT '',
+          events_json TEXT NOT NULL DEFAULT '[]',
+          compaction_epoch INTEGER NOT NULL DEFAULT 0,
+          retrieval_state_version INTEGER NOT NULL DEFAULT 0,
+          recently_injected_ids_json TEXT NOT NULL DEFAULT '[]',
+          previous_prompt_embedding BLOB,
+          last_prompt_at TEXT,
+          injected_memories_json TEXT NOT NULL DEFAULT '[]',
+          rated_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+          counted_memory_count INTEGER NOT NULL DEFAULT 0,
+          rated_memory_count INTEGER NOT NULL DEFAULT 0,
+          next_retry_at INTEGER,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          first_failure_at INTEGER,
+          pruned_at INTEGER,
+          PRIMARY KEY (session_id, provider)
+        );
+        CREATE TABLE extraction_runs (
+          run_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          timestamp INTEGER NOT NULL,
+          record_count INTEGER NOT NULL DEFAULT 0,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE retrieval_telemetry (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          timestamp INTEGER NOT NULL,
+          session_id TEXT,
+          project TEXT,
+          pipeline TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'ok',
+          injected_count INTEGER NOT NULL DEFAULT 0,
+          total_ms INTEGER NOT NULL DEFAULT 0,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE token_usage_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          timestamp INTEGER NOT NULL,
+          source TEXT NOT NULL,
+          model TEXT NOT NULL,
+          session_id TEXT,
+          run_id TEXT,
+          input_tokens INTEGER NOT NULL,
+          output_tokens INTEGER NOT NULL,
+          cache_creation_input_tokens INTEGER NOT NULL,
+          cache_read_input_tokens INTEGER NOT NULL
+        );
+        CREATE TABLE schema_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+      `)
+      v3Db.run(`INSERT INTO schema_meta(key, value) VALUES ('schema_version', '3')`)
+      v3Db.run(`INSERT INTO schema_meta(key, value) VALUES ('embedding_dim', '1024')`)
+
+      // Seed memories
+      v3Db.run(
+        `INSERT INTO memories (id, type, content_json, exact_text, search_text, project, timestamp, source_session_id)
+         VALUES ('m-1', 'discovery', '{}', 'WAL busy timeout before WAL mode', 'wal busy timeout', 'claude-memory', 1000, 'sess-active')`
+      )
+      v3Db.run(
+        `INSERT INTO memories (id, type, content_json, exact_text, search_text, project, timestamp, source_session_id)
+         VALUES ('m-2', 'error', '{}', 'Fix SQLITE_BUSY on reopen', 'sqlite busy', 'ai-proxy', 1500, 'sess-ext-only')`
+      )
+
+      // Seed active session (anthropic) with events + injected memory + compaction_epoch = 2
+      v3Db.run(
+        `INSERT INTO active_sessions (
+          session_id, provider, project, cwd, created_at, last_seen_at,
+          compaction_epoch, events_json, injected_memories_json
+        ) VALUES (?, 'anthropic', 'claude-memory', '/repo/cm', 1000, 5000, 2, ?, ?)`,
+        'sess-active',
+        JSON.stringify([
+          { type: 'user', text: 'First active prompt   with spaces' },
+          { type: 'assistant', text: 'Sure!' },
+          { type: 'user', text: 'Second turn' }
+        ]),
+        JSON.stringify([
+          {
+            id: 'm-1',
+            type: 'discovery',
+            snippet: 'WAL busy timeout',
+            injectedAt: 1200,
+            similarity: 0.84,
+            score: 0.89,
+            keywordMatch: true
+          }
+        ])
+      )
+
+      // Seed session_injections (openai session already aged out of active_sessions)
+      v3Db.run(
+        `INSERT INTO session_injections (
+          session_id, provider, anchor_key, anchor_kind, occurrence_idx,
+          injected_text, memory_ids_json, compaction_epoch, created_at
+        ) VALUES ('sess-inj-only', 'openai', 'p1', 'prompt', 0, 'ctx', '["m-1"]', 0, 2000)`
+      )
+      v3Db.run(
+        `INSERT INTO session_injections (
+          session_id, provider, anchor_key, anchor_kind, occurrence_idx,
+          injected_text, memory_ids_json, compaction_epoch, created_at
+        ) VALUES ('sess-inj-only', 'openai', 'f1', 'failure', 0, 'ctx2', '["m-2"]', 1, 3000)`
+      )
+
+      // Seed extraction_runs (one for sess-active, one for sess-ext-only with project from memories)
+      v3Db.run(
+        `INSERT INTO extraction_runs (run_id, session_id, timestamp, record_count, duration_ms, payload_json)
+         VALUES ('run-1', 'sess-active', 4500, 2, 1200, ?)`,
+        JSON.stringify({
+          runId: 'run-1',
+          sessionId: 'sess-active',
+          timestamp: 4500,
+          recordCount: 2,
+          extractedRecordIds: ['m-1'],
+          updatedRecordIds: ['m-2'],
+          skippedRecordCount: 1,
+          tokenUsage: {
+            inputTokens: 1000,
+            outputTokens: 250,
+            cacheCreationInputTokens: 400,
+            cacheReadInputTokens: 500
+          },
+          firstPrompt: 'Fallback prompt'
+        })
+      )
+      v3Db.run(
+        `INSERT INTO extraction_runs (run_id, session_id, timestamp, record_count, duration_ms, payload_json)
+         VALUES ('run-2', 'sess-ext-only', 6000, 1, 800, ?)`,
+        JSON.stringify({
+          runId: 'run-2',
+          sessionId: 'sess-ext-only',
+          timestamp: 6000,
+          recordCount: 1,
+          extractedRecordIds: ['m-2'],
+          firstPrompt: 'Extracted only session'
+        })
+      )
+    } finally {
+      v3Db.close(false)
+    }
+
+    // Mismatched embedding_dim fails fast without migrating v3 -> v4
+    expect(() =>
+      openNamespaceDatabase(root, 'mig_v3_to_v4', { embeddingDim: 512 })
+    ).toThrow(EmbeddingDimensionMismatchError)
+    const checkUnchanged = new Database(dbPath, { readonly: true })
+    expect(
+      checkUnchanged.query<{ value: string }, []>(`SELECT value FROM schema_meta WHERE key = 'schema_version'`).get()?.value
+    ).toBe('3')
+    checkUnchanged.close(false)
+
+    // Matching embedding_dim performs transactional 3 -> 4 migration + backfill
+    const { db } = openNamespaceDatabase(root, 'mig_v3_to_v4', { embeddingDim: 1024 })
+    try {
+      expect(SCHEMA_VERSION).toBe('4')
+      const ver = db
+        .query<{ value: string }, []>(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
+        .get()?.value
+      expect(ver).toBe('4')
+
+      // active_sessions untouched (no legacy columns)
+      const activeCols = db.query<{ name: string }, []>('PRAGMA table_info(active_sessions)').all().map(c => c.name)
+      for (const deadCol of ['prompts_json', 'prompt_count', 'injection_count', 'last_status']) {
+        expect(activeCols).not.toContain(deadCol)
+      }
+
+      // P1-5 & P1-2a: extraction_runs gained provider/project/denorm columns;
+      // provider is stamped ONLY when an existing session is known (NULL for orphaned sess-ext-only)
+      const extRuns = db
+        .query<{
+          run_id: string
+          provider: string | null
+          project: string | null
+          status: string | null
+          created_count: number
+          updated_count: number
+          skipped_count: number
+          total_tokens: number
+        }, []>(
+          `SELECT run_id, provider, project, status, created_count, updated_count, skipped_count, total_tokens
+           FROM extraction_runs ORDER BY run_id ASC`
+        )
+        .all()
+      expect(extRuns).toEqual([
+        {
+          run_id: 'run-1',
+          provider: 'anthropic',
+          project: 'claude-memory',
+          status: 'completed',
+          created_count: 1,
+          updated_count: 1,
+          skipped_count: 1,
+          total_tokens: 1250
+        },
+        {
+          run_id: 'run-2',
+          provider: null,
+          project: 'ai-proxy',
+          status: 'completed',
+          created_count: 1,
+          updated_count: 0,
+          skipped_count: 0,
+          total_tokens: 0
+        }
+      ])
+
+      // session_history backfilled from active_sessions & session_injections (NO phantom row for orphaned extraction run!)
+      const activeHist = db
+        .query<Record<string, unknown>, []>(
+          `SELECT * FROM session_history WHERE session_id = 'sess-active' AND provider = 'anthropic'`
+        )
+        .get()
+      expect(activeHist?.project).toBe('claude-memory')
+      expect(activeHist?.cwd).toBe('/repo/cm')
+      expect(activeHist?.first_prompt).toBe('First active prompt with spaces')
+      expect(activeHist?.turn_count).toBe(2)
+      expect(activeHist?.unique_injected_count).toBe(1)
+      expect(activeHist?.compaction_count).toBe(2)
+      expect(activeHist?.extraction_run_count).toBe(1)
+      expect(activeHist?.extracted_count).toBe(2)
+      expect(activeHist?.last_extracted_at).toBe(4500)
+
+      const injHist = db
+        .query<Record<string, unknown>, []>(
+          `SELECT * FROM session_history WHERE session_id = 'sess-inj-only' AND provider = 'openai'`
+        )
+        .get()
+      expect(injHist?.injection_event_count).toBe(2)
+      expect(injHist?.prompt_injection_count).toBe(1)
+      expect(injHist?.failure_injection_count).toBe(1)
+      expect(injHist?.unique_injected_count).toBe(2)
+      expect(injHist?.compaction_count).toBe(1)
+
+      const extOnlyHist = db
+        .query<Record<string, unknown>, []>(
+          `SELECT * FROM session_history WHERE session_id = 'sess-ext-only'`
+        )
+        .get()
+      expect(extOnlyHist).toBeNull()
+
+      // session_memory_verdicts backfilled with scores from active_sessions and metadata from memories
+      const verdicts = db
+        .query<{ session_id: string; provider: string; memory_id: string; similarity: number | null; keyword_match: number }, []>(
+          `SELECT session_id, provider, memory_id, similarity, keyword_match
+           FROM session_memory_verdicts
+           ORDER BY session_id ASC, memory_id ASC`
+        )
+        .all()
+      expect(verdicts).toEqual([
+        { session_id: 'sess-active', provider: 'anthropic', memory_id: 'm-1', similarity: 0.84, keyword_match: 1 },
+        { session_id: 'sess-inj-only', provider: 'openai', memory_id: 'm-1', similarity: null, keyword_match: 0 },
+        { session_id: 'sess-inj-only', provider: 'openai', memory_id: 'm-2', similarity: null, keyword_match: 1 }
+      ])
+    } finally {
+      db.close(false)
+    }
+
+    // Reopening the migrated v4 DB hits fast path with ZERO DDL & ZERO writes
+    const reopened = new Database(dbPath, { create: true, readwrite: true })
+    const execSql: string[] = []
+    const runSql: string[] = []
+    const origExec = reopened.exec.bind(reopened)
+    const origRun = reopened.run.bind(reopened)
+    reopened.exec = ((sql: string) => {
+      execSql.push(sql)
+      return origExec(sql)
+    }) as typeof reopened.exec
+    reopened.run = ((sql: string, ...args: unknown[]) => {
+      runSql.push(sql)
+      return origRun(sql, ...(args as []))
+    }) as typeof reopened.run
+    try {
+      initializeNamespaceSchema(reopened, 1024)
+      expect(execSql.some(s => s.includes('CREATE TABLE') || s.includes('ALTER TABLE'))).toBe(false)
+      expect(runSql).toEqual([])
+    } finally {
+      reopened.close(false)
+    }
+  })
+
+  it('v3 -> v4 backfill skips already-rated memory IDs, strips injected tags from first_prompt, and stamps openai provider accurately', () => {
+    const root = makeTempDir()
+    const dbPath = resolveNamespaceDbPath(root, 'mig_v4_p1_5')
+    const v3Db = new Database(dbPath, { create: true, readwrite: true })
+
+    try {
+      v3Db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE memories (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          type TEXT NOT NULL,
+          content_json TEXT NOT NULL,
+          exact_text TEXT NOT NULL,
+          search_text TEXT NOT NULL,
+          project TEXT NOT NULL DEFAULT '',
+          scope TEXT NOT NULL DEFAULT 'project',
+          timestamp INTEGER NOT NULL DEFAULT 0,
+          source_session_id TEXT,
+          deprecated INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE session_injections (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          anchor_key TEXT NOT NULL,
+          anchor_kind TEXT NOT NULL DEFAULT 'prompt',
+          occurrence_idx INTEGER NOT NULL DEFAULT 0,
+          injected_text TEXT NOT NULL,
+          memory_ids_json TEXT NOT NULL DEFAULT '[]',
+          compaction_epoch INTEGER NOT NULL DEFAULT 0,
+          previous_response_id TEXT,
+          created_at INTEGER NOT NULL,
+          UNIQUE(session_id, provider, compaction_epoch, anchor_key, occurrence_idx)
+        );
+        CREATE TABLE active_sessions (
+          session_id TEXT NOT NULL,
+          provider TEXT NOT NULL DEFAULT 'anthropic',
+          project TEXT,
+          cwd TEXT,
+          created_at INTEGER NOT NULL DEFAULT 0,
+          last_seen_at INTEGER NOT NULL DEFAULT 0,
+          compaction_epoch INTEGER NOT NULL DEFAULT 0,
+          events_json TEXT NOT NULL DEFAULT '[]',
+          injected_memories_json TEXT NOT NULL DEFAULT '[]',
+          rated_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+          PRIMARY KEY (session_id, provider)
+        );
+        CREATE TABLE extraction_runs (
+          run_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          timestamp INTEGER NOT NULL,
+          record_count INTEGER NOT NULL DEFAULT 0,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE retrieval_telemetry (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          timestamp INTEGER NOT NULL,
+          session_id TEXT,
+          project TEXT,
+          pipeline TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'ok',
+          injected_count INTEGER NOT NULL DEFAULT 0,
+          total_ms INTEGER NOT NULL DEFAULT 0,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE token_usage_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          timestamp INTEGER NOT NULL,
+          source TEXT NOT NULL,
+          model TEXT NOT NULL,
+          session_id TEXT,
+          run_id TEXT,
+          input_tokens INTEGER NOT NULL,
+          output_tokens INTEGER NOT NULL,
+          cache_creation_input_tokens INTEGER NOT NULL,
+          cache_read_input_tokens INTEGER NOT NULL
+        );
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      `)
+      v3Db.run(`INSERT INTO schema_meta(key, value) VALUES ('schema_version', '3')`)
+      v3Db.run(`INSERT INTO schema_meta(key, value) VALUES ('embedding_dim', '1024')`)
+
+      v3Db.run(
+        `INSERT INTO active_sessions (
+          session_id, provider, project, created_at, last_seen_at,
+          events_json, injected_memories_json, rated_memory_ids_json
+        ) VALUES ('sess-rated', 'openai', 'repo-cx', 1000, 2000, ?, ?, ?)`,
+        JSON.stringify([
+          { type: 'user', text: '<prior-knowledge>injected block</prior-knowledge>  <system-reminder>sys</system-reminder> Real Codex question' }
+        ]),
+        JSON.stringify([
+          { id: 'mem-already-rated', type: 'discovery', snippet: 'already rated', injectedAt: 1100 },
+          { id: 'mem-unrated', type: 'command', snippet: 'still unrated', injectedAt: 1200 }
+        ]),
+        JSON.stringify(['mem-already-rated'])
+      )
+
+      // Also reference mem-already-rated in session_injections -> MUST STILL be skipped!
+      v3Db.run(
+        `INSERT INTO session_injections (
+          session_id, provider, anchor_key, anchor_kind, occurrence_idx,
+          injected_text, memory_ids_json, compaction_epoch, created_at
+        ) VALUES ('sess-rated', 'openai', 'a1', 'prompt', 0, 'ctx', '["mem-already-rated","mem-unrated"]', 0, 1100)`
+      )
+
+      // Known openai extraction run + orphaned unknown-provider run
+      v3Db.run(
+        `INSERT INTO extraction_runs (run_id, session_id, timestamp, record_count, duration_ms, payload_json)
+         VALUES ('run-cx', 'sess-rated', 2100, 0, 200, ?)`,
+        JSON.stringify({ runId: 'run-cx', sessionId: 'sess-rated', timestamp: 2100, recordCount: 0, skipReason: 'no_records' })
+      )
+      v3Db.run(
+        `INSERT INTO extraction_runs (run_id, session_id, timestamp, record_count, duration_ms, payload_json)
+         VALUES ('run-orphan', 'sess-gone', 2200, 0, 150, ?)`,
+        JSON.stringify({
+          runId: 'run-orphan',
+          sessionId: 'sess-gone',
+          timestamp: 2200,
+          recordCount: 0,
+          error: { kind: 'api_error', status: 429, message: 'rate limited' }
+        })
+      )
+    } finally {
+      v3Db.close(false)
+    }
+
+    const { db } = openNamespaceDatabase(root, 'mig_v4_p1_5', { embeddingDim: 1024 })
+    try {
+      // Only mem-unrated should be in session_memory_verdicts (mem-already-rated skipped across both sources!)
+      const verdicts = db
+        .query<{ memory_id: string }, []>(`SELECT memory_id FROM session_memory_verdicts ORDER BY memory_id ASC`)
+        .all()
+      expect(verdicts).toEqual([{ memory_id: 'mem-unrated' }])
+
+      // first_prompt sanitized via sanitizePreviewText
+      const hist = db
+        .query<{ first_prompt: string | null; unique_injected_count: number }, []>(
+          `SELECT first_prompt, unique_injected_count FROM session_history WHERE session_id = 'sess-rated' AND provider = 'openai'`
+        )
+        .get()
+      expect(hist).toEqual({ first_prompt: 'Real Codex question', unique_injected_count: 1 })
+
+      // Known openai session gets provider='openai', orphaned run keeps provider=NULL & no phantom history row
+      const runs = db
+        .query<{ run_id: string; provider: string | null; status: string | null }, []>(
+          `SELECT run_id, provider, status FROM extraction_runs ORDER BY run_id ASC`
+        )
+        .all()
+      expect(runs).toEqual([
+        { run_id: 'run-cx', provider: 'openai', status: 'skipped' },
+        { run_id: 'run-orphan', provider: null, status: 'failed' }
+      ])
+      expect(
+        db.query<{ cnt: number }, []>(`SELECT COUNT(*) AS cnt FROM session_history WHERE session_id = 'sess-gone'`).get()?.cnt
+      ).toBe(0)
+    } finally {
+      db.close(false)
+    }
+  })
+
+  it('ensures extraction_runs v4 columns even when existing pre-v4 tables lack a schema_version row', () => {
+    const root = makeTempDir()
+    const dbPath = resolveNamespaceDbPath(root, 'mig_missing_ver')
+    const rawDb = new Database(dbPath, { create: true, readwrite: true })
+    try {
+      rawDb.exec(`
+        CREATE TABLE extraction_runs (
+          run_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          timestamp INTEGER NOT NULL,
+          record_count INTEGER NOT NULL DEFAULT 0,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      `)
+    } finally {
+      rawDb.close(false)
+    }
+
+    const { db } = openNamespaceDatabase(root, 'mig_missing_ver', { embeddingDim: 1024 })
+    try {
+      const cols = new Set(
+        db.query<{ name: string }, []>('PRAGMA table_info(extraction_runs)').all().map(c => c.name)
+      )
+      for (const required of ['provider', 'project', 'status', 'created_count', 'updated_count', 'skipped_count', 'total_tokens']) {
+        expect(cols.has(required)).toBe(true)
+      }
+      expect(
+        db.query<{ value: string }, []>(`SELECT value FROM schema_meta WHERE key = 'schema_version'`).get()?.value
+      ).toBe(SCHEMA_VERSION)
+    } finally {
+      db.close(false)
+    }
   })
 })

@@ -7,16 +7,22 @@ import {
   retrieveContextCore,
   systemClock,
   type Clock,
+  type CoreRetrievalDeps,
   type EmbeddingClient,
   type EmbeddingVector,
   type InjectionStatus,
   type LlmTransport,
   type MemoryRecord,
+  type MemoryRetrievalStore,
   type RetrievalSettings,
   type RetrievalTelemetry,
+  type ScoredRecord,
+  type SessionSuppressionStore,
+  type TokenUsageRecorder,
   type TranscriptContextTurn
 } from '@claude-memory/core'
 import { validateNamespace, type NamespaceDbPool } from './db.js'
+import { sanitizeClientErrorMessage } from './http-utils.js'
 import {
   SqliteRetrievalTelemetryStore,
   createNamespaceAdapters,
@@ -97,7 +103,10 @@ export interface RunPromptRetrievalResult {
   context: string
   injectedIds: string[]
   injectedRecords: MemoryRecord[]
+  results?: ScoredRecord[]
   status: InjectionStatus | 'disabled' | 'aborted'
+  pipeline?: string
+  abstainReason?: string
   settings?: PersistedNamespaceSettings
   suppressionWritebackVersion?: number
   telemetry?: RetrievalTelemetry
@@ -142,16 +151,29 @@ export function recordCommittedRetrievalEvents(
   )
 }
 
-function capSettingsForDeadline(
+export interface CapSettingsForDeadlineOptions {
+  rerankReserveMs?: number
+  minRerankBudgetMs?: number
+}
+
+export function capSettingsForDeadline(
   settings: RetrievalSettings,
   effectiveDeadlineMs: number | undefined,
-  nowMs: number
+  nowMs: number,
+  options?: CapSettingsForDeadlineOptions
 ): RetrievalSettings {
   if (effectiveDeadlineMs === undefined) return settings
   const remainingMs = Math.max(1, effectiveDeadlineMs - nowMs)
   const cappedPrePrompt = Math.min(settings.prePromptTimeoutMs, remainingMs)
-  const rerankBudget =
-    remainingMs > 350 ? remainingMs - 300 : Math.max(1, Math.floor(remainingMs * 0.5))
+  let rerankBudget: number
+  if (options?.rerankReserveMs !== undefined || options?.minRerankBudgetMs !== undefined) {
+    const reserve = Math.max(0, options.rerankReserveMs ?? 300)
+    const minBudget = Math.max(1, options.minRerankBudgetMs ?? 1)
+    rerankBudget = Math.max(minBudget, remainingMs - reserve)
+  } else {
+    rerankBudget =
+      remainingMs > 350 ? remainingMs - 300 : Math.max(1, Math.floor(remainingMs * 0.5))
+  }
   const cappedRerank = Math.min(settings.rerankTimeoutMs, rerankBudget)
   if (
     cappedPrePrompt === settings.prePromptTimeoutMs
@@ -163,6 +185,31 @@ function capSettingsForDeadline(
     ...settings,
     prePromptTimeoutMs: cappedPrePrompt,
     rerankTimeoutMs: cappedRerank
+  }
+}
+
+export interface BuildRetrievalCoreDepsParams {
+  store: MemoryRetrievalStore
+  embedder: EmbeddingClient
+  llm?: LlmTransport
+  clock: Clock
+  /** Omit for read-only simulation so no suppression state is written. */
+  sessionStore?: SessionSuppressionStore
+  /** Omit for read-only simulation so no token usage events are persisted. */
+  tokenUsage?: TokenUsageRecorder
+}
+
+export function buildRetrievalCoreDeps(params: BuildRetrievalCoreDepsParams): CoreRetrievalDeps {
+  return {
+    store: params.store,
+    embedder: params.embedder,
+    llm: params.llm,
+    clock: params.clock,
+    ...(params.sessionStore ? { sessionStore: params.sessionStore } : {}),
+    ...(params.tokenUsage ? { tokenUsage: params.tokenUsage } : {}),
+    normalizeProject: (p: string) => normalizePortableProject(p).project || p,
+    contextPreamble: SERVER_CONTEXT_PREAMBLE,
+    formatProjectLabel: formatPortableProjectLabel
   }
 }
 
@@ -279,6 +326,8 @@ export async function runPromptRetrieval(
       injectedIds: [],
       injectedRecords: [],
       status: 'aborted',
+      pipeline: 'short-circuit',
+      abstainReason: 'budget_exhausted',
       durationMs
     }
   }
@@ -322,6 +371,8 @@ export async function runPromptRetrieval(
       injectedIds: [],
       injectedRecords: [],
       status: 'empty_prompt',
+      pipeline: 'short-circuit',
+      abstainReason: 'empty_prompt',
       settings: persisted,
       durationMs
     }
@@ -337,6 +388,8 @@ export async function runPromptRetrieval(
       injectedIds: [],
       injectedRecords: [],
       status: 'trivial_prompt',
+      pipeline: 'short-circuit',
+      abstainReason: 'trivial_prompt',
       settings: persisted,
       durationMs
     }
@@ -355,6 +408,8 @@ export async function runPromptRetrieval(
       injectedIds: [],
       injectedRecords: [],
       status: 'aborted',
+      pipeline: 'short-circuit',
+      abstainReason: 'budget_exhausted',
       settings: persisted,
       durationMs
     }
@@ -387,17 +442,14 @@ export async function runPromptRetrieval(
         ...(params.signal ? { signal: params.signal } : {}),
         ...(effectiveDeadlineMs !== undefined ? { deadlineMs: effectiveDeadlineMs } : {})
       },
-      {
+      buildRetrievalCoreDeps({
         store: adapters.store,
         embedder: scopedEmbedder,
         llm: params.llm,
         clock,
         sessionStore: adapters.sessionStore,
-        tokenUsage: adapters.tokenUsage,
-        normalizeProject: (p: string) => normalizePortableProject(p).project || p,
-        contextPreamble: SERVER_CONTEXT_PREAMBLE,
-        formatProjectLabel: formatPortableProjectLabel
-      }
+        tokenUsage: adapters.tokenUsage
+      })
     )
   } catch (error) {
     if (
@@ -421,17 +473,24 @@ export async function runPromptRetrieval(
         durationMs
       }
     }
+    const errorReason = sanitizeClientErrorMessage(
+      error,
+      [params.openRouterApiKey],
+      'retrieval_error'
+    ).slice(0, 200)
     const durationMs = recordTelemetrySafe('error', {
       pipeline: defaultPipeline,
       errorSignalCount: signals.errors.length,
       commandSignalCount: signals.commands.length,
-      abstainReason: error instanceof Error ? error.message.slice(0, 200) : 'retrieval_error'
+      abstainReason: errorReason
     })
     return {
       context: '',
       injectedIds: [],
       injectedRecords: [],
       status: 'error',
+      pipeline: defaultPipeline,
+      abstainReason: errorReason,
       settings: persisted,
       durationMs
     }
@@ -455,6 +514,8 @@ export async function runPromptRetrieval(
       injectedIds: [],
       injectedRecords: [],
       status: 'aborted',
+      pipeline: result.telemetry?.pipeline ?? defaultPipeline,
+      abstainReason: 'budget_exhausted',
       settings: persisted,
       durationMs
     }
@@ -469,17 +530,24 @@ export async function runPromptRetrieval(
   const suppressionWritebackVersion = result.suppressionWritebackVersion
   const injectedRecords = status === 'injected' ? result.injectedRecords : []
   const injectedIds = injectedRecords.map(r => r.id)
+  const resolvedPipeline = result.telemetry?.pipeline ?? defaultPipeline
+  const rawAbstainReason =
+    status === 'timeout'
+      ? 'timeout'
+      : status === 'no_matches' && result.results.length > 0 && !result.context
+        ? 'empty_context'
+        : result.telemetry?.abstainReason
+  const resolvedAbstainReason = rawAbstainReason
+    ? sanitizeClientErrorMessage(rawAbstainReason, [params.openRouterApiKey], 'retrieval_error').slice(0, 200)
+    : undefined
 
   const durationMs = recordTelemetrySafe(status, {
-    pipeline: result.telemetry?.pipeline ?? defaultPipeline,
+    pipeline: resolvedPipeline,
     errorSignalCount: signals.errors.length,
     commandSignalCount: signals.commands.length,
     injectedIds,
     contextChars: status === 'injected' ? (result.context?.length ?? 0) : 0,
-    ...(status === 'timeout' ? { abstainReason: 'timeout' } : {}),
-    ...(status === 'no_matches' && result.results.length > 0 && !result.context
-      ? { abstainReason: 'empty_context' }
-      : {}),
+    ...(resolvedAbstainReason ? { abstainReason: resolvedAbstainReason } : {}),
     telemetry: result.telemetry
   })
 
@@ -487,7 +555,10 @@ export async function runPromptRetrieval(
     context: status === 'injected' ? (result.context ?? '') : '',
     injectedIds,
     injectedRecords,
+    ...(status === 'injected' ? { results: result.results } : {}),
     status,
+    pipeline: resolvedPipeline,
+    ...(resolvedAbstainReason ? { abstainReason: resolvedAbstainReason } : {}),
     settings: persisted,
     ...(suppressionWritebackVersion !== undefined ? { suppressionWritebackVersion } : {}),
     ...(result.telemetry ? { telemetry: result.telemetry } : {}),

@@ -3,17 +3,25 @@ import {
   asRecordType,
   asScope,
   deprecateMemoryCore,
+  extractSignalsFromPrompt,
+  filterServerUserEditableSettings,
   isPlainObject,
+  mergeNearMisses,
   normalizePortableProject,
   restoreMemoryCore,
-  stripRecordEmbedding,
+  retrieveContextCore,
   systemClock,
   type Clock,
   type EmbeddingClient,
+  type ExtractionRunStatus,
+  type LlmTransport,
   type MemoryMutationFailure,
-  type MemoryRecord,
+  type NearMissRecord,
   type RecordScope,
-  type RecordType
+  type RecordType,
+  type RetrievalSettings,
+  type RetrievalTelemetry,
+  type ScoredRecord
 } from '@claude-memory/core'
 import { validateNamespace, type NamespaceDbPool } from './db.js'
 import {
@@ -23,15 +31,64 @@ import {
   readUtf8WithLimit,
   sanitizeClientErrorMessage
 } from './http-utils.js'
-import { createScopedEmbedder } from './retrieval-service.js'
+import {
+  buildRetrievalCoreDeps,
+  capSettingsForDeadline,
+  createScopedEmbedder
+} from './retrieval-service.js'
+import {
+  formatMeRecordPayload,
+  getExtractionRunDetail,
+  getMemoryOverview,
+  getSessionDetail,
+  listExtractionRuns,
+  listMaintenanceRuns,
+  listSessions,
+  setManualSessionVerdict,
+  type ClientKind,
+  type ListRecordsSort,
+  type MemoryVerdict
+} from './sqlite-analytics.js'
 import {
   SettingsValidationError,
   createNamespaceAdapters,
   type PersistedNamespaceSettings
 } from './store-adapter.js'
 import type { VectorIndexCache } from './vector-index.js'
+import type { WireProvider } from './wire-types.js'
 
 const ME_MAX_BODY_BYTES = 512 * 1024
+const SIMULATE_MAX_PROMPT_CHARS = 4000
+const SIMULATE_TIMEOUT_MS = 8_000
+const SIMULATE_RERANK_RESERVE_MS = 1_000
+const MAX_DAYS_FILTER = 365
+const MAX_ENTITY_ID_CHARS = 200
+const MAX_QUERY_Q_CHARS = 256
+const MAX_QUERY_PROJECT_CHARS = 128
+const MAX_QUERY_SESSION_ID_CHARS = 200
+
+type SessionSort = 'recent' | 'injections' | 'helpful' | 'extracted' | 'turns'
+type SessionStatusFilter = 'all' | 'active' | 'idle'
+type SessionClientFilter = 'all' | ClientKind
+type ExtractionStatusFilter = 'all' | ExtractionRunStatus
+
+const SESSION_SORT_VALUES = new Set<SessionSort>([
+  'recent',
+  'injections',
+  'helpful',
+  'extracted',
+  'turns'
+])
+const SESSION_STATUS_VALUES = new Set<SessionStatusFilter>(['all', 'active', 'idle'])
+const SESSION_CLIENT_VALUES = new Set<SessionClientFilter>(['all', 'claude-code', 'codex'])
+const EXTRACTION_STATUS_VALUES = new Set<ExtractionStatusFilter>([
+  'all',
+  'completed',
+  'partial',
+  'skipped',
+  'failed'
+])
+const RECORDS_SORT_VALUES = new Set<ListRecordsSort>(['recent', 'helpful', 'retrieved'])
 
 export interface HandleMeRouteContext {
   req: Request
@@ -41,16 +98,32 @@ export interface HandleMeRouteContext {
   dbPool: NamespaceDbPool
   vectorCache: VectorIndexCache
   baseEmbedder: EmbeddingClient
+  llm?: LlmTransport
+  getInProgressExtractionCount?: (namespace: string) => number
+  isMaintenanceRunning?: (namespace: string) => boolean
+  autoMaintenanceIntervalHours?: number
   clock?: Clock
 }
 
-function formatMeRecord(record: MemoryRecord): Record<string, unknown> {
-  const clean = stripRecordEmbedding(record)
-  return {
-    ...clean,
-    createdAt: clean.timestamp ?? 0,
-    updatedAt: clean.timestamp ?? 0
-  }
+type MeHttpMethod = 'GET' | 'POST' | 'PATCH' | 'PUT'
+
+interface MeRouteRuntime {
+  ctx: HandleMeRouteContext
+  req: Request
+  url: URL
+  method: MeHttpMethod
+  namespace: string
+  clock: Clock
+  effectiveOpenRouterApiKey: string | undefined
+  adapters: ReturnType<typeof createNamespaceAdapters>
+  params: readonly string[]
+}
+
+type MeRouteHandler = (rt: MeRouteRuntime) => Response | Promise<Response>
+
+interface MeRouteEntry {
+  pattern: string | RegExp
+  methods: Partial<Record<MeHttpMethod, MeRouteHandler>>
 }
 
 function formatMeSettings(
@@ -61,7 +134,7 @@ function formatMeSettings(
   delete cleanSettings.openrouter_api_key
   delete cleanSettings.openRouterApiKey
 
-  const cleanOverrides = { ...(persisted.overrides as Record<string, unknown>) }
+  const cleanOverrides = { ...(persisted.overrides as unknown as Record<string, unknown>) }
   delete cleanOverrides.openrouter_api_key
   delete cleanOverrides.openRouterApiKey
 
@@ -76,22 +149,174 @@ function formatMeSettings(
   }
 }
 
-function validateRecordIdParam(rawId: string): string | null {
-  try {
-    const decoded = decodeURIComponent(rawId)
-    if (
-      !decoded
-      || decoded.length > 200
-      || /[/\\\u0000-\u001f\u007f]/u.test(decoded)
-      || decoded === '.'
-      || decoded === '..'
-    ) {
+function validatePathIdParam(
+  rawId: string,
+  options: { decode?: boolean } = { decode: true }
+): string | null {
+  let candidate = rawId
+  if (options.decode !== false) {
+    try {
+      candidate = decodeURIComponent(rawId)
+    } catch {
       return null
     }
-    return decoded
-  } catch {
+  } else {
+    candidate = rawId.trim()
+  }
+  if (
+    !candidate
+    || candidate.length > MAX_ENTITY_ID_CHARS
+    || /[/\\\u0000-\u001f\u007f]/u.test(candidate)
+    || candidate === '.'
+    || candidate === '..'
+  ) {
     return null
   }
+  return candidate
+}
+
+function parseClampedIntQueryParam(
+  url: URL,
+  name: string,
+  options: { defaultValue: number; min: number; max: number }
+): { ok: true; value: number } | { ok: false; response: Response } {
+  const raw = url.searchParams.get(name)
+  if (raw === null || raw.trim() === '') {
+    return { ok: true, value: options.defaultValue }
+  }
+  const trimmed = raw.trim()
+  if (!/^-?\d+$/.test(trimmed)) {
+    return { ok: false, response: errorJson(400, `Invalid ${name} parameter`) }
+  }
+  const parsed = Number.parseInt(trimmed, 10)
+  const clamped = Number.isFinite(parsed)
+    ? Math.max(options.min, Math.min(options.max, parsed))
+    : trimmed.startsWith('-')
+      ? options.min
+      : options.max
+  return { ok: true, value: clamped }
+}
+
+function parsePage(
+  url: URL,
+  options: { defaultLimit: number; maxLimit: number }
+): { ok: true; limit: number; offset: number } | { ok: false; response: Response } {
+  const limitParam = parseClampedIntQueryParam(url, 'limit', {
+    defaultValue: options.defaultLimit,
+    min: 1,
+    max: options.maxLimit
+  })
+  if (!limitParam.ok) return limitParam
+
+  const offsetParam = parseClampedIntQueryParam(url, 'offset', {
+    defaultValue: 0,
+    min: 0,
+    max: Number.MAX_SAFE_INTEGER
+  })
+  if (!offsetParam.ok) return offsetParam
+
+  return { ok: true, limit: limitParam.value, offset: offsetParam.value }
+}
+
+function parseEnumParam<T extends string>(
+  url: URL,
+  name: string,
+  allowed: ReadonlySet<T>,
+  errorMessage: string
+): { ok: true; value: T | undefined } | { ok: false; response: Response } {
+  const raw = url.searchParams.get(name)
+  if (raw === null || raw.trim() === '') {
+    return { ok: true, value: undefined }
+  }
+  const normalized = raw.trim().toLowerCase()
+  if (!allowed.has(normalized as T)) {
+    return { ok: false, response: errorJson(400, errorMessage) }
+  }
+  return { ok: true, value: normalized as T }
+}
+
+function parseBoundedTextParam(
+  url: URL,
+  name: string,
+  maxLength: number
+): { ok: true; value: string | undefined } | { ok: false; response: Response } {
+  const raw = url.searchParams.get(name)
+  if (raw === null) {
+    return { ok: true, value: undefined }
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) {
+    if (raw.length > maxLength) {
+      return {
+        ok: false,
+        response: errorJson(400, `${name} parameter exceeds maximum length of ${maxLength} characters`)
+      }
+    }
+    return { ok: true, value: undefined }
+  }
+  if (trimmed.length > maxLength) {
+    return {
+      ok: false,
+      response: errorJson(400, `${name} parameter exceeds maximum length of ${maxLength} characters`)
+    }
+  }
+  return { ok: true, value: trimmed }
+}
+
+function parseOptionalBoolQueryParam(
+  url: URL,
+  name: string
+): { ok: true; value: boolean | undefined } | { ok: false; response: Response } {
+  const raw = url.searchParams.get(name)
+  if (raw === null || raw.trim() === '') {
+    return { ok: true, value: undefined }
+  }
+  const normalized = raw.trim().toLowerCase()
+  if (normalized === '1' || normalized === 'true') {
+    return { ok: true, value: true }
+  }
+  if (normalized === '0' || normalized === 'false') {
+    return { ok: true, value: false }
+  }
+  return { ok: false, response: errorJson(400, `Invalid ${name} filter`) }
+}
+
+function parseOptionalDaysFilter(
+  url: URL
+): { ok: true; value: 'all' | number | undefined } | { ok: false; response: Response } {
+  const raw = url.searchParams.get('days')
+  if (raw === null || raw.trim() === '') {
+    return { ok: true, value: undefined }
+  }
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed === 'all') {
+    return { ok: true, value: 'all' }
+  }
+  if (!/^\d+$/.test(trimmed) || /^0+$/.test(trimmed)) {
+    return { ok: false, response: errorJson(400, 'Invalid days parameter') }
+  }
+  const parsed = Number.parseInt(trimmed, 10)
+  const clamped = Number.isFinite(parsed) ? Math.min(MAX_DAYS_FILTER, parsed) : MAX_DAYS_FILTER
+  return { ok: true, value: clamped }
+}
+
+function parseOptionalWireProvider(
+  raw: unknown
+): { ok: true; value: WireProvider | undefined } | { ok: false; message: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: undefined }
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false, message: 'Invalid provider parameter' }
+  }
+  const normalized = raw.trim().toLowerCase()
+  if (normalized === '') {
+    return { ok: true, value: undefined }
+  }
+  if (normalized === 'anthropic' || normalized === 'openai') {
+    return { ok: true, value: normalized }
+  }
+  return { ok: false, message: 'Invalid provider parameter' }
 }
 
 async function readJsonObjectBody(
@@ -182,20 +407,675 @@ function mapMeMutationFailure(
   }
 }
 
-const ME_RECORD_ITEM_RE = /^\/v1\/memory\/me\/records\/([^/]+)$/
-const ME_RECORD_DEPRECATE_RE = /^\/v1\/memory\/me\/records\/([^/]+)\/deprecate$/
-const ME_RECORD_RESTORE_RE = /^\/v1\/memory\/me\/records\/([^/]+)\/restore$/
+function combineNearMisses(...sources: Array<NearMissRecord[] | undefined>): NearMissRecord[] {
+  const merged = new Map<string, NearMissRecord>()
+  for (const entries of sources) {
+    if (!entries) continue
+    mergeNearMisses(merged, entries)
+  }
+  return Array.from(merged.values()).sort((a, b) => b.record.similarity - a.record.similarity)
+}
+
+function formatSimulateResult(item: ScoredRecord): Record<string, unknown> {
+  return {
+    record: formatMeRecordPayload(item.record),
+    score: item.score,
+    similarity: item.similarity,
+    keywordMatch: item.keywordMatch,
+    ...(item.bm25Score !== undefined ? { bm25Score: item.bm25Score } : {})
+  }
+}
+
+function formatSimulateNearMiss(nearMiss: NearMissRecord): Record<string, unknown> {
+  const scored = nearMiss.record
+  return {
+    record: formatMeRecordPayload(scored.record),
+    score: scored.score,
+    similarity: scored.similarity,
+    keywordMatch: scored.keywordMatch,
+    ...(scored.bm25Score !== undefined ? { bm25Score: scored.bm25Score } : {}),
+    exclusionReasons: nearMiss.exclusionReasons
+  }
+}
+
+function sanitizeSimulateTelemetry(
+  telemetry: RetrievalTelemetry | undefined,
+  openRouterApiKey: string | undefined
+): RetrievalTelemetry | null {
+  if (!telemetry) return null
+  if (typeof telemetry.abstainReason !== 'string' || telemetry.abstainReason.length === 0) {
+    return telemetry
+  }
+  return {
+    ...telemetry,
+    abstainReason: sanitizeClientErrorMessage(
+      telemetry.abstainReason,
+      [openRouterApiKey],
+      'Retrieval abstained'
+    )
+  }
+}
+
+// ── Route handlers ──
+
+function handleGetStats(rt: MeRouteRuntime): Response {
+  const stats = rt.adapters.store.getStats()
+  return noStoreJson({ ...stats, namespace: rt.namespace }, 200)
+}
+
+function handleGetOverview(rt: MeRouteRuntime): Response {
+  const daysParam = parseClampedIntQueryParam(rt.url, 'days', {
+    defaultValue: 30,
+    min: 7,
+    max: 90
+  })
+  if (!daysParam.ok) return daysParam.response
+
+  const db = rt.ctx.dbPool.getDb(rt.namespace)
+  const persisted = rt.adapters.settingsStore.loadSettings()
+  const inProgressExtractions = rt.ctx.getInProgressExtractionCount
+    ? rt.ctx.getInProgressExtractionCount(rt.namespace)
+    : 0
+  const maintenanceRunning = rt.ctx.isMaintenanceRunning
+    ? rt.ctx.isMaintenanceRunning(rt.namespace)
+    : false
+
+  const overview = getMemoryOverview({
+    db,
+    namespace: rt.namespace,
+    settings: persisted,
+    storeStats: rt.adapters.store.getStats(),
+    inProgressExtractions,
+    maintenanceRunning,
+    days: daysParam.value,
+    nowMs: rt.clock.now()
+  })
+  return noStoreJson(overview, 200)
+}
+
+function handleListSessions(rt: MeRouteRuntime): Response {
+  const qParam = parseBoundedTextParam(rt.url, 'q', MAX_QUERY_Q_CHARS)
+  if (!qParam.ok) return qParam.response
+
+  const clientParam = parseEnumParam(rt.url, 'client', SESSION_CLIENT_VALUES, 'Invalid client filter')
+  if (!clientParam.ok) return clientParam.response
+
+  const projectParam = parseBoundedTextParam(rt.url, 'project', MAX_QUERY_PROJECT_CHARS)
+  if (!projectParam.ok) return projectParam.response
+
+  const daysParam = parseOptionalDaysFilter(rt.url)
+  if (!daysParam.ok) return daysParam.response
+
+  const hasInjectionsParam = parseOptionalBoolQueryParam(rt.url, 'hasInjections')
+  if (!hasInjectionsParam.ok) return hasInjectionsParam.response
+
+  const hasExtractionsParam = parseOptionalBoolQueryParam(rt.url, 'hasExtractions')
+  if (!hasExtractionsParam.ok) return hasExtractionsParam.response
+
+  const statusParam = parseEnumParam(rt.url, 'status', SESSION_STATUS_VALUES, 'Invalid status filter')
+  if (!statusParam.ok) return statusParam.response
+
+  const sortParam = parseEnumParam(rt.url, 'sort', SESSION_SORT_VALUES, 'Invalid sort parameter')
+  if (!sortParam.ok) return sortParam.response
+
+  const pageParam = parsePage(rt.url, { defaultLimit: 25, maxLimit: 100 })
+  if (!pageParam.ok) return pageParam.response
+
+  const db = rt.ctx.dbPool.getDb(rt.namespace)
+  const result = listSessions(db, rt.namespace, {
+    q: qParam.value,
+    client: clientParam.value,
+    project: projectParam.value,
+    days: daysParam.value,
+    hasInjections: hasInjectionsParam.value,
+    hasExtractions: hasExtractionsParam.value,
+    status: statusParam.value,
+    sort: sortParam.value,
+    limit: pageParam.limit,
+    offset: pageParam.offset,
+    nowMs: rt.clock.now()
+  })
+  return noStoreJson(result, 200)
+}
+
+function handleGetSessionDetail(rt: MeRouteRuntime): Response {
+  const sessionId = validatePathIdParam(rt.params[0]!)
+  if (!sessionId) return errorJson(400, 'Invalid session id')
+
+  const providerParam = parseOptionalWireProvider(rt.url.searchParams.get('provider'))
+  if (!providerParam.ok) return errorJson(400, providerParam.message)
+
+  const db = rt.ctx.dbPool.getDb(rt.namespace)
+  const detail = getSessionDetail({
+    db,
+    namespace: rt.namespace,
+    sessionId,
+    provider: providerParam.value,
+    nowMs: rt.clock.now()
+  })
+  if (!detail) return errorJson(404, 'Session not found')
+  return noStoreJson(detail, 200)
+}
+
+async function handlePostSessionVerdict(rt: MeRouteRuntime): Promise<Response> {
+  const sessionId = validatePathIdParam(rt.params[0]!)
+  if (!sessionId) return errorJson(400, 'Invalid session id')
+
+  const parsedBody = await readJsonObjectBody(rt.req)
+  if (!parsedBody.ok) return parsedBody.response
+  const body = parsedBody.value
+
+  const memoryId =
+    typeof body.memoryId === 'string'
+      ? validatePathIdParam(body.memoryId, { decode: false })
+      : null
+  if (!memoryId) return errorJson(400, 'Invalid or missing memoryId')
+
+  const providerParam = parseOptionalWireProvider(body.provider)
+  if (!providerParam.ok) return errorJson(400, providerParam.message)
+
+  if (!Object.prototype.hasOwnProperty.call(body, 'verdict')) {
+    return errorJson(400, 'Invalid verdict: must be "helpful", "unhelpful", or null')
+  }
+  const rawVerdict = body.verdict
+  let verdict: MemoryVerdict | null
+  if (rawVerdict === null) {
+    verdict = null
+  } else if (rawVerdict === 'helpful' || rawVerdict === 'unhelpful') {
+    verdict = rawVerdict
+  } else {
+    return errorJson(400, 'Invalid verdict: must be "helpful", "unhelpful", or null')
+  }
+
+  const db = rt.ctx.dbPool.getDb(rt.namespace)
+  const result = setManualSessionVerdict({
+    db,
+    store: rt.adapters.store,
+    sessionId,
+    memoryId,
+    provider: providerParam.value,
+    verdict,
+    nowMs: rt.clock.now()
+  })
+
+  if (!result.ok) {
+    if (result.code === 'not_found') {
+      return errorJson(404, result.message)
+    }
+    return errorJson(400, result.message)
+  }
+
+  return noStoreJson(result, 200)
+}
+
+function handleListExtractions(rt: MeRouteRuntime): Response {
+  const sessionIdParam = parseBoundedTextParam(rt.url, 'sessionId', MAX_QUERY_SESSION_ID_CHARS)
+  if (!sessionIdParam.ok) return sessionIdParam.response
+
+  const statusParam = parseEnumParam(
+    rt.url,
+    'status',
+    EXTRACTION_STATUS_VALUES,
+    'Invalid status filter'
+  )
+  if (!statusParam.ok) return statusParam.response
+
+  const daysParam = parseOptionalDaysFilter(rt.url)
+  if (!daysParam.ok) return daysParam.response
+
+  const pageParam = parsePage(rt.url, { defaultLimit: 25, maxLimit: 100 })
+  if (!pageParam.ok) return pageParam.response
+
+  const db = rt.ctx.dbPool.getDb(rt.namespace)
+  const inProgressCount = rt.ctx.getInProgressExtractionCount
+    ? rt.ctx.getInProgressExtractionCount(rt.namespace)
+    : 0
+
+  const result = listExtractionRuns(db, rt.namespace, {
+    sessionId: sessionIdParam.value,
+    status: statusParam.value,
+    days: daysParam.value,
+    limit: pageParam.limit,
+    offset: pageParam.offset,
+    inProgressCount,
+    nowMs: rt.clock.now()
+  })
+  return noStoreJson(result, 200)
+}
+
+function handleGetExtractionDetail(rt: MeRouteRuntime): Response {
+  const runId = validatePathIdParam(rt.params[0]!)
+  if (!runId) return errorJson(400, 'Invalid run id')
+
+  const db = rt.ctx.dbPool.getDb(rt.namespace)
+  const detail = getExtractionRunDetail(db, rt.namespace, runId, rt.clock.now())
+  if (!detail) return errorJson(404, 'Extraction run not found')
+  return noStoreJson(detail, 200)
+}
+
+function handleListMaintenance(rt: MeRouteRuntime): Response {
+  const pageParam = parsePage(rt.url, { defaultLimit: 20, maxLimit: 50 })
+  if (!pageParam.ok) return pageParam.response
+
+  const db = rt.ctx.dbPool.getDb(rt.namespace)
+  const persisted = rt.adapters.settingsStore.loadSettings()
+  const running = rt.ctx.isMaintenanceRunning ? rt.ctx.isMaintenanceRunning(rt.namespace) : false
+  const autoMaintenanceIntervalHours =
+    persisted.settings.autoMaintenanceIntervalHours <= 0
+      ? 0
+      : typeof rt.ctx.autoMaintenanceIntervalHours === 'number'
+          && Number.isFinite(rt.ctx.autoMaintenanceIntervalHours)
+          && rt.ctx.autoMaintenanceIntervalHours >= 0
+        ? rt.ctx.autoMaintenanceIntervalHours
+        : persisted.settings.autoMaintenanceIntervalHours
+
+  const result = listMaintenanceRuns(db, rt.namespace, {
+    limit: pageParam.limit,
+    offset: pageParam.offset,
+    running,
+    autoMaintenanceIntervalHours
+  })
+  return noStoreJson(result, 200)
+}
+
+async function handlePostSimulate(rt: MeRouteRuntime): Promise<Response> {
+  const parsedBody = await readJsonObjectBody(rt.req)
+  if (!parsedBody.ok) return parsedBody.response
+  const body = parsedBody.value
+
+  if (typeof body.prompt !== 'string') {
+    return errorJson(400, 'Prompt must be a non-empty string')
+  }
+  const prompt = body.prompt.trim()
+  if (prompt.length === 0 || prompt.length > SIMULATE_MAX_PROMPT_CHARS) {
+    return errorJson(400, `Prompt must be between 1 and ${SIMULATE_MAX_PROMPT_CHARS} characters`)
+  }
+
+  if (body.project !== undefined && body.project !== null && typeof body.project !== 'string') {
+    return errorJson(400, 'Invalid project parameter')
+  }
+  const rawProject = typeof body.project === 'string' ? body.project.trim() : ''
+  if (rawProject.length > MAX_QUERY_PROJECT_CHARS) {
+    return errorJson(
+      400,
+      `project parameter exceeds maximum length of ${MAX_QUERY_PROJECT_CHARS} characters`
+    )
+  }
+
+  if (body.diagnostic !== undefined && typeof body.diagnostic !== 'boolean') {
+    return errorJson(400, 'Invalid diagnostic parameter')
+  }
+  const diagnostic = body.diagnostic ?? true
+
+  let settingsOverrides: Partial<RetrievalSettings> = {}
+  if (body.settings !== undefined && body.settings !== null) {
+    if (!isPlainObject(body.settings)) {
+      return errorJson(400, 'Settings override must be a JSON object')
+    }
+    const normalizedPatch: Record<string, unknown> = { ...body.settings }
+    if (Object.prototype.hasOwnProperty.call(normalizedPatch, 'topK')) {
+      if (!Object.prototype.hasOwnProperty.call(normalizedPatch, 'maxRecords')) {
+        normalizedPatch.maxRecords = normalizedPatch.topK
+      }
+      delete normalizedPatch.topK
+    }
+    const filtered = filterServerUserEditableSettings(normalizedPatch)
+    if (filtered.rejectedKeys.length > 0) {
+      return errorJson(400, `Disallowed setting(s): ${filtered.rejectedKeys.join(', ')}`)
+    }
+    const errorEntries = Object.entries(filtered.errors)
+    if (errorEntries.length > 0) {
+      const [badKey, badMsg] = errorEntries[0]!
+      return errorJson(400, `Invalid ${badKey}: ${badMsg}`)
+    }
+    settingsOverrides = filtered.allowed as Partial<RetrievalSettings>
+  }
+
+  if (!rt.effectiveOpenRouterApiKey) {
+    return errorJson(422, 'OpenRouter API key is not configured for embeddings')
+  }
+
+  const startedAt = rt.clock.now()
+  const deadlineMs = startedAt + SIMULATE_TIMEOUT_MS
+  const persisted = rt.adapters.settingsStore.loadSettings()
+
+  const mergedSettings: RetrievalSettings = {
+    ...persisted.settings,
+    ...settingsOverrides
+  }
+  const effectiveSettings = capSettingsForDeadline(mergedSettings, deadlineMs, startedAt, {
+    rerankReserveMs: SIMULATE_RERANK_RESERVE_MS,
+    minRerankBudgetMs: 500
+  })
+
+  let resolvedProject: string | undefined
+  let onlySharedScopes = false
+  if (rawProject.length > 0) {
+    const normalized = normalizePortableProject(rawProject)
+    if (normalized.scope === 'project' && normalized.project) {
+      const distinctProjects = rt.adapters.store.listDistinctProjects()
+      resolvedProject = distinctProjects.includes(rawProject) ? rawProject : normalized.project
+    } else {
+      onlySharedScopes = true
+    }
+  }
+
+  const simBaseEmbedder = createScopedEmbedder(
+    rt.ctx.baseEmbedder,
+    rt.effectiveOpenRouterApiKey,
+    { deadlineMs, clock: rt.clock }
+  )
+  let embedError: unknown = null
+  const trackingEmbedder: EmbeddingClient = {
+    dimensions: simBaseEmbedder.dimensions,
+    async embed(texts, options) {
+      try {
+        return await simBaseEmbedder.embed(texts, options)
+      } catch (error) {
+        embedError = error
+        throw error
+      }
+    }
+  }
+
+  const signals = extractSignalsFromPrompt(prompt)
+  const defaultPipeline = effectiveSettings.enablePostRetrievalRerank ? 'stage2-rerank' : 'legacy'
+
+  try {
+    const result = await retrieveContextCore(
+      {
+        prompt,
+        cwd: '',
+        signals,
+        settings: effectiveSettings,
+        injectionConfig: {
+          maxRecords: effectiveSettings.maxRecords,
+          maxTokens: effectiveSettings.maxTokens
+        },
+        project: resolvedProject,
+        ancestorProjects: [],
+        linkedWorkspaces: [],
+        onlySharedScopes,
+        skipSuppressionWriteback: true,
+        diagnostic,
+        deadlineMs,
+        ...(rt.req.signal ? { signal: rt.req.signal } : {})
+      },
+      buildRetrievalCoreDeps({
+        store: rt.adapters.store,
+        embedder: trackingEmbedder,
+        llm: rt.ctx.llm,
+        clock: rt.clock
+      })
+    )
+
+    if (embedError !== null && classifyReembedErrorStatus(embedError) === 422) {
+      return errorJson(
+        422,
+        sanitizeClientErrorMessage(
+          embedError,
+          [rt.effectiveOpenRouterApiKey],
+          'OpenRouter API key is not configured for embeddings'
+        )
+      )
+    }
+
+    const combinedNearMisses = diagnostic && result.diagnostics
+      ? combineNearMisses(
+          result.diagnostics.search.nearMisses,
+          result.diagnostics.context.exclusions
+        )
+      : []
+
+    const durationMs = Math.max(0, rt.clock.now() - startedAt)
+
+    return noStoreJson(
+      {
+        namespace: rt.namespace,
+        durationMs,
+        timedOut: result.timedOut,
+        pipeline: result.telemetry?.pipeline ?? defaultPipeline,
+        signals: result.signals,
+        queryInfo: result.diagnostics?.search.queryInfo ?? null,
+        telemetry: sanitizeSimulateTelemetry(result.telemetry, rt.effectiveOpenRouterApiKey),
+        results: result.results.map(formatSimulateResult),
+        injectedRecords: result.injectedRecords.map(formatMeRecordPayload),
+        nearMisses: combinedNearMisses.map(formatSimulateNearMiss),
+        context: result.context ?? null
+      },
+      200
+    )
+  } catch (error) {
+    const status = classifyReembedErrorStatus(error)
+    return errorJson(
+      status,
+      sanitizeClientErrorMessage(error, [rt.effectiveOpenRouterApiKey], 'Simulation failed')
+    )
+  }
+}
+
+function handleListRecords(rt: MeRouteRuntime): Response {
+  const qParam = parseBoundedTextParam(rt.url, 'q', MAX_QUERY_Q_CHARS)
+  if (!qParam.ok) return qParam.response
+
+  let typeFilter: RecordType | undefined
+  const rawType = rt.url.searchParams.get('type')
+  if (rawType !== null && rawType.trim() !== '') {
+    typeFilter = asRecordType(rawType.trim())
+    if (!typeFilter) return errorJson(400, 'Invalid type filter')
+  }
+
+  let scopeFilter: RecordScope | undefined
+  const rawScope = rt.url.searchParams.get('scope')
+  if (rawScope !== null && rawScope.trim() !== '') {
+    scopeFilter = asScope(rawScope.trim())
+    if (!scopeFilter) return errorJson(400, 'Invalid scope filter')
+  }
+
+  const projectParam = parseBoundedTextParam(rt.url, 'project', MAX_QUERY_PROJECT_CHARS)
+  if (!projectParam.ok) return projectParam.response
+
+  const deprecatedParam = parseOptionalBoolQueryParam(rt.url, 'deprecated')
+  if (!deprecatedParam.ok) return deprecatedParam.response
+
+  const sortParam = parseEnumParam(rt.url, 'sort', RECORDS_SORT_VALUES, 'Invalid sort parameter')
+  if (!sortParam.ok) return sortParam.response
+
+  const pageParam = parsePage(rt.url, { defaultLimit: 25, maxLimit: 100 })
+  if (!pageParam.ok) return pageParam.response
+
+  const page = rt.adapters.store.listRecordsPage({
+    q: qParam.value,
+    type: typeFilter,
+    scope: scopeFilter,
+    project: projectParam.value,
+    deprecated: deprecatedParam.value,
+    sort: sortParam.value,
+    limit: pageParam.limit,
+    offset: pageParam.offset
+  })
+
+  return noStoreJson(
+    {
+      records: page.records.map(formatMeRecordPayload),
+      total: page.total,
+      namespace: rt.namespace,
+      projects: page.projects
+    },
+    200
+  )
+}
+
+async function handleGetRecord(rt: MeRouteRuntime): Promise<Response> {
+  const id = validatePathIdParam(rt.params[0]!)
+  if (!id) return errorJson(400, 'Invalid record id')
+
+  const record = await rt.adapters.store.getById(id, { includeEmbedding: false })
+  if (!record) return errorJson(404, 'Record not found')
+  return noStoreJson(formatMeRecordPayload(record), 200)
+}
+
+async function handlePatchRecord(rt: MeRouteRuntime): Promise<Response> {
+  const id = validatePathIdParam(rt.params[0]!)
+  if (!id) return errorJson(400, 'Invalid record id')
+
+  const parsedBody = await readJsonObjectBody(rt.req)
+  if (!parsedBody.ok) return parsedBody.response
+
+  const result = await applyMemoryUpdateCore(
+    { id, fields: parsedBody.value },
+    {
+      store: rt.adapters.store,
+      clock: rt.clock,
+      normalizeProject: raw => normalizePortableProject(raw).project,
+      allowDeprecatedRecords: false,
+      allowDeprecatedField: false,
+      rejectTypeChange: true,
+      rejectInvalidFields: true,
+      validateMergedRecord: true
+    }
+  )
+
+  if (!result.ok) {
+    return mapMeMutationFailure(result, rt.effectiveOpenRouterApiKey, 'Failed to update record')
+  }
+  if (!result.record) return errorJson(404, 'Record not found')
+  return noStoreJson(formatMeRecordPayload(result.record), 200)
+}
+
+async function handleDeprecateRecord(rt: MeRouteRuntime): Promise<Response> {
+  const id = validatePathIdParam(rt.params[0]!)
+  if (!id) return errorJson(400, 'Invalid record id')
+
+  const parsedBody = await readJsonObjectBody(rt.req)
+  if (!parsedBody.ok) return parsedBody.response
+  const reason = typeof parsedBody.value.reason === 'string' ? parsedBody.value.reason : ''
+
+  const result = await deprecateMemoryCore(
+    { id, reason },
+    {
+      store: rt.adapters.store,
+      clock: rt.clock,
+      minReasonLength: 10,
+      allowAlreadyDeprecated: false
+    }
+  )
+  if (!result.ok) {
+    return mapMeMutationFailure(result, rt.effectiveOpenRouterApiKey, 'Failed to deprecate record')
+  }
+  if (!result.record) return errorJson(404, 'Record not found')
+  return noStoreJson(formatMeRecordPayload(result.record), 200)
+}
+
+async function handleRestoreRecord(rt: MeRouteRuntime): Promise<Response> {
+  const id = validatePathIdParam(rt.params[0]!)
+  if (!id) return errorJson(400, 'Invalid record id')
+
+  const parsedBody = await readJsonObjectBody(rt.req, { allowEmpty: true })
+  if (!parsedBody.ok) return parsedBody.response
+
+  const result = await restoreMemoryCore({ id }, { store: rt.adapters.store })
+  if (!result.ok) {
+    return mapMeMutationFailure(result, rt.effectiveOpenRouterApiKey, 'Failed to restore record')
+  }
+  if (!result.record) return errorJson(404, 'Record not found')
+  return noStoreJson(formatMeRecordPayload(result.record), 200)
+}
+
+async function handleExportRecords(rt: MeRouteRuntime): Promise<Response> {
+  const records: Record<string, unknown>[] = []
+  for await (const record of rt.adapters.store.iterate({ includeEmbeddings: false })) {
+    records.push(formatMeRecordPayload(record))
+  }
+  return noStoreJson(
+    {
+      namespace: rt.namespace,
+      exportedAt: rt.clock.now(),
+      records
+    },
+    200
+  )
+}
+
+function handleGetSettings(rt: MeRouteRuntime): Response {
+  const persisted = rt.adapters.settingsStore.loadSettings()
+  return noStoreJson(formatMeSettings(persisted, rt.namespace), 200)
+}
+
+async function handlePutSettings(rt: MeRouteRuntime): Promise<Response> {
+  const parsedBody = await readJsonObjectBody(rt.req)
+  if (!parsedBody.ok) return parsedBody.response
+
+  try {
+    const updated = rt.adapters.settingsStore.saveSettings(
+      parsedBody.value as Parameters<typeof rt.adapters.settingsStore.saveSettings>[0],
+      { enforceUserAllowlist: true }
+    )
+    return noStoreJson(formatMeSettings(updated, rt.namespace), 200)
+  } catch (error) {
+    if (error instanceof SettingsValidationError) {
+      return errorJson(400, error.message)
+    }
+    throw error
+  }
+}
+
+// ── Declarative route table (single source of truth for dispatch, 405 Allow, and isKnownMeRoute) ──
+
+const ME_ROUTES: readonly MeRouteEntry[] = [
+  { pattern: '/v1/memory/me/stats', methods: { GET: handleGetStats } },
+  { pattern: '/v1/memory/me/overview', methods: { GET: handleGetOverview } },
+  { pattern: '/v1/memory/me/sessions', methods: { GET: handleListSessions } },
+  {
+    pattern: /^\/v1\/memory\/me\/sessions\/([^/]+)\/verdicts$/,
+    methods: { POST: handlePostSessionVerdict }
+  },
+  {
+    pattern: /^\/v1\/memory\/me\/sessions\/([^/]+)$/,
+    methods: { GET: handleGetSessionDetail }
+  },
+  { pattern: '/v1/memory/me/extractions', methods: { GET: handleListExtractions } },
+  {
+    pattern: /^\/v1\/memory\/me\/extractions\/([^/]+)$/,
+    methods: { GET: handleGetExtractionDetail }
+  },
+  { pattern: '/v1/memory/me/maintenance', methods: { GET: handleListMaintenance } },
+  { pattern: '/v1/memory/me/simulate', methods: { POST: handlePostSimulate } },
+  { pattern: '/v1/memory/me/records', methods: { GET: handleListRecords } },
+  {
+    pattern: /^\/v1\/memory\/me\/records\/([^/]+)\/deprecate$/,
+    methods: { POST: handleDeprecateRecord }
+  },
+  {
+    pattern: /^\/v1\/memory\/me\/records\/([^/]+)\/restore$/,
+    methods: { POST: handleRestoreRecord }
+  },
+  {
+    pattern: /^\/v1\/memory\/me\/records\/([^/]+)$/,
+    methods: { GET: handleGetRecord, PATCH: handlePatchRecord }
+  },
+  { pattern: '/v1/memory/me/export', methods: { GET: handleExportRecords } },
+  { pattern: '/v1/memory/me/settings', methods: { GET: handleGetSettings, PUT: handlePutSettings } }
+]
+
+function matchMeRoute(pathname: string): { route: MeRouteEntry; params: string[] } | null {
+  for (const route of ME_ROUTES) {
+    if (typeof route.pattern === 'string') {
+      if (pathname === route.pattern) {
+        return { route, params: [] }
+      }
+      continue
+    }
+    const match = route.pattern.exec(pathname)
+    if (match) {
+      return { route, params: match.slice(1) }
+    }
+  }
+  return null
+}
 
 export function isKnownMeRoute(pathname: string): boolean {
-  return (
-    pathname === '/v1/memory/me/stats'
-    || pathname === '/v1/memory/me/records'
-    || pathname === '/v1/memory/me/export'
-    || pathname === '/v1/memory/me/settings'
-    || ME_RECORD_ITEM_RE.test(pathname)
-    || ME_RECORD_DEPRECATE_RE.test(pathname)
-    || ME_RECORD_RESTORE_RE.test(pathname)
-  )
+  return matchMeRoute(pathname) !== null
 }
 
 export async function handleMeRoute(ctx: HandleMeRouteContext): Promise<Response> {
@@ -205,12 +1085,18 @@ export async function handleMeRoute(ctx: HandleMeRouteContext): Promise<Response
   const clock = ctx.clock ?? systemClock
   const namespace = validateNamespace(ctx.namespace)
 
-  if (!isKnownMeRoute(pathname)) {
+  const matched = matchMeRoute(pathname)
+  if (!matched) {
     return errorJson(404, 'Not found')
   }
 
-  const effectiveOpenRouterApiKey = ctx.openRouterApiKey?.trim() || undefined
+  const handler = matched.route.methods[method as MeHttpMethod]
+  if (!handler) {
+    const allow = Object.keys(matched.route.methods).join(', ')
+    return errorJson(405, 'Method not allowed', { Allow: allow })
+  }
 
+  const effectiveOpenRouterApiKey = ctx.openRouterApiKey?.trim() || undefined
   const scopedEmbedder = createScopedEmbedder(ctx.baseEmbedder, effectiveOpenRouterApiKey)
   const adapters = createNamespaceAdapters({
     namespace,
@@ -222,255 +1108,15 @@ export async function handleMeRoute(ctx: HandleMeRouteContext): Promise<Response
     clock
   })
 
-  if (pathname === '/v1/memory/me/stats') {
-    if (method !== 'GET') {
-      return errorJson(405, 'Method not allowed', { Allow: 'GET' })
-    }
-    const stats = adapters.store.getStats()
-    return noStoreJson({ ...stats, namespace }, 200)
-  }
-
-  if (pathname === '/v1/memory/me/records') {
-    if (method !== 'GET') {
-      return errorJson(405, 'Method not allowed', { Allow: 'GET' })
-    }
-
-    const q = url.searchParams.get('q') ?? undefined
-
-    let typeFilter: RecordType | undefined
-    const rawType = url.searchParams.get('type')
-    if (rawType !== null && rawType.trim() !== '') {
-      typeFilter = asRecordType(rawType.trim())
-      if (!typeFilter) {
-        return errorJson(400, 'Invalid type filter')
-      }
-    }
-
-    let scopeFilter: RecordScope | undefined
-    const rawScope = url.searchParams.get('scope')
-    if (rawScope !== null && rawScope.trim() !== '') {
-      scopeFilter = asScope(rawScope.trim())
-      if (!scopeFilter) {
-        return errorJson(400, 'Invalid scope filter')
-      }
-    }
-
-    let deprecatedFilter: boolean | undefined
-    const rawDeprecated = url.searchParams.get('deprecated')
-    if (rawDeprecated !== null && rawDeprecated.trim() !== '') {
-      const normalized = rawDeprecated.trim().toLowerCase()
-      if (normalized === '1' || normalized === 'true') {
-        deprecatedFilter = true
-      } else if (normalized === '0' || normalized === 'false') {
-        deprecatedFilter = false
-      } else {
-        return errorJson(400, 'Invalid deprecated filter')
-      }
-    }
-
-    let limit = 25
-    const rawLimit = url.searchParams.get('limit')
-    if (rawLimit !== null && rawLimit.trim() !== '') {
-      const trimmedLimit = rawLimit.trim()
-      if (!/^-?\d+$/.test(trimmedLimit)) {
-        return errorJson(400, 'Invalid limit parameter')
-      }
-      const parsedLimit = Number.parseInt(trimmedLimit, 10)
-      limit = Number.isFinite(parsedLimit)
-        ? Math.max(1, Math.min(100, parsedLimit))
-        : trimmedLimit.startsWith('-')
-          ? 1
-          : 100
-    }
-
-    let offset = 0
-    const rawOffset = url.searchParams.get('offset')
-    if (rawOffset !== null && rawOffset.trim() !== '') {
-      const trimmedOffset = rawOffset.trim()
-      if (!/^-?\d+$/.test(trimmedOffset)) {
-        return errorJson(400, 'Invalid offset parameter')
-      }
-      const parsedOffset = Number.parseInt(trimmedOffset, 10)
-      offset = Number.isFinite(parsedOffset)
-        ? Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, parsedOffset))
-        : trimmedOffset.startsWith('-')
-          ? 0
-          : Number.MAX_SAFE_INTEGER
-    }
-
-    const page = adapters.store.listRecordsPage({
-      q,
-      type: typeFilter,
-      scope: scopeFilter,
-      deprecated: deprecatedFilter,
-      limit,
-      offset
-    })
-
-    return noStoreJson(
-      {
-        records: page.records.map(formatMeRecord),
-        total: page.total,
-        namespace
-      },
-      200
-    )
-  }
-
-  const itemMatch = pathname.match(ME_RECORD_ITEM_RE)
-  if (itemMatch) {
-    if (method !== 'GET' && method !== 'PATCH') {
-      return errorJson(405, 'Method not allowed', { Allow: 'GET, PATCH' })
-    }
-    const id = validateRecordIdParam(itemMatch[1]!)
-    if (!id) {
-      return errorJson(400, 'Invalid record id')
-    }
-
-    if (method === 'GET') {
-      const record = await adapters.store.getById(id, { includeEmbedding: false })
-      if (!record) {
-        return errorJson(404, 'Record not found')
-      }
-      return noStoreJson(formatMeRecord(record), 200)
-    }
-
-    const parsedBody = await readJsonObjectBody(req)
-    if (!parsedBody.ok) {
-      return parsedBody.response
-    }
-
-    const result = await applyMemoryUpdateCore(
-      { id, fields: parsedBody.value },
-      {
-        store: adapters.store,
-        clock,
-        normalizeProject: raw => normalizePortableProject(raw).project,
-        allowDeprecatedRecords: false,
-        allowDeprecatedField: false,
-        rejectTypeChange: true,
-        rejectInvalidFields: true,
-        validateMergedRecord: true
-      }
-    )
-
-    if (!result.ok) {
-      return mapMeMutationFailure(result, effectiveOpenRouterApiKey, 'Failed to update record')
-    }
-    if (!result.record) {
-      return errorJson(404, 'Record not found')
-    }
-    return noStoreJson(formatMeRecord(result.record), 200)
-  }
-
-  const deprecateMatch = pathname.match(ME_RECORD_DEPRECATE_RE)
-  if (deprecateMatch) {
-    if (method !== 'POST') {
-      return errorJson(405, 'Method not allowed', { Allow: 'POST' })
-    }
-    const id = validateRecordIdParam(deprecateMatch[1]!)
-    if (!id) {
-      return errorJson(400, 'Invalid record id')
-    }
-
-    const parsedBody = await readJsonObjectBody(req)
-    if (!parsedBody.ok) {
-      return parsedBody.response
-    }
-    const reason = typeof parsedBody.value.reason === 'string' ? parsedBody.value.reason : ''
-
-    const result = await deprecateMemoryCore(
-      { id, reason },
-      {
-        store: adapters.store,
-        clock,
-        minReasonLength: 10,
-        allowAlreadyDeprecated: false
-      }
-    )
-    if (!result.ok) {
-      return mapMeMutationFailure(result, effectiveOpenRouterApiKey, 'Failed to deprecate record')
-    }
-    if (!result.record) {
-      return errorJson(404, 'Record not found')
-    }
-    return noStoreJson(formatMeRecord(result.record), 200)
-  }
-
-  const restoreMatch = pathname.match(ME_RECORD_RESTORE_RE)
-  if (restoreMatch) {
-    if (method !== 'POST') {
-      return errorJson(405, 'Method not allowed', { Allow: 'POST' })
-    }
-    const id = validateRecordIdParam(restoreMatch[1]!)
-    if (!id) {
-      return errorJson(400, 'Invalid record id')
-    }
-
-    const parsedBody = await readJsonObjectBody(req, { allowEmpty: true })
-    if (!parsedBody.ok) {
-      return parsedBody.response
-    }
-
-    const result = await restoreMemoryCore(
-      { id },
-      { store: adapters.store }
-    )
-    if (!result.ok) {
-      return mapMeMutationFailure(result, effectiveOpenRouterApiKey, 'Failed to restore record')
-    }
-    if (!result.record) {
-      return errorJson(404, 'Record not found')
-    }
-    return noStoreJson(formatMeRecord(result.record), 200)
-  }
-
-  if (pathname === '/v1/memory/me/export') {
-    if (method !== 'GET') {
-      return errorJson(405, 'Method not allowed', { Allow: 'GET' })
-    }
-    const records: Record<string, unknown>[] = []
-    for await (const record of adapters.store.iterate({ includeEmbeddings: false })) {
-      records.push(formatMeRecord(record))
-    }
-    return noStoreJson(
-      {
-        namespace,
-        exportedAt: clock.now(),
-        records
-      },
-      200
-    )
-  }
-
-  if (pathname === '/v1/memory/me/settings') {
-    if (method === 'GET') {
-      const persisted = adapters.settingsStore.loadSettings()
-      return noStoreJson(formatMeSettings(persisted, namespace), 200)
-    }
-
-    if (method === 'PUT') {
-      const parsedBody = await readJsonObjectBody(req)
-      if (!parsedBody.ok) {
-        return parsedBody.response
-      }
-
-      try {
-        const updated = adapters.settingsStore.saveSettings(
-          parsedBody.value as Parameters<typeof adapters.settingsStore.saveSettings>[0],
-          { enforceUserAllowlist: true }
-        )
-        return noStoreJson(formatMeSettings(updated, namespace), 200)
-      } catch (error) {
-        if (error instanceof SettingsValidationError) {
-          return errorJson(400, error.message)
-        }
-        throw error
-      }
-    }
-
-    return errorJson(405, 'Method not allowed', { Allow: 'GET, PUT' })
-  }
-
-  return errorJson(404, 'Not found')
+  return handler({
+    ctx,
+    req,
+    url,
+    method: method as MeHttpMethod,
+    namespace,
+    clock,
+    effectiveOpenRouterApiKey,
+    adapters,
+    params: matched.params
+  })
 }

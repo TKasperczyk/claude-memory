@@ -11,6 +11,8 @@ import type {
 import { NamespaceDbPool } from '../src/db.js'
 import {
   SERVER_CONTEXT_PREAMBLE,
+  buildRetrievalCoreDeps,
+  capSettingsForDeadline,
   createScopedEmbedder,
   recordCommittedRetrievalEvents,
   runPromptRetrieval
@@ -565,6 +567,98 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
 
       const clientAbortTel = recentTel.find(r => r.sessionId === 'sess-fb-abort')
       expect(clientAbortTel).toBeUndefined()
+    } finally {
+      pool.closeAll()
+    }
+  })
+
+  it('sanitizes secrets, absolute paths, and SQLite error codes in retrieval error abstainReason and shares deadline/deps helpers', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+
+    try {
+      const ns = 'ret_sanitize_ns'
+      const adapters = createNamespaceAdapters({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache
+      })
+
+      // Test shared capSettingsForDeadline & buildRetrievalCoreDeps helpers
+      const settings = adapters.settingsStore.loadSettings().settings
+      const capped = capSettingsForDeadline(
+        { ...settings, prePromptTimeoutMs: 12_000, rerankTimeoutMs: 10_000 },
+        10_000 + 8_000,
+        10_000,
+        { rerankReserveMs: 1_000, minRerankBudgetMs: 500 }
+      )
+      expect(capped.prePromptTimeoutMs).toBe(8_000)
+      expect(capped.rerankTimeoutMs).toBe(7_000)
+
+      const readOnlyDeps = buildRetrievalCoreDeps({
+        store: adapters.store,
+        embedder: { dimensions: DIM, async embed() { return [] } },
+        clock: { now: () => 1000 }
+      })
+      expect(readOnlyDeps.sessionStore).toBeUndefined()
+      expect(readOnlyDeps.tokenUsage).toBeUndefined()
+      expect(readOnlyDeps.contextPreamble).toBe(SERVER_CONTEXT_PREAMBLE)
+
+      // Force an unhandled storage error inside retrieveContextCore (loading active_sessions)
+      // containing a secret key, Bearer token, absolute path, and SQLITE_* code.
+      const db = pool.getDb(ns)
+      const origQuery = db.query.bind(db)
+      const secretKey = 'sk-or-v1-supersecret987654'
+      const dummyEmbedder: EmbeddingClient = {
+        dimensions: DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(1)))
+        }
+      }
+      let failMode: 'secret' | 'sqlite' = 'secret'
+      db.query = ((sql: string) => {
+        if (sql.includes('FROM active_sessions')) {
+          throw new Error(
+            failMode === 'secret'
+              ? `Failed with key ${secretKey} Bearer tok_abc12345 at /home/luthriel/private.db`
+              : 'SQLITE_CORRUPT: database disk image is malformed at /var/lib/secret.db'
+          )
+        }
+        return origQuery(sql)
+      }) as typeof db.query
+
+      const secretRes = await runPromptRetrieval({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: dummyEmbedder,
+        openRouterApiKey: secretKey,
+        sessionId: 'sess-err-secret',
+        prompt: 'Explain how database recovery works',
+        turns: []
+      })
+      expect(secretRes.status).toBe('error')
+      expect(secretRes.abstainReason).toBeDefined()
+      expect(secretRes.abstainReason).not.toContain(secretKey)
+      expect(secretRes.abstainReason).not.toContain('tok_abc12345')
+      expect(secretRes.abstainReason).not.toContain('/home/luthriel')
+      expect(secretRes.abstainReason).toContain('[REDACTED]')
+      expect(secretRes.abstainReason).toContain('[path]')
+
+      failMode = 'sqlite'
+      const sqliteRes = await runPromptRetrieval({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: dummyEmbedder,
+        openRouterApiKey: secretKey,
+        sessionId: 'sess-err-sqlite',
+        prompt: 'Explain how database recovery works',
+        turns: []
+      })
+      expect(sqliteRes.status).toBe('error')
+      expect(sqliteRes.abstainReason).toBe('Storage operation failed')
     } finally {
       pool.closeAll()
     }

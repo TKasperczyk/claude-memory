@@ -4,13 +4,21 @@ import {
   type Clock,
   type EmbeddingClient,
   type LlmTransport,
-  type MemoryRecord
+  type MemoryRecord,
+  type RetrievalTelemetry,
+  type ScoredRecord
 } from '@claude-memory/core'
 import type { NamespaceDbPool } from './db.js'
 import { runFailedBashLookup } from './failure-lookup.js'
 import { BodyTooLargeError, errorJson, readUtf8WithLimit } from './http-utils.js'
 import { recordCommittedRetrievalEvents, runPromptRetrieval } from './retrieval-service.js'
 import type { SessionObserver } from './session-observer.js'
+import {
+  formatFailureTriggerPreview,
+  recordSessionInjectionEvent,
+  sanitizePreviewText,
+  type RecordSessionInjectionMatchInput
+} from './sqlite-analytics.js'
 import {
   SqliteSessionObserverStore,
   createNamespaceAdapters,
@@ -183,9 +191,16 @@ function commitFreshInjectionAndFormat(params: {
   injectedText: string
   memoryIds: string[]
   records: MemoryRecord[]
+  scoredResults?: ScoredRecord[]
   settings?: PersistedNamespaceSettings
   expectedRetrievalStateVersion?: number
   promptText?: string
+  effectiveProject?: string
+  effectiveCwd?: string
+  pipeline?: string
+  triggerPreview?: string
+  telemetry?: RetrievalTelemetry
+  durationMs?: number
   namespace: string
   dbPool: NamespaceDbPool
   vectorCache: VectorIndexCache
@@ -200,9 +215,16 @@ function commitFreshInjectionAndFormat(params: {
     injectedText,
     memoryIds,
     records,
+    scoredResults,
     settings,
     expectedRetrievalStateVersion,
     promptText,
+    effectiveProject,
+    effectiveCwd,
+    pipeline,
+    triggerPreview,
+    telemetry,
+    durationMs,
     namespace,
     dbPool,
     vectorCache,
@@ -212,12 +234,42 @@ function commitFreshInjectionAndFormat(params: {
     snapshotId
   } = params
 
-  const injectedMemories = records.map(r => ({
-    id: r.id,
-    type: r.type,
-    snippet: formatRecordSnippet(r) ?? r.id,
+  const scoredById = new Map<string, ScoredRecord>()
+  if (scoredResults) {
+    for (const item of scoredResults) {
+      if (item?.record?.id && !scoredById.has(item.record.id)) {
+        scoredById.set(item.record.id, item)
+      }
+    }
+  }
+
+  const enrichedMatches = records.map(r => {
+    const scored = scoredById.get(r.id)
+    const rawSnippet = formatRecordSnippet(r) ?? r.id
+    const keywordMatch = kind === 'failure' ? true : scored?.keywordMatch
+    const similarity = scored && Number.isFinite(scored.similarity) ? scored.similarity : undefined
+    const score = scored && Number.isFinite(scored.score) ? scored.score : undefined
+    return {
+      id: r.id,
+      type: r.type,
+      rawSnippet,
+      matchSnippet: sanitizePreviewText(rawSnippet, 160) || r.id,
+      verdictSnippet: sanitizePreviewText(rawSnippet, 240) || r.id,
+      similarity,
+      score,
+      keywordMatch
+    }
+  })
+
+  const injectedMemories = enrichedMatches.map(m => ({
+    id: m.id,
+    type: m.type,
+    snippet: m.rawSnippet,
     injectedAt: ctx.nowMs,
-    ...(promptText !== undefined ? { prompt: promptText } : {})
+    ...(promptText !== undefined ? { prompt: promptText } : {}),
+    ...(m.similarity !== undefined ? { similarity: m.similarity } : {}),
+    ...(typeof m.keywordMatch === 'boolean' ? { keywordMatch: m.keywordMatch } : {}),
+    ...(m.score !== undefined ? { score: m.score } : {})
   }))
 
   const suppression = settings
@@ -230,8 +282,9 @@ function commitFreshInjectionAndFormat(params: {
       }
     : undefined
 
+  const db = dbPool.getDb(namespace)
   const commitRes = injectionStore.commitInjection({
-    db: dbPool.getDb(namespace),
+    db,
     ctx,
     injectedText,
     memoryIds,
@@ -240,6 +293,46 @@ function commitFreshInjectionAndFormat(params: {
     ...(suppression ? { suppression } : {}),
     signal
   })
+
+  if (commitRes.modified && commitRes.injectedCount > 0 && !signal.aborted) {
+    try {
+      const matchInputs: RecordSessionInjectionMatchInput[] = enrichedMatches.map(m => ({
+        id: m.id,
+        type: m.type,
+        snippet: m.matchSnippet,
+        verdictSnippet: m.verdictSnippet,
+        ...(m.similarity !== undefined ? { similarity: m.similarity } : {}),
+        keywordMatch: Boolean(m.keywordMatch),
+        ...(m.score !== undefined ? { score: m.score } : {})
+      }))
+
+      recordSessionInjectionEvent(db, {
+        sessionId: ctx.sessionId,
+        provider: ctx.provider,
+        compactionEpoch: ctx.compactionEpoch,
+        project: effectiveProject ?? (ctx.portableProject.project || null),
+        cwd: effectiveCwd ?? ctx.cwd ?? null,
+        kind,
+        status: 'injected',
+        pipeline: pipeline ?? telemetry?.pipeline ?? (kind === 'failure' ? 'failure-bm25' : 'legacy'),
+        triggerPreview: sanitizePreviewText(triggerPreview ?? promptText ?? '', 300),
+        ...(kind === 'prompt' && promptText !== undefined
+          ? { firstPromptCandidate: sanitizePreviewText(promptText, 240) }
+          : {}),
+        ...(kind === 'failure'
+          ? { stage1Candidates: records.length, bm25Hits: records.length }
+          : {}),
+        telemetry,
+        injectedCount: commitRes.injectedCount,
+        contextChars: injectedText.length,
+        totalMs: durationMs ?? 0,
+        matches: matchInputs,
+        nowMs: clock.now()
+      })
+    } catch {
+      // Non-fatal analytics writeback failure
+    }
+  }
 
   if (kind === 'prompt' && commitRes.injectedCount > 0 && !signal.aborted) {
     try {
@@ -439,6 +532,12 @@ export async function handlePrepareRoute(
       return formatRawPrepareResponse(NOOP_PREPARE_RESULT, snapshotId)
     }
 
+    const failureTriggerPreview = formatFailureTriggerPreview(
+      ctx.failure.toolName,
+      ctx.failure.command,
+      ctx.failure.errorText
+    )
+
     if (!failRes.aborted && failRes.context && failRes.matchedIds.length > 0) {
       return commitFreshInjectionAndFormat({
         ctx,
@@ -447,6 +546,11 @@ export async function handlePrepareRoute(
         memoryIds: failRes.matchedIds,
         records: failRes.records,
         settings: failRes.settings,
+        effectiveProject,
+        effectiveCwd,
+        pipeline: 'failure-bm25',
+        triggerPreview: failureTriggerPreview,
+        durationMs: failRes.durationMs,
         namespace,
         dbPool,
         vectorCache,
@@ -455,6 +559,29 @@ export async function handlePrepareRoute(
         signal: req.signal,
         snapshotId
       })
+    }
+
+    if (!failRes.aborted && failRes.settings?.autoInject !== false) {
+      try {
+        recordSessionInjectionEvent(dbPool.getDb(namespace), {
+          sessionId: ctx.sessionId,
+          provider,
+          compactionEpoch: ctx.compactionEpoch,
+          project: effectiveProject ?? (ctx.portableProject.project || null),
+          cwd: effectiveCwd ?? ctx.cwd ?? null,
+          kind: 'failure',
+          status: 'no_matches',
+          pipeline: 'failure-bm25',
+          triggerPreview: failureTriggerPreview,
+          injectedCount: 0,
+          contextChars: 0,
+          totalMs: failRes.durationMs,
+          matches: [],
+          nowMs: clock.now()
+        })
+      } catch {
+        // Non-fatal analytics writeback failure
+      }
     }
 
     // Bug #1 replay-first guarantee: even on budget exhaustion or empty failure lookup,
@@ -505,9 +632,16 @@ export async function handlePrepareRoute(
         injectedText: ret.context,
         memoryIds: ret.injectedIds,
         records: ret.injectedRecords,
+        scoredResults: ret.results,
         settings: ret.settings,
         expectedRetrievalStateVersion: ret.suppressionWritebackVersion,
         promptText: ctx.prompt.cleanText,
+        effectiveProject,
+        effectiveCwd,
+        pipeline: ret.pipeline ?? ret.telemetry?.pipeline,
+        triggerPreview: ctx.prompt.cleanText,
+        telemetry: ret.telemetry,
+        durationMs: ret.durationMs,
         namespace,
         dbPool,
         vectorCache,
@@ -516,6 +650,32 @@ export async function handlePrepareRoute(
         signal: req.signal,
         snapshotId
       })
+    }
+
+    if (ret.status !== 'disabled' && ret.status !== 'aborted') {
+      try {
+        recordSessionInjectionEvent(dbPool.getDb(namespace), {
+          sessionId: ctx.sessionId,
+          provider,
+          compactionEpoch: ctx.compactionEpoch,
+          project: effectiveProject ?? (ctx.portableProject.project || null),
+          cwd: effectiveCwd ?? ctx.cwd ?? null,
+          kind: 'prompt',
+          status: ret.status,
+          pipeline: ret.pipeline ?? ret.telemetry?.pipeline ?? 'short-circuit',
+          triggerPreview: ctx.prompt.cleanText,
+          firstPromptCandidate: ctx.prompt.cleanText,
+          abstainReason: ret.abstainReason ?? ret.telemetry?.abstainReason ?? null,
+          telemetry: ret.telemetry,
+          injectedCount: 0,
+          contextChars: 0,
+          totalMs: ret.durationMs,
+          matches: [],
+          nowMs: clock.now()
+        })
+      } catch {
+        // Non-fatal analytics writeback failure
+      }
     }
 
     // Bug #1 replay-first guarantee: even if arrival retrieval budget expired (`status: 'aborted'`),

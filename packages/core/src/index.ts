@@ -355,7 +355,19 @@ export {
 } from './extraction-timings.js'
 
 export {
+  EXTRACTION_WARNING_THRESHOLDS,
+  buildExtractionWarnings,
+  collectExtractionWarnings,
+  type ExtractionWarning,
+  type ExtractionWarningKind,
+  type ExtractionWarningOptions,
+  type ExtractionWarningSeverity,
+  type ExtractionWarningsPayload
+} from './extraction-warnings.js'
+
+export {
   DAY_MS,
+  HOUR_MS,
   buildTimeBuckets,
   parseDateKeyUtc,
   startOfDayUtc,

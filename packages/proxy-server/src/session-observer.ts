@@ -1,4 +1,6 @@
 import {
+  DAY_MS,
+  HOUR_MS,
   systemClock,
   type Clock,
   type EmbeddingClient,
@@ -52,8 +54,8 @@ export const DEFAULT_SESSION_IDLE_MS = 15 * 60 * 1000
 export const DEFAULT_IDLE_SWEEP_INTERVAL_MS = 60 * 1000
 export const MARATHON_CHAR_THRESHOLD = 80_000
 export const DEFAULT_EXTRACTION_FAILURE_BACKOFF_BASE_MS = 60 * 1000
-export const DEFAULT_EXTRACTION_FAILURE_BACKOFF_MAX_MS = 60 * 60 * 1000
-export const DEFAULT_MAX_FAILED_IDLE_RETENTION_MS = 24 * 60 * 60 * 1000
+export const DEFAULT_EXTRACTION_FAILURE_BACKOFF_MAX_MS = HOUR_MS
+export const DEFAULT_MAX_FAILED_IDLE_RETENTION_MS = DAY_MS
 export const DEFAULT_MAX_PREPARED_SNAPSHOTS = 512
 export const DEFAULT_PREPARED_SNAPSHOT_TTL_MS = 5 * 60 * 1000
 export const MAX_SNAPSHOT_CACHE_BYTES = 16 * 1024 * 1024
@@ -210,6 +212,7 @@ export class SessionObserver {
 
   private readonly queue: ObservePayload[] = []
   private readonly sessionLocks = new Map<string, Promise<void>>()
+  private readonly activeExtractionsByNamespace = new Map<string, number>()
   private readonly pendingFlushCounts = new Map<string, number>()
   private readonly preFlushQueues = new Map<string, ObservePayload[]>()
   private readonly sessionApiKeys = new Map<string, CachedSessionApiKey>()
@@ -320,10 +323,20 @@ export class SessionObserver {
     this.preparedSnapshots.clear()
     this.preparedSnapshotNamespaceBytes.clear()
     this.preparedSnapshotTotalBytes = 0
+    this.activeExtractionsByNamespace.clear()
   }
 
   pendingCount(): number {
     return this.queue.length + this.inFlightCount + this.preDrainedCount
+  }
+
+  getInProgressExtractionCount(namespace: string): number {
+    try {
+      const validNs = validateNamespace(namespace)
+      return this.activeExtractionsByNamespace.get(validNs) ?? 0
+    } catch {
+      return 0
+    }
   }
 
   getPreparedSnapshotStats(): {
@@ -1202,30 +1215,43 @@ export class SessionObserver {
       || this.apiKeyRegistry.resolveForNamespace(namespace, this.defaultOpenRouterApiKey)
       || undefined
 
-    return await extractSessionDelta({
+    this.activeExtractionsByNamespace.set(
       namespace,
-      sessionId,
-      reason,
-      provider,
-      apiKey,
-      ...(nowMs !== undefined ? { nowMs } : {}),
-      ...(this.maxExtractionChunkChars !== undefined
-        ? { maxChunkChars: this.maxExtractionChunkChars }
-        : {}),
-      failureBackoff: {
-        baseBackoffMs: this.failureBackoffBaseMs,
-        maxBackoffMs: this.failureBackoffMaxMs,
-        maxRetentionMs: this.maxFailedIdleRetentionMs
-      },
-      dbPool: this.dbPool,
-      vectorCache: this.vectorCache,
-      embedder: this.createAbortAwareEmbedder(apiKey),
-      llm: this.createAbortAwareLlm(),
-      clock: this.clock,
-      ids: this.ids,
-      isAborted: () => this.stopped || this.shutdownController.signal.aborted,
-      onNamespaceDirty: this.onNamespaceDirty,
-      logger: this.logger
-    })
+      (this.activeExtractionsByNamespace.get(namespace) ?? 0) + 1
+    )
+    try {
+      return await extractSessionDelta({
+        namespace,
+        sessionId,
+        reason,
+        provider,
+        apiKey,
+        ...(nowMs !== undefined ? { nowMs } : {}),
+        ...(this.maxExtractionChunkChars !== undefined
+          ? { maxChunkChars: this.maxExtractionChunkChars }
+          : {}),
+        failureBackoff: {
+          baseBackoffMs: this.failureBackoffBaseMs,
+          maxBackoffMs: this.failureBackoffMaxMs,
+          maxRetentionMs: this.maxFailedIdleRetentionMs
+        },
+        dbPool: this.dbPool,
+        vectorCache: this.vectorCache,
+        embedder: this.createAbortAwareEmbedder(apiKey),
+        llm: this.createAbortAwareLlm(),
+        clock: this.clock,
+        ids: this.ids,
+        isAborted: () => this.stopped || this.shutdownController.signal.aborted,
+        onNamespaceDirty: this.onNamespaceDirty,
+        logger: this.logger
+      })
+    } finally {
+      const next = (this.activeExtractionsByNamespace.get(namespace) ?? 1) - 1
+      if (next <= 0) {
+        this.activeExtractionsByNamespace.delete(namespace)
+      } else {
+        this.activeExtractionsByNamespace.set(namespace, next)
+      }
+    }
   }
 }

@@ -2005,18 +2005,27 @@ describe('store-adapter.ts — SqliteMemoryStore & auxiliary port adapters', () 
 
         // listRecordsPage() across unfiltered, FTS5, and LIKE branches
         expect(store.listRecordsPage({ limit: huge, offset: 0 }).records.map(r => r.id)).toEqual(['huge-rec-1'])
-        expect(store.listRecordsPage({ limit: 10, offset: huge })).toEqual({ records: [], total: 1 })
+        expect(store.listRecordsPage({ limit: 10, offset: huge })).toEqual({
+          records: [],
+          total: 1,
+          projects: ['/srv/huge']
+        })
         expect(store.listRecordsPage({ q: 'HugeLimitToken', limit: huge, offset: 0 }).records.map(r => r.id)).toEqual([
           'huge-rec-1'
         ])
         expect(store.listRecordsPage({ q: 'HugeLimitToken', limit: 10, offset: huge })).toEqual({
           records: [],
-          total: 1
+          total: 1,
+          projects: ['/srv/huge']
         })
         expect(store.listRecordsPage({ q: '___', limit: huge, offset: 0 }).records.map(r => r.id)).toEqual([
           'huge-rec-1'
         ])
-        expect(store.listRecordsPage({ q: '___', limit: 10, offset: huge })).toEqual({ records: [], total: 1 })
+        expect(store.listRecordsPage({ q: '___', limit: 10, offset: huge })).toEqual({
+          records: [],
+          total: 1,
+          projects: ['/srv/huge']
+        })
 
         // listRecent
         expect(telStore.listRecent(huge)).toHaveLength(1)
@@ -2500,6 +2509,51 @@ describe('store-adapter.ts — SqliteMemoryStore & auxiliary port adapters', () 
         oldTs
       )
 
+      // Seed v4 analytics tables: active session_history preserved, aged inactive pruned + orphan verdicts cleaned
+      const veryOldTs = now - 120 * DAY_MS
+      const ancientSnapTs = now - 200 * DAY_MS
+      db.run(
+        `INSERT OR REPLACE INTO session_history (
+          session_id, provider, created_at, last_activity_at
+        ) VALUES ('sess-trim-1', 'openai', ?, ?)`,
+        veryOldTs,
+        veryOldTs
+      )
+      db.run(
+        `INSERT INTO session_history (
+          session_id, provider, created_at, last_activity_at
+        ) VALUES ('sess-gone', 'openai', ?, ?)`,
+        veryOldTs,
+        veryOldTs
+      )
+      db.run(
+        `INSERT INTO session_memory_verdicts (
+          session_id, provider, memory_id, first_injected_at, last_injected_at
+        ) VALUES ('sess-gone', 'openai', 'm-old', ?, ?)`,
+        veryOldTs,
+        veryOldTs
+      )
+      db.run(
+        `INSERT INTO session_memory_verdicts (
+          session_id, provider, memory_id, first_injected_at, last_injected_at
+        ) VALUES ('sess-trim-1', 'openai', 'm-active', ?, ?)`,
+        veryOldTs,
+        veryOldTs
+      )
+      db.run(
+        `INSERT INTO session_injection_events (
+          session_id, provider, kind, status, created_at
+        ) VALUES ('sess-gone', 'openai', 'prompt', 'injected', ?)`,
+        oldTs
+      )
+      db.run(
+        `INSERT INTO daily_stats_snapshots (
+          day_key, timestamp, active_count, deprecated_count, total_count, updated_at
+        ) VALUES ('2020-01-01', ?, 1, 0, 1, ?)`,
+        ancientSnapTs,
+        ancientSnapTs
+      )
+
       const pruned = pruneRetentionData(db, now)
       expect(pruned).toEqual({
         prunedSessionsDeleted: 0,
@@ -2507,12 +2561,26 @@ describe('store-adapter.ts — SqliteMemoryStore & auxiliary port adapters', () 
         sessionWatermarksDeleted: 1,
         retrievalTelemetryDeleted: 1,
         retrievalEventsDeleted: 1,
-        tokenUsageEventsDeleted: 1
+        tokenUsageEventsDeleted: 1,
+        sessionHistoryDeleted: 1,
+        sessionVerdictsDeleted: 1,
+        sessionInjectionEventsDeleted: 1,
+        dailySnapshotsDeleted: 1
       })
       const remainingInj = db
         .query<{ session_id: string }, []>('SELECT session_id FROM session_injections')
         .all()
       expect(remainingInj.map(r => r.session_id)).toEqual(['sess-trim-1'])
+      const remainingHist = db
+        .query<{ session_id: string }, []>('SELECT session_id FROM session_history')
+        .all()
+      expect(remainingHist.map(r => r.session_id)).toEqual(['sess-trim-1'])
+      const remainingVerdicts = db
+        .query<{ session_id: string; memory_id: string }, []>(
+          'SELECT session_id, memory_id FROM session_memory_verdicts'
+        )
+        .all()
+      expect(remainingVerdicts).toEqual([{ session_id: 'sess-trim-1', memory_id: 'm-active' }])
 
       // 4. Settings store allowlist mode rejects disallowed keys
       expect(() =>

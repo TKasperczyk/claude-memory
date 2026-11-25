@@ -1013,4 +1013,107 @@ describe('maintenance-scheduler.ts — staggered per-namespace 1024-dim maintena
       pool.closeAll()
     }
   })
+
+  it('sanitizes API keys, Bearer tokens, absolute paths, and SQLITE_* codes in persisted maintenance results[].error (P1-3)', async () => {
+    const root = makeTempDir()
+    const now = 1_764_500_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    const secretKey = 'sk-or-v1-maintsecret123456'
+
+    try {
+      const ns = 'maint_sanitize_ns'
+      const adapters = createNamespaceAdapters({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        clock
+      })
+      await adapters.store.insert({
+        id: 'ms-1',
+        type: 'discovery',
+        what: 'Discovery A for consolidation',
+        where: 'a.ts',
+        evidence: 'verified',
+        confidence: 'verified',
+        scope: 'project',
+        project: 'repo:san',
+        timestamp: now - 10_000,
+        embedding: unitBasis(3)
+      })
+      await adapters.store.insert({
+        id: 'ms-2',
+        type: 'discovery',
+        what: 'Discovery B for consolidation',
+        where: 'a.ts',
+        evidence: 'verified',
+        confidence: 'verified',
+        scope: 'project',
+        project: 'repo:san',
+        timestamp: now - 9_000,
+        embedding: unitBasis(3)
+      })
+
+      // Fault storage queries inside operation runners with secret + path + SQLITE_* errors
+      const db = pool.getDb(ns)
+      const origQuery = db.query.bind(db)
+      let faultCall = 0
+      db.query = ((sql: string) => {
+        if (sql.includes('FROM memories') && !sql.includes('SELECT COUNT(*) AS c FROM memories')) {
+          faultCall += 1
+          if (faultCall % 2 === 1) {
+            throw new Error(`Upstream failed with ${secretKey} Bearer secret_bearer_999 at /home/luthriel/keys.json`)
+          }
+          throw new Error('SQLITE_BUSY: database is locked at /srv/db/test.db')
+        }
+        return origQuery(sql)
+      }) as typeof db.query
+
+      const scheduler = new MaintenanceScheduler({
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: {
+          dimensions: DIM,
+          async embed(texts) {
+            return texts.map(() => new Float32Array(unitBasis(3)))
+          }
+        },
+        llm: {
+          async complete() {
+            return {
+              text: '{}',
+              usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+              stopReason: 'end_turn'
+            }
+          }
+        },
+        clock,
+        logger: { info: () => {}, warn: () => {}, error: () => {} }
+      })
+
+      try {
+        const run = await scheduler.runOnceForNamespace(ns, 'dashboard', {
+          dryRun: true,
+          openRouterApiKey: secretKey
+        })
+        expect(run).not.toBeNull()
+        const errored = run!.results.filter(r => typeof r.error === 'string' && r.error.length > 0)
+        expect(errored.length).toBeGreaterThan(0)
+        expect(errored.some(r => r.error === 'Storage operation failed')).toBe(true)
+        expect(errored.some(r => r.error?.includes('[REDACTED]') && r.error?.includes('[path]'))).toBe(true)
+        for (const opRes of errored) {
+          expect(opRes.error).not.toContain(secretKey)
+          expect(opRes.error).not.toContain('secret_bearer_999')
+          expect(opRes.error).not.toContain('/home/luthriel')
+          expect(opRes.error).not.toContain('/srv/db')
+          expect(opRes.error).not.toContain('SQLITE_')
+        }
+      } finally {
+        await scheduler.stop()
+      }
+    } finally {
+      pool.closeAll()
+    }
+  })
 })

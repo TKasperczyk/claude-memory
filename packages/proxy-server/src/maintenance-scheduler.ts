@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_EMBEDDING_DIM,
+  HOUR_MS,
   aggregateResults,
   runConflictResolutionCore,
   runConsolidationCore,
@@ -32,8 +33,9 @@ import {
   type VectorSimilarQuery
 } from '@claude-memory/core'
 import { discoverNamespaces, validateNamespace, type NamespaceDbPool } from './db.js'
-import type { NamespaceApiKeyRegistry } from './http-utils.js'
+import { sanitizeClientErrorMessage, type NamespaceApiKeyRegistry } from './http-utils.js'
 import { createScopedEmbedder } from './retrieval-service.js'
+import { upsertDailyStatsSnapshot } from './sqlite-analytics.js'
 import {
   SqliteExtractionRunStore,
   SqliteMaintenanceRunStore,
@@ -44,11 +46,10 @@ import {
 import type { VectorIndexCache } from './vector-index.js'
 
 export const DEFAULT_MAINTENANCE_INITIAL_DELAY_MS = 60_000
-export const DEFAULT_MAINTENANCE_INTERVAL_MS = 60 * 60 * 1000
+export const DEFAULT_MAINTENANCE_INTERVAL_MS = HOUR_MS
 export const DEFAULT_MAINTENANCE_MAX_TOKENS = 4096
 export const DEFAULT_MAINTENANCE_YIELD_SLICE_MS = 8
 const DEFAULT_STAGGER_DELAY_MS = 2_000
-const HOUR_MS = 60 * 60 * 1000
 const RETENTION_PRUNE_INTERVAL_MS = 24 * HOUR_MS
 
 export const SERVER_MAINTENANCE_OPERATIONS = [
@@ -400,6 +401,14 @@ export class MaintenanceScheduler {
     this.apiKeyRegistry?.clearNamespace(validNs)
   }
 
+  isRunning(namespace: string): boolean {
+    try {
+      return this.runningNamespaces.has(validateNamespace(namespace))
+    } catch {
+      return false
+    }
+  }
+
   start(): void {
     if (this.stopped || this.initialTimer || this.intervalTimer) return
 
@@ -731,7 +740,15 @@ export class MaintenanceScheduler {
           summary: opResult.summary,
           candidates: opResult.candidates,
           duration: Math.max(0, this.clock.now() - opStart),
-          ...(opResult.error ? { error: opResult.error } : {})
+          ...(opResult.error
+            ? {
+                error: sanitizeClientErrorMessage(
+                  opResult.error,
+                  [apiKey],
+                  'Maintenance operation failed'
+                )
+              }
+            : {})
         })
       } catch (error) {
         results.push({
@@ -741,7 +758,7 @@ export class MaintenanceScheduler {
           summary: {},
           candidates: [],
           duration: Math.max(0, this.clock.now() - opStart),
-          error: error instanceof Error ? error.message : String(error)
+          error: sanitizeClientErrorMessage(error, [apiKey], 'Maintenance operation failed')
         })
       }
     }
@@ -778,6 +795,11 @@ export class MaintenanceScheduler {
       if (!allOperationsFailed) {
         this.dirtyNamespaces.delete(validNs)
         this.maybePruneRetention(validNs, maintenance, true)
+        try {
+          upsertDailyStatsSnapshot(this.dbPool.getDb(validNs), run.timestamp)
+        } catch {
+          // Non-fatal daily stats snapshot refresh
+        }
       } else {
         this.maybePruneRetention(validNs, maintenance)
       }

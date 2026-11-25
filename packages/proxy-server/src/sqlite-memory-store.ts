@@ -107,7 +107,7 @@ const BASE_SELECT_COLUMNS = [
   'source_excerpt'
 ] as const
 
-const BASE_SELECT_SQL = BASE_SELECT_COLUMNS.join(', ')
+export const BASE_SELECT_SQL = BASE_SELECT_COLUMNS.join(', ')
 const FULL_SELECT_SQL = `${BASE_SELECT_SQL}, embedding, embedding_dim`
 
 const MUTABLE_MEMORY_COLUMNS = [
@@ -265,11 +265,15 @@ export interface ExtendedMemoryStats extends MemoryStatsSummary {
   totalCount: number
 }
 
+export type ListRecordsSort = 'recent' | 'helpful' | 'retrieved'
+
 export interface ListRecordsPageOptions {
   q?: string
   type?: RecordType
   scope?: RecordScope
+  project?: string
   deprecated?: boolean
+  sort?: ListRecordsSort
   limit?: number
   offset?: number
 }
@@ -277,6 +281,7 @@ export interface ListRecordsPageOptions {
 export interface ListRecordsPageResult {
   records: MemoryRecord[]
   total: number
+  projects: string[]
 }
 
 export interface SqliteMemoryStoreOptions {
@@ -289,7 +294,7 @@ export interface SqliteMemoryStoreOptions {
   clock?: Clock
 }
 
-interface StoredMemoryRow {
+export interface StoredMemoryRow {
   id: string
   type: string
   content_json: string
@@ -546,6 +551,231 @@ function patchContentJsonForScalarPatch(
   return JSON.stringify(parsed)
 }
 
+export function hydrateMemoryRowFromDb(
+  row: StoredMemoryRow,
+  nowMs: number,
+  options: { includeEmbeddings?: boolean; embeddingDim?: number } = {}
+): MemoryRecord | null {
+  const includeEmbeddings = options.includeEmbeddings ?? false
+  const embeddingView = includeEmbeddings && row.embedding
+    ? decodeFloat32Blob(row.embedding, options.embeddingDim ?? DEFAULT_SERVER_EMBEDDING_DIM)
+    : undefined
+
+  // Core `parseRecordFromRow` reads top-level `volatility` and `ttl_days` directly.
+  return parseRecordFromRow(
+    {
+      ...row,
+      content: row.content_json,
+      deprecated: row.deprecated !== 0,
+      generalized: row.generalized !== 0,
+      embedding: embeddingView ?? undefined
+    },
+    nowMs
+  )
+}
+
+export function loadMemoryRecordsByIds(
+  db: Database,
+  ids: readonly string[],
+  nowMs: number
+): MemoryRecord[] {
+  const uniqueIds = Array.from(new Set(ids.filter(id => typeof id === 'string' && id.trim().length > 0)))
+  if (uniqueIds.length === 0) return []
+
+  const byId = new Map<string, MemoryRecord>()
+  const chunkSize = 500
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = db
+      .query<StoredMemoryRow, SQLQueryBindings[]>(
+        `SELECT ${BASE_SELECT_SQL} FROM memories WHERE id IN (${placeholders})`
+      )
+      .all(...chunk)
+    for (const row of rows) {
+      const record = hydrateMemoryRowFromDb(row, nowMs)
+      if (record) byId.set(record.id, record)
+    }
+  }
+
+  const ordered: MemoryRecord[] = []
+  for (const id of uniqueIds) {
+    const rec = byId.get(id)
+    if (rec) ordered.push(rec)
+  }
+  return ordered
+}
+
+export function listDistinctMemoryProjects(db: Database): string[] {
+  return db
+    .query<{ project: string }, []>(
+      `SELECT DISTINCT project
+       FROM memories
+       WHERE TRIM(project) != ''
+       ORDER BY project ASC`
+    )
+    .all()
+    .map(r => r.project)
+}
+
+export function computeMemoryStats(db: Database): ExtendedMemoryStats {
+  const totals = db
+    .query<{
+      total_all: number
+      active_count: number | null
+      deprecated_count: number | null
+      records_with_retrieval: number | null
+      total_retrieval: number | null
+      total_usage: number | null
+    }, []>(
+      `SELECT
+        COUNT(*) AS total_all,
+        SUM(CASE WHEN deprecated = 0 THEN 1 ELSE 0 END) AS active_count,
+        SUM(CASE WHEN deprecated != 0 THEN 1 ELSE 0 END) AS deprecated_count,
+        SUM(CASE WHEN deprecated = 0 AND retrieval_count > 0 THEN 1 ELSE 0 END) AS records_with_retrieval,
+        SUM(CASE WHEN deprecated = 0 AND retrieval_count > 0 THEN retrieval_count ELSE 0 END) AS total_retrieval,
+        SUM(CASE WHEN deprecated = 0 AND retrieval_count > 0 THEN usage_count ELSE 0 END) AS total_usage
+       FROM memories`
+    )
+    .get()
+
+  const byType: Record<string, number> = {}
+  for (const row of db.query<{ key: string; cnt: number }, []>(
+    `SELECT type AS key, COUNT(*) AS cnt FROM memories WHERE deprecated = 0 GROUP BY type`
+  ).all()) {
+    byType[row.key] = row.cnt
+  }
+
+  const byProject: Record<string, number> = {}
+  for (const row of db.query<{ key: string; cnt: number }, [string]>(
+    `SELECT CASE WHEN TRIM(project) = '' THEN ? ELSE project END AS key, COUNT(*) AS cnt
+     FROM memories WHERE deprecated = 0 GROUP BY key`
+  ).all(GLOBAL_STATS_PROJECT_LABEL)) {
+    byProject[row.key] = row.cnt
+  }
+
+  const byScope: Record<string, number> = {}
+  for (const row of db.query<{ key: string; cnt: number }, []>(
+    `SELECT scope AS key, COUNT(*) AS cnt FROM memories WHERE deprecated = 0 GROUP BY scope`
+  ).all()) {
+    byScope[row.key] = row.cnt
+  }
+
+  const summary = finalizeMemoryStats({
+    active: totals?.active_count ?? 0,
+    deprecated: totals?.deprecated_count ?? 0,
+    totalAll: totals?.total_all ?? 0,
+    byType,
+    byProject,
+    byScope,
+    totalRetrieval: totals?.total_retrieval ?? 0,
+    totalUsage: totals?.total_usage ?? 0,
+    recordsWithRetrieval: totals?.records_with_retrieval ?? 0
+  })
+
+  const activeCount = summary.active ?? summary.total
+  const deprecatedCount = summary.deprecated
+  const totalCount = summary.totalAll ?? (activeCount + deprecatedCount)
+
+  return {
+    ...summary,
+    activeCount,
+    deprecatedCount,
+    totalCount
+  }
+}
+
+function buildRecordsOrderClause(sort: ListRecordsSort | undefined, alias = 'm'): string {
+  switch (sort) {
+    case 'helpful':
+      return `CASE WHEN ${alias}.retrieval_count > 0 THEN CAST(${alias}.usage_count AS REAL) / ${alias}.retrieval_count ELSE -1 END DESC, ${alias}.usage_count DESC, ${alias}.retrieval_count DESC, ${alias}.timestamp DESC, ${alias}.id ASC`
+    case 'retrieved':
+      return `${alias}.retrieval_count DESC, ${alias}.usage_count DESC, ${alias}.timestamp DESC, ${alias}.id ASC`
+    case 'recent':
+    default:
+      return `${alias}.timestamp DESC, ${alias}.id ASC`
+  }
+}
+
+function applyCounterDeltasOnDb(
+  db: Database,
+  deltas: readonly MemoryCounterDelta[]
+): { updatedCount: number; utilityChangedIds: string[] } {
+  if (deltas.length === 0) return { updatedCount: 0, utilityChangedIds: [] }
+
+  const aggregated = new Map<string, MemoryCounterDelta>()
+  for (const delta of deltas) {
+    if (!delta?.id) continue
+    const existing = aggregated.get(delta.id)
+    if (!existing) {
+      aggregated.set(delta.id, { ...delta })
+      continue
+    }
+    if (delta.retrievalDelta) existing.retrievalDelta = (existing.retrievalDelta ?? 0) + delta.retrievalDelta
+    if (delta.usageDelta) existing.usageDelta = (existing.usageDelta ?? 0) + delta.usageDelta
+    if (delta.successDelta) existing.successDelta = (existing.successDelta ?? 0) + delta.successDelta
+    if (delta.failureDelta) existing.failureDelta = (existing.failureDelta ?? 0) + delta.failureDelta
+    if (delta.lastRetrievedAt !== undefined) {
+      existing.lastRetrievedAt = Math.max(existing.lastRetrievedAt ?? 0, delta.lastRetrievedAt)
+    }
+    if (delta.lastUsed !== undefined) {
+      existing.lastUsed = Math.max(existing.lastUsed ?? 0, delta.lastUsed)
+    }
+  }
+
+  const actionable = Array.from(aggregated.values()).filter(d =>
+    Boolean(d.retrievalDelta)
+    || Boolean(d.usageDelta)
+    || Boolean(d.successDelta)
+    || Boolean(d.failureDelta)
+    || d.lastRetrievedAt !== undefined
+    || d.lastUsed !== undefined
+  )
+  if (actionable.length === 0) return { updatedCount: 0, utilityChangedIds: [] }
+
+  let updatedCount = 0
+  const utilityChangedIds: string[] = []
+  const stmt = db.prepare(
+    `UPDATE memories
+     SET retrieval_count = MAX(0, retrieval_count + ?),
+         usage_count = MAX(0, usage_count + ?),
+         success_count = MAX(0, success_count + ?),
+         failure_count = MAX(0, failure_count + ?),
+         last_retrieved_at = CASE WHEN ? IS NOT NULL THEN MAX(last_retrieved_at, ?) ELSE last_retrieved_at END,
+         last_used = CASE WHEN ? IS NOT NULL THEN MAX(last_used, ?) ELSE last_used END
+     WHERE id = ?`
+  )
+
+  for (const delta of actionable) {
+    const retDelta = clampSafeInt(delta.retrievalDelta ?? 0, 0)
+    const useDelta = clampSafeInt(delta.usageDelta ?? 0, 0)
+    const sucDelta = clampSafeInt(delta.successDelta ?? 0, 0)
+    const failDelta = clampSafeInt(delta.failureDelta ?? 0, 0)
+    const lastRet = delta.lastRetrievedAt !== undefined ? clampSafeInt(delta.lastRetrievedAt, 0) : null
+    const lastUsed = delta.lastUsed !== undefined ? clampSafeInt(delta.lastUsed, 0) : null
+
+    const res = stmt.run(
+      retDelta,
+      useDelta,
+      sucDelta,
+      failDelta,
+      lastRet,
+      lastRet,
+      lastUsed,
+      lastUsed,
+      delta.id
+    )
+    if (res.changes > 0) {
+      updatedCount += res.changes
+      if (retDelta !== 0 || useDelta !== 0) {
+        utilityChangedIds.push(delta.id)
+      }
+    }
+  }
+
+  return { updatedCount, utilityChangedIds }
+}
+
 export class SqliteMemoryStore implements MemoryStore {
   readonly namespace: string
   readonly embeddingDim: number
@@ -574,21 +804,10 @@ export class SqliteMemoryStore implements MemoryStore {
   }
 
   private hydrateRow(row: StoredMemoryRow, includeEmbeddings: boolean): MemoryRecord | null {
-    const embeddingView = includeEmbeddings && row.embedding
-      ? decodeFloat32Blob(row.embedding, this.embeddingDim)
-      : undefined
-
-    // Core `parseRecordFromRow` reads top-level `volatility` and `ttl_days` directly.
-    return parseRecordFromRow(
-      {
-        ...row,
-        content: row.content_json,
-        deprecated: row.deprecated !== 0,
-        generalized: row.generalized !== 0,
-        embedding: embeddingView ?? undefined
-      },
-      this.clock.now()
-    )
+    return hydrateMemoryRowFromDb(row, this.clock.now(), {
+      includeEmbeddings,
+      embeddingDim: this.embeddingDim
+    })
   }
 
   private buildPreparedPayloadSync(
@@ -856,7 +1075,7 @@ export class SqliteMemoryStore implements MemoryStore {
     return false
   }
 
-  private refreshVectorCacheMetadataForActiveIds(db: Database, ids: readonly string[]): void {
+  refreshVectorCacheMetadataForActiveIds(db: Database, ids: readonly string[]): void {
     if (ids.length === 0 || !this.vectorCache.isLoaded(this.namespace)) return
     const chunkSize = 500
     for (let i = 0; i < ids.length; i += chunkSize) {
@@ -1099,84 +1318,31 @@ export class SqliteMemoryStore implements MemoryStore {
   }
 
   /**
+   * Synchronously applies counter deltas on `db` inside an existing caller-managed
+   * transaction (no nested transaction). Throws synchronously on SQLite failure so
+   * the enclosing transaction rolls back cleanly. Returns IDs whose retrieval/usage
+   * counters changed so the caller can invoke `refreshVectorCacheMetadataForActiveIds`
+   * strictly AFTER commit.
+   */
+  incrementCountersInTx(db: Database, deltas: MemoryCounterDelta[]): string[] {
+    return applyCounterDeltasOnDb(db, deltas).utilityChangedIds
+  }
+
+  /**
    * Atomically increments counter columns relative to current persisted values
    * inside `tx.immediate()`. Never overwrites content or resurrects deleted/deprecated rows.
    */
   async incrementCounters(deltas: MemoryCounterDelta[]): Promise<number> {
     if (deltas.length === 0) return 0
 
-    const aggregated = new Map<string, MemoryCounterDelta>()
-    for (const delta of deltas) {
-      if (!delta?.id) continue
-      const existing = aggregated.get(delta.id)
-      if (!existing) {
-        aggregated.set(delta.id, { ...delta })
-        continue
-      }
-      if (delta.retrievalDelta) existing.retrievalDelta = (existing.retrievalDelta ?? 0) + delta.retrievalDelta
-      if (delta.usageDelta) existing.usageDelta = (existing.usageDelta ?? 0) + delta.usageDelta
-      if (delta.successDelta) existing.successDelta = (existing.successDelta ?? 0) + delta.successDelta
-      if (delta.failureDelta) existing.failureDelta = (existing.failureDelta ?? 0) + delta.failureDelta
-      if (delta.lastRetrievedAt !== undefined) {
-        existing.lastRetrievedAt = Math.max(existing.lastRetrievedAt ?? 0, delta.lastRetrievedAt)
-      }
-      if (delta.lastUsed !== undefined) {
-        existing.lastUsed = Math.max(existing.lastUsed ?? 0, delta.lastUsed)
-      }
-    }
-
-    const actionable = Array.from(aggregated.values()).filter(d =>
-      Boolean(d.retrievalDelta)
-      || Boolean(d.usageDelta)
-      || Boolean(d.successDelta)
-      || Boolean(d.failureDelta)
-      || d.lastRetrievedAt !== undefined
-      || d.lastUsed !== undefined
-    )
-    if (actionable.length === 0) return 0
-
     const db = this.getDb()
     let updatedCount = 0
-    const utilityChangedIds: string[] = []
+    let utilityChangedIds: string[] = []
 
     const tx = db.transaction(() => {
-      const stmt = db.prepare(
-        `UPDATE memories
-         SET retrieval_count = MAX(0, retrieval_count + ?),
-             usage_count = MAX(0, usage_count + ?),
-             success_count = MAX(0, success_count + ?),
-             failure_count = MAX(0, failure_count + ?),
-             last_retrieved_at = CASE WHEN ? IS NOT NULL THEN MAX(last_retrieved_at, ?) ELSE last_retrieved_at END,
-             last_used = CASE WHEN ? IS NOT NULL THEN MAX(last_used, ?) ELSE last_used END
-         WHERE id = ?`
-      )
-
-      for (const delta of actionable) {
-        const retDelta = clampSafeInt(delta.retrievalDelta ?? 0, 0)
-        const useDelta = clampSafeInt(delta.usageDelta ?? 0, 0)
-        const sucDelta = clampSafeInt(delta.successDelta ?? 0, 0)
-        const failDelta = clampSafeInt(delta.failureDelta ?? 0, 0)
-        const lastRet = delta.lastRetrievedAt !== undefined ? clampSafeInt(delta.lastRetrievedAt, 0) : null
-        const lastUsed = delta.lastUsed !== undefined ? clampSafeInt(delta.lastUsed, 0) : null
-
-        const res = stmt.run(
-          retDelta,
-          useDelta,
-          sucDelta,
-          failDelta,
-          lastRet,
-          lastRet,
-          lastUsed,
-          lastUsed,
-          delta.id
-        )
-        if (res.changes > 0) {
-          updatedCount += res.changes
-          if (retDelta !== 0 || useDelta !== 0) {
-            utilityChangedIds.push(delta.id)
-          }
-        }
-      }
+      const applied = applyCounterDeltasOnDb(db, deltas)
+      updatedCount = applied.updatedCount
+      utilityChangedIds = applied.utilityChangedIds
     })
     tx.immediate()
 
@@ -1842,71 +2008,11 @@ export class SqliteMemoryStore implements MemoryStore {
   }
 
   getStats(): ExtendedMemoryStats {
-    const db = this.getDb()
-    const totals = db
-      .query<{
-        total_all: number
-        active_count: number
-        deprecated_count: number
-        records_with_retrieval: number
-        total_retrieval: number
-        total_usage: number
-      }, []>(
-        `SELECT
-          COUNT(*) AS total_all,
-          SUM(CASE WHEN deprecated = 0 THEN 1 ELSE 0 END) AS active_count,
-          SUM(CASE WHEN deprecated != 0 THEN 1 ELSE 0 END) AS deprecated_count,
-          SUM(CASE WHEN deprecated = 0 AND retrieval_count > 0 THEN 1 ELSE 0 END) AS records_with_retrieval,
-          SUM(CASE WHEN deprecated = 0 AND retrieval_count > 0 THEN retrieval_count ELSE 0 END) AS total_retrieval,
-          SUM(CASE WHEN deprecated = 0 AND retrieval_count > 0 THEN usage_count ELSE 0 END) AS total_usage
-         FROM memories`
-      )
-      .get()
+    return computeMemoryStats(this.getDb())
+  }
 
-    const byType: Record<string, number> = {}
-    for (const row of db.query<{ key: string; cnt: number }, []>(
-      `SELECT type AS key, COUNT(*) AS cnt FROM memories WHERE deprecated = 0 GROUP BY type`
-    ).all()) {
-      byType[row.key] = row.cnt
-    }
-
-    const byProject: Record<string, number> = {}
-    for (const row of db.query<{ key: string; cnt: number }, [string]>(
-      `SELECT CASE WHEN TRIM(project) = '' THEN ? ELSE project END AS key, COUNT(*) AS cnt
-       FROM memories WHERE deprecated = 0 GROUP BY key`
-    ).all(GLOBAL_STATS_PROJECT_LABEL)) {
-      byProject[row.key] = row.cnt
-    }
-
-    const byScope: Record<string, number> = {}
-    for (const row of db.query<{ key: string; cnt: number }, []>(
-      `SELECT scope AS key, COUNT(*) AS cnt FROM memories WHERE deprecated = 0 GROUP BY scope`
-    ).all()) {
-      byScope[row.key] = row.cnt
-    }
-
-    const summary = finalizeMemoryStats({
-      active: totals?.active_count ?? 0,
-      deprecated: totals?.deprecated_count ?? 0,
-      totalAll: totals?.total_all ?? 0,
-      byType,
-      byProject,
-      byScope,
-      totalRetrieval: totals?.total_retrieval ?? 0,
-      totalUsage: totals?.total_usage ?? 0,
-      recordsWithRetrieval: totals?.records_with_retrieval ?? 0
-    })
-
-    const activeCount = summary.active ?? summary.total
-    const deprecatedCount = summary.deprecated
-    const totalCount = summary.totalAll ?? (activeCount + deprecatedCount)
-
-    return {
-      ...summary,
-      activeCount,
-      deprecatedCount,
-      totalCount
-    }
+  listDistinctProjects(): string[] {
+    return listDistinctMemoryProjects(this.getDb())
   }
 
   listRecordsPage(options: ListRecordsPageOptions = {}): ListRecordsPageResult {
@@ -1914,6 +2020,8 @@ export class SqliteMemoryStore implements MemoryStore {
     const limit = options.limit !== undefined ? clampSafeNonNegativeInt(options.limit, 0) : 25
     const offset = clampSafeNonNegativeInt(options.offset ?? 0, 0)
     const trimmedQ = options.q?.trim() ?? ''
+    const sort: ListRecordsSort = options.sort ?? 'recent'
+    const projects = listDistinctMemoryProjects(db)
 
     const clauses: string[] = []
     const params: SQLQueryBindings[] = []
@@ -1926,6 +2034,11 @@ export class SqliteMemoryStore implements MemoryStore {
       clauses.push('m.scope = ?')
       params.push(options.scope)
     }
+    const trimmedProject = options.project?.trim() ?? ''
+    if (trimmedProject.length > 0) {
+      clauses.push('m.project = ?')
+      params.push(trimmedProject)
+    }
     if (options.deprecated === true) {
       clauses.push('m.deprecated != 0')
     } else if (options.deprecated === false) {
@@ -1933,6 +2046,7 @@ export class SqliteMemoryStore implements MemoryStore {
     }
 
     const selectCols = aliasedSelectColumns('m', false)
+    const orderSql = buildRecordsOrderClause(sort, 'm')
     const hydrateRows = (rows: StoredMemoryRow[]): MemoryRecord[] =>
       rows
         .map(row => this.hydrateRow(row, false))
@@ -1949,6 +2063,9 @@ export class SqliteMemoryStore implements MemoryStore {
         const ftsClauses = ['memories_fts MATCH ?', ...clauses]
         const ftsParams: SQLQueryBindings[] = [ftsExpr, ...params]
         const ftsWhereSql = `WHERE ${ftsClauses.join(' AND ')}`
+        const ftsOrderSql = sort === 'recent'
+          ? 'raw_bm25 ASC, m.timestamp DESC, m.id ASC'
+          : orderSql
 
         try {
           ftsTotal =
@@ -1968,7 +2085,7 @@ export class SqliteMemoryStore implements MemoryStore {
                  FROM memories_fts
                  JOIN memories m ON m.seq = memories_fts.rowid
                  ${ftsWhereSql}
-                 ORDER BY raw_bm25 ASC, m.timestamp DESC, m.id ASC
+                 ORDER BY ${ftsOrderSql}
                  LIMIT ? OFFSET ?`
               )
               .all(...ftsParams, limit, offset)
@@ -1980,7 +2097,8 @@ export class SqliteMemoryStore implements MemoryStore {
         if (!ftsFailed && ftsTotal > 0) {
           return {
             records: limit > 0 ? hydrateRows(ftsRows) : [],
-            total: ftsTotal
+            total: ftsTotal,
+            projects
           }
         }
       }
@@ -1999,7 +2117,7 @@ export class SqliteMemoryStore implements MemoryStore {
           .get(...likeParams)?.cnt ?? 0
 
       if (likeTotal === 0 || limit === 0) {
-        return { records: [], total: likeTotal }
+        return { records: [], total: likeTotal, projects }
       }
 
       const likeRows = db
@@ -2007,14 +2125,15 @@ export class SqliteMemoryStore implements MemoryStore {
           `SELECT ${selectCols}
            FROM memories m
            ${likeWhereSql}
-           ORDER BY m.timestamp DESC, m.id ASC
+           ORDER BY ${orderSql}
            LIMIT ? OFFSET ?`
         )
         .all(...likeParams, limit, offset)
 
       return {
         records: hydrateRows(likeRows),
-        total: likeTotal
+        total: likeTotal,
+        projects
       }
     }
 
@@ -2027,25 +2146,19 @@ export class SqliteMemoryStore implements MemoryStore {
         .get(...params)?.cnt ?? 0
 
     if (total === 0 || limit === 0) {
-      return { records: [], total }
+      return { records: [], total, projects }
     }
 
-    const rows =
-      clauses.length === 0
-        ? db
-            .query<StoredMemoryRow, SQLQueryBindings[]>(
-              `SELECT ${BASE_SELECT_SQL} FROM memories ORDER BY timestamp DESC, id ASC LIMIT ? OFFSET ?`
-            )
-            .all(limit, offset)
-        : db
-            .query<StoredMemoryRow, SQLQueryBindings[]>(
-              `SELECT ${selectCols} FROM memories m ${whereSql} ORDER BY m.timestamp DESC, m.id ASC LIMIT ? OFFSET ?`
-            )
-            .all(...params, limit, offset)
+    const rows = db
+      .query<StoredMemoryRow, SQLQueryBindings[]>(
+        `SELECT ${selectCols} FROM memories m ${whereSql} ORDER BY ${orderSql} LIMIT ? OFFSET ?`
+      )
+      .all(...params, limit, offset)
 
     return {
       records: hydrateRows(rows),
-      total
+      total,
+      projects
     }
   }
 }
