@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto'
 import {
+  aggregateResults,
   asBoolean,
   asInteger,
   asNumber,
@@ -7,8 +8,10 @@ import {
   asString,
   asStringArray,
   asTrimmedString,
-  isPlainObject
-} from './parsing.js'
+  isPlainObject,
+  normalizeOperations,
+  sumOperationDurations
+} from '@claude-memory/core'
 import { RunLog } from './run-log.js'
 import type {
   MaintenanceAction,
@@ -20,41 +23,16 @@ import type {
   MaintenanceRunSummary,
   MaintenanceTrigger,
   OperationResult
-} from '../../shared/types.js'
+} from '@claude-memory/core'
 
-export type { MaintenanceRun, MaintenanceRunSummary, MaintenanceTrigger } from '../../shared/types.js'
+export { aggregateResults } from '@claude-memory/core'
+export type {
+  MaintenanceRun,
+  MaintenanceRunSummary,
+  MaintenanceTrigger
+} from '@claude-memory/core'
 
 // --- Domain helpers (build, aggregate) ---
-
-function emptyMaintenanceRunSummary(): MaintenanceRunSummary {
-  return {
-    totalActions: 0,
-    totalDeprecated: 0,
-    totalUpdated: 0,
-    totalMerged: 0,
-    totalPromoted: 0,
-    totalSuggestions: 0,
-    operationsRun: 0,
-    operationsFailed: 0
-  }
-}
-
-function hasOperationError(result: OperationResult): boolean {
-  return Boolean(asTrimmedString(result.error))
-}
-
-function sumOperationDurations(results: OperationResult[]): number {
-  return results.reduce((total, result) => {
-    const duration = Number.isFinite(result.duration) ? Math.max(0, Math.trunc(result.duration)) : 0
-    return total + duration
-  }, 0)
-}
-
-function normalizeOperations(operations: string[], results: OperationResult[]): string[] {
-  const normalized = asStringArray(operations, { trim: true, filterEmpty: true, unique: true })
-  if (normalized.length > 0) return normalized
-  return asStringArray(results.map(result => result.operation), { trim: true, filterEmpty: true, unique: true })
-}
 
 function normalizeActionType(value: unknown): MaintenanceActionType | undefined {
   if (typeof value === 'string') {
@@ -80,40 +58,6 @@ function normalizeTrigger(value: unknown): MaintenanceTrigger | undefined {
     }
   }
   return undefined
-}
-
-export function aggregateResults(results: OperationResult[]): MaintenanceRunSummary {
-  const summary = emptyMaintenanceRunSummary()
-
-  for (const result of results) {
-    summary.operationsRun += 1
-    if (hasOperationError(result)) summary.operationsFailed += 1
-
-    const actions = Array.isArray(result.actions) ? result.actions : []
-    summary.totalActions += actions.length
-
-    for (const action of actions) {
-      switch (action.type) {
-        case 'deprecate':
-          summary.totalDeprecated += 1
-          break
-        case 'update':
-          summary.totalUpdated += 1
-          break
-        case 'merge':
-          summary.totalMerged += 1
-          break
-        case 'promote':
-          summary.totalPromoted += 1
-          break
-        case 'suggestion':
-          summary.totalSuggestions += 1
-          break
-      }
-    }
-  }
-
-  return summary
 }
 
 export function buildMaintenanceRun(

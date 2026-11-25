@@ -1,6 +1,10 @@
-import { getRunStatus, isTrueExtractionFailure, type ExtractionRunStatus } from '../../../src/lib/extraction-status.js'
-import { DAY_MS } from '../../../src/lib/time-buckets.js'
-import type { ExtractionRun } from '../../../shared/types.js'
+import {
+  getRunStatus,
+  isTrueExtractionFailure,
+  type ExtractionRunStatus
+} from '@claude-memory/core'
+import { DAY_MS } from '@claude-memory/core'
+import type { ExtractionRun } from '@claude-memory/core'
 
 const HOUR_MS = 60 * 60 * 1000
 

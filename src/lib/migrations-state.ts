@@ -3,7 +3,10 @@ import path from 'path'
 import { readJsonFileSafe, writeJsonFile } from './json.js'
 import { resolveDirectory } from './lancedb-client.js'
 import { acquireFileLock } from './lock.js'
-import { asInteger, isPlainObject } from './parsing.js'
+import {
+  asInteger,
+  isPlainObject
+} from '@claude-memory/core'
 import { canonicalizePath, CLAUDE_MEMORY_ROOT, LOCKS_DIR } from './paths.js'
 import { DEFAULT_CONFIG, type Config } from './types.js'
 

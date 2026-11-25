@@ -1,12 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { CURRENTNESS_TOOL_NAME, DEFAULT_MAINTENANCE_SETTINGS } from '@claude-memory/core'
 import { DEFAULT_CONFIG, EMBEDDING_DIM, type DiscoveryRecord } from '../src/lib/types.js'
 import type { MaintenanceSettings } from '../src/lib/settings.js'
-import { DEFAULT_MAINTENANCE_SETTINGS } from '../src/lib/settings-schema.js'
 import { runCurrentnessCheck } from '../src/lib/maintenance/runners/currentness-runner.js'
-import { batchUpdateRecords, vectorSearchSimilar } from '../src/lib/lancedb.js'
-import { fetchRecords } from '../src/lib/maintenance/scans.js'
-import { markDeprecated } from '../src/lib/maintenance/operations.js'
-import { recordTokenUsageFromResponse } from '../src/lib/token-usage-events.js'
+import { batchUpdateRecords, patchRecordsByIds, queryRecords, vectorSearchSimilar } from '../src/lib/lancedb.js'
+import { recordTokenUsageEventsAsync } from '../src/lib/token-usage-events.js'
 import { createMockDiscoveryRecord } from './helpers.js'
 
 const mockState = vi.hoisted(() => ({
@@ -21,14 +19,10 @@ vi.mock('../src/lib/lancedb.js', () => ({
     const idSet = new Set(ids)
     return mockState.records.filter(record => idSet.has(record.id))
   }),
-  buildFilter: vi.fn((filters: { project?: string; type?: string; excludeId?: string; excludeDeprecated?: boolean }) => {
-    const parts: string[] = []
-    if (filters.project) parts.push(`project = '${filters.project}'`)
-    if (filters.type) parts.push(`type = '${filters.type}'`)
-    if (filters.excludeId) parts.push(`id <> '${filters.excludeId}'`)
-    if (filters.excludeDeprecated) parts.push('deprecated = false')
-    return parts.join(' AND ')
-  }),
+  getRecord: vi.fn(async (id: string) => mockState.records.find(record => record.id === id) ?? null),
+  patchRecordsByIds: vi.fn(async (ids: string[]) => ids.length),
+  queryRecords: vi.fn(async (opts?: { offset?: number }) => ((opts?.offset ?? 0) === 0 ? mockState.records : [])),
+  updateRecord: vi.fn(async () => true),
   vectorSearchSimilar: vi.fn(async (embedding: number[]) => {
     const seed = mockState.records.find(record => record.embedding === embedding)
     if (!seed) return []
@@ -40,44 +34,25 @@ vi.mock('../src/lib/lancedb.js', () => ({
   })
 }))
 
-vi.mock('../src/lib/maintenance/scans.js', () => ({
-  fetchRecords: vi.fn(async (filter?: string) => {
-    if (filter?.startsWith('id IN')) {
-      return mockState.records.filter(record => filter.includes(`'${record.id}'`))
-    }
-    return mockState.records
-  }),
-  isValidEmbedding: vi.fn((embedding: unknown) => Array.isArray(embedding) && embedding.length === EMBEDDING_DIM)
-}))
-
-vi.mock('../src/lib/maintenance/operations.js', () => ({
-  markDeprecated: vi.fn(async () => true)
-}))
-
 vi.mock('../src/lib/token-usage-events.js', () => ({
-  recordTokenUsageFromResponse: vi.fn()
+  recordTokenUsageEventsAsync: vi.fn()
 }))
 
-vi.mock('../src/lib/maintenance/prompts.js', async () => {
-  const actual = await vi.importActual<typeof import('../src/lib/maintenance/prompts.js')>(
-    '../src/lib/maintenance/prompts.js'
-  )
-  return {
-    ...actual,
-    getAnthropicClient: vi.fn(async () => ({
-      messages: {
-        create: vi.fn(async () => ({
-          content: [{
-            type: 'tool_use',
-            id: 'toolu_currentness',
-            name: actual.CURRENTNESS_TOOL_NAME,
-            input: mockState.verdictInput
-          }]
-        }))
-      }
-    }))
-  }
-})
+vi.mock('../src/lib/maintenance/prompts.js', () => ({
+  getAnthropicClient: vi.fn(async () => ({
+    messages: {
+      create: vi.fn(async () => ({
+        content: [{
+          type: 'tool_use',
+          id: 'toolu_currentness',
+          name: CURRENTNESS_TOOL_NAME,
+          input: mockState.verdictInput
+        }],
+        usage: { input_tokens: 120, output_tokens: 40 }
+      }))
+    }
+  }))
+}))
 
 const settings: MaintenanceSettings = {
   ...DEFAULT_MAINTENANCE_SETTINGS,
@@ -106,11 +81,11 @@ describe('currentness runner', () => {
     mockState.records = []
     mockState.matchesBySeed = new Map<string, string[]>()
     mockState.verdictInput = {}
-    vi.mocked(fetchRecords).mockClear()
+    vi.mocked(queryRecords).mockClear()
     vi.mocked(vectorSearchSimilar).mockClear()
+    vi.mocked(patchRecordsByIds).mockClear()
     vi.mocked(batchUpdateRecords).mockClear()
-    vi.mocked(markDeprecated).mockClear()
-    vi.mocked(recordTokenUsageFromResponse).mockClear()
+    vi.mocked(recordTokenUsageEventsAsync).mockClear()
   })
 
   it('uses embedding clusters instead of English currentness keywords', async () => {
@@ -165,19 +140,28 @@ describe('currentness runner', () => {
     })
     expect(vectorSearchSimilar).toHaveBeenCalled()
     expect(result.candidates[0]?.records.map(record => record.id)).toEqual([oldTools.id, currentTools.id])
-    expect(markDeprecated).toHaveBeenCalledWith(oldTools.id, DEFAULT_CONFIG, {
-      reason: `currentness:superseded-by:${currentTools.id}`,
-      supersedingRecordId: currentTools.id
-    })
-    expect(batchUpdateRecords).toHaveBeenCalledWith(
-      [oldTools, currentTools],
+    expect(patchRecordsByIds).toHaveBeenCalledWith(
+      [oldTools.id],
+      expect.objectContaining({
+        deprecated: true,
+        deprecatedReason: `currentness:superseded-by:${currentTools.id}`,
+        supersedingRecordId: currentTools.id
+      }),
+      DEFAULT_CONFIG
+    )
+    expect(patchRecordsByIds).toHaveBeenCalledWith(
+      [oldTools.id, currentTools.id],
       { lastCurrentnessCheck: expect.any(Number) },
       DEFAULT_CONFIG
     )
-    expect(recordTokenUsageFromResponse).toHaveBeenCalledWith(
-      'maintenance',
-      DEFAULT_CONFIG.extraction.model,
-      expect.any(Object),
+    expect(batchUpdateRecords).not.toHaveBeenCalled()
+    expect(recordTokenUsageEventsAsync).toHaveBeenCalledWith(
+      [expect.objectContaining({
+        source: 'maintenance',
+        model: DEFAULT_CONFIG.extraction.model,
+        inputTokens: 120,
+        outputTokens: 40
+      })],
       { collection: DEFAULT_CONFIG.lancedb.table }
     )
   })
@@ -226,10 +210,15 @@ describe('currentness runner', () => {
       errors: 0
     })
     expect(result.candidates[0]?.records.map(record => record.id)).toEqual([oldRecord.id, currentRecord.id])
-    expect(markDeprecated).toHaveBeenCalledWith(oldRecord.id, DEFAULT_CONFIG, {
-      reason: `currentness:superseded-by:${currentRecord.id}`,
-      supersedingRecordId: currentRecord.id
-    })
+    expect(patchRecordsByIds).toHaveBeenCalledWith(
+      [oldRecord.id],
+      expect.objectContaining({
+        deprecated: true,
+        deprecatedReason: `currentness:superseded-by:${currentRecord.id}`,
+        supersedingRecordId: currentRecord.id
+      }),
+      DEFAULT_CONFIG
+    )
   })
 
   it('downgrades mutual cyclic superseded verdicts to historical_useful without deprecating either record', async () => {
@@ -247,7 +236,8 @@ describe('currentness runner', () => {
 
     const result = await runCurrentnessCheck(false, DEFAULT_CONFIG, settings)
 
-    expect(markDeprecated).not.toHaveBeenCalled()
+    const deprecationCalls = vi.mocked(patchRecordsByIds).mock.calls.filter(([, patch]) => patch.deprecated === true)
+    expect(deprecationCalls).toHaveLength(0)
     expect(result.summary).toMatchObject({
       deprecated: 0,
       historical: 2,
@@ -279,13 +269,23 @@ describe('currentness runner', () => {
       historical: 0,
       errors: 0
     })
-    expect(markDeprecated).toHaveBeenCalledWith(recA.id, DEFAULT_CONFIG, {
-      reason: `currentness:superseded-by:${recC.id}`,
-      supersedingRecordId: recC.id
-    })
-    expect(markDeprecated).toHaveBeenCalledWith(recB.id, DEFAULT_CONFIG, {
-      reason: `currentness:superseded-by:${recC.id}`,
-      supersedingRecordId: recC.id
-    })
+    expect(patchRecordsByIds).toHaveBeenCalledWith(
+      [recA.id],
+      expect.objectContaining({
+        deprecated: true,
+        deprecatedReason: `currentness:superseded-by:${recC.id}`,
+        supersedingRecordId: recC.id
+      }),
+      DEFAULT_CONFIG
+    )
+    expect(patchRecordsByIds).toHaveBeenCalledWith(
+      [recB.id],
+      expect.objectContaining({
+        deprecated: true,
+        deprecatedReason: `currentness:superseded-by:${recC.id}`,
+        supersedingRecordId: recC.id
+      }),
+      DEFAULT_CONFIG
+    )
   })
 })

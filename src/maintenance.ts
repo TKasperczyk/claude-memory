@@ -3,7 +3,7 @@
 import { loadConfig } from './lib/config.js'
 import { runPendingMigrations, type DataMigrationsResult } from './lib/data-migrations.js'
 import { closeLanceDB, initLanceDB } from './lib/lancedb.js'
-import { isProcessEntrypoint } from './lib/shared.js'
+import { isProcessEntrypoint } from './lib/node-runtime.js'
 import { resolveMaintenanceSettings } from './lib/settings.js'
 import {
   AUTO_MAINTENANCE_OPERATIONS,
@@ -32,7 +32,7 @@ export type {
   MaintenanceActionDetails,
   MaintenanceActionType,
   MaintenanceMergeRecord
-} from '../shared/types.js'
+} from '@claude-memory/core'
 
 async function main(): Promise<void> {
   const config = loadConfig(process.cwd())

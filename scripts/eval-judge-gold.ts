@@ -28,8 +28,11 @@ import { formatTranscript } from '../src/lib/extract.js'
 import { fetchRecordsByIds, initLanceDB } from '../src/lib/lancedb.js'
 import { executeReview } from '../src/lib/review-framework.js'
 import { loadSettings } from '../src/lib/settings.js'
-import { buildRecordSnippet, truncateSnippet } from '../src/lib/shared.js'
-import { unwrapSingleKeyPayload } from '../src/lib/parsing.js'
+import {
+  buildRecordSnippet,
+  truncateSnippet
+} from '@claude-memory/core'
+import { unwrapSingleKeyPayload } from '@claude-memory/core'
 import { parseTranscript, type Transcript, type TranscriptEvent } from '../src/lib/transcript.js'
 import type { MemoryRecord } from '../src/lib/types.js'
 import {

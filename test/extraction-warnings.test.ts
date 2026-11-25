@@ -4,8 +4,8 @@ import {
   EXTRACTION_WARNING_THRESHOLDS,
   type ExtractionWarning
 } from '../dashboard/server/lib/extraction-warnings.js'
-import { DAY_MS } from '../src/lib/time-buckets.js'
-import type { ExtractionRun } from '../shared/types.js'
+import { DAY_MS } from '@claude-memory/core'
+import type { ExtractionRun } from '@claude-memory/core'
 
 const HOUR_MS = 60 * 60 * 1000
 const NOW = Date.UTC(2026, 5, 11, 12, 0, 0)

@@ -1,7 +1,15 @@
 import { JsonLinesStore } from './file-store.js'
 import { safeJsonStringify } from './json.js'
-import { asInteger, asTrimmedString, isPlainObject } from './parsing.js'
-import { sanitizeSessionId, truncateText, truncateTextWithMarker } from './shared.js'
+import {
+  asInteger,
+  asTrimmedString,
+  isPlainObject
+} from '@claude-memory/core'
+import {
+  sanitizeSessionId,
+  truncateText,
+  truncateTextWithMarker
+} from '@claude-memory/core'
 import type { MemoryWriteHintEvent, PostToolUseInput } from './types.js'
 
 const HINTS_NAMESPACE = 'sessions'

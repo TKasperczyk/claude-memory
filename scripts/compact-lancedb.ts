@@ -20,7 +20,7 @@ import { connect } from '@lancedb/lancedb'
 import { loadConfig } from '../src/lib/config.js'
 import { resolveDirectory } from '../src/lib/lancedb-client.js'
 import { PROJECT_ROOT } from '../src/lib/paths.js'
-import { isProcessEntrypoint } from '../src/lib/shared.js'
+import { isProcessEntrypoint } from '../src/lib/node-runtime.js'
 import type { Config } from '../src/lib/types.js'
 
 const MIN_ADDITIONAL_HEADROOM_BYTES = 512n * 1024n * 1024n

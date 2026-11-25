@@ -2,16 +2,33 @@ import fs from 'fs'
 import { homedir } from 'os'
 import path from 'path'
 import {
-  DEFAULT_CONFIG,
   EMBEDDING_DIM,
-  type Config,
-  type MemoryRecord
-} from '../types.js'
+  QUERY_PAGE_SIZE,
+  findGlobalCandidatesCore,
+  findLowUsageHighRetrievalCore,
+  findLowUsageRecordsCore,
+  findStaleRecordsCore,
+  findStaleUnusedRecordsCore,
+  isRecordTtlExpired,
+  isValidEmbedding as isValidEmbeddingCore,
+  normalizeStep,
+  resolveEffectiveTtlDays,
+  systemClock,
+  type MemoryRecord,
+  type ValidityResult
+} from '@claude-memory/core'
+import { createLanceDbMemoryStore } from '../core-adapters.js'
 import { queryRecords } from '../lancedb.js'
 import { resolveMaintenanceSettings, type MaintenanceSettings } from '../settings.js'
-import { normalizeStep } from '../shared.js'
+import { DEFAULT_CONFIG, type Config } from '../types.js'
 
-export const QUERY_PAGE_SIZE = 500
+export {
+  QUERY_PAGE_SIZE,
+  isRecordTtlExpired,
+  resolveEffectiveTtlDays,
+  type ValidityResult
+}
+
 const COMMAND_EXISTS_CACHE_TTL_MS = 2 * 60 * 1000
 
 const POSIX_SHELL_BUILTINS = new Set([
@@ -87,131 +104,39 @@ const POSIX_SHELL_BUILTINS = new Set([
   'zstyle'
 ])
 
-interface ValidityResult {
-  valid: boolean
-  reason?: string
-}
-
-const DEFAULT_EPHEMERAL_TTL_DAYS = 14
-const DAY_MS = 24 * 60 * 60 * 1000
-
-export function resolveEffectiveTtlDays(record: MemoryRecord): number | null {
-  if (typeof record.ttlDays === 'number' && Number.isFinite(record.ttlDays) && record.ttlDays > 0) {
-    return record.ttlDays
-  }
-  if (record.volatility === 'ephemeral') {
-    return DEFAULT_EPHEMERAL_TTL_DAYS
-  }
-  return null
-}
-
-export function isRecordTtlExpired(record: MemoryRecord, nowMs: number = Date.now()): { expired: boolean; ttlDays?: number } {
-  const ttlDays = resolveEffectiveTtlDays(record)
-  if (ttlDays === null) return { expired: false }
-  const anchor = record.lastUsed ?? record.timestamp ?? 0
-  if (!anchor) return { expired: false }
-  return {
-    expired: nowMs - anchor > ttlDays * DAY_MS,
-    ttlDays
-  }
-}
-
 export async function findStaleRecords(
   config: Config = DEFAULT_CONFIG,
   settings?: MaintenanceSettings
 ): Promise<MemoryRecord[]> {
-  const maintenance = resolveMaintenanceSettings(settings)
-  const now = Date.now()
-  const cutoff = now - maintenance.staleDays * DAY_MS
-  // Executable command/procedure staleness check
-  const execFilter = `deprecated = false AND (type = 'command' OR type = 'procedure') AND last_used < ${Math.trunc(cutoff)}`
-  const execStale = await fetchRecords(execFilter, config, false)
-
-  // Also include any active record whose explicit ttlDays / ephemeral volatility has expired
-  const seenIds = new Set(execStale.map(r => r.id))
-  const allActive = await fetchRecords('deprecated = false', config, false)
-  for (const record of allActive) {
-    if (seenIds.has(record.id)) continue
-    if (isRecordTtlExpired(record, now).expired) {
-      execStale.push(record)
-      seenIds.add(record.id)
-    }
-  }
-  return execStale
+  return findStaleRecordsCore(createLanceDbMemoryStore(config), resolveMaintenanceSettings(settings), systemClock)
 }
 
 export async function findGlobalCandidates(
   config: Config = DEFAULT_CONFIG,
   settings?: MaintenanceSettings
 ): Promise<MemoryRecord[]> {
-  const maintenance = resolveMaintenanceSettings(settings)
-  const candidates: MemoryRecord[] = []
-  const types = ['error', 'command', 'discovery'] as const
-  const typeFilter = types.map(type => `type = '${type}'`).join(' OR ')
-  const countFilter = [
-    `(type = 'command' AND success_count >= ${maintenance.globalPromotionMinSuccessCount})`,
-    `(type <> 'command' AND usage_count >= ${maintenance.globalPromotionMinSuccessCount})`
-  ].join(' OR ')
-  const filter = ['deprecated = false', `(${typeFilter})`, `(${countFilter})`].join(' AND ')
-  const records = await fetchRecords(filter, config, false)
-
-  for (const record of records) {
-    if (record.scope === 'global' || record.scope === 'environment') continue
-    if (record.deprecated) continue
-    if (isGlobalCandidate(record, maintenance)) {
-      candidates.push(record)
-    }
-  }
-
-  return candidates
+  return findGlobalCandidatesCore(createLanceDbMemoryStore(config), resolveMaintenanceSettings(settings))
 }
 
 export async function findLowUsageRecords(
   config: Config = DEFAULT_CONFIG,
   settings?: MaintenanceSettings
 ): Promise<MemoryRecord[]> {
-  const maintenance = resolveMaintenanceSettings(settings)
-  // Find records retrieved at least N times with usage ratio below threshold
-  const filter = `deprecated = false AND retrieval_count >= ${maintenance.lowUsageMinRetrievals}`
-  const records = await fetchRecords(filter, config, false)
-
-  return records.filter(record => {
-    const retrievalCount = record.retrievalCount ?? 0
-    const usageCount = record.usageCount ?? 0
-    if (retrievalCount < maintenance.lowUsageMinRetrievals) return false
-    const ratio = usageCount / retrievalCount
-    return ratio < maintenance.lowUsageRatioThreshold
-  })
+  return findLowUsageRecordsCore(createLanceDbMemoryStore(config), resolveMaintenanceSettings(settings))
 }
 
 export async function findLowUsageHighRetrieval(
   config: Config = DEFAULT_CONFIG,
   settings?: MaintenanceSettings
 ): Promise<MemoryRecord[]> {
-  const maintenance = resolveMaintenanceSettings(settings)
-  const filter = ['deprecated = false', `retrieval_count >= ${maintenance.lowUsageHighRetrievalMin}`].join(' AND ')
-  const records = await fetchRecords(filter, config, false)
-  return records.filter(record => (record.usageCount ?? 0) === 0)
+  return findLowUsageHighRetrievalCore(createLanceDbMemoryStore(config), resolveMaintenanceSettings(settings))
 }
 
-/**
- * Find records older than staleUnusedDays with zero usage AND zero retrievals.
- * These are memories that were extracted but never surfaced anywhere.
- * Records that were retrieved but never rated useful are left to the
- * low-usage runners, since zero usage on a retrieved record can also mean
- * retrieval surfaced it in sessions that never rated injections.
- */
 export async function findStaleUnusedRecords(
   config: Config = DEFAULT_CONFIG,
   settings?: MaintenanceSettings
 ): Promise<MemoryRecord[]> {
-  const maintenance = resolveMaintenanceSettings(settings)
-  const cutoff = Date.now() - maintenance.staleUnusedDays * 24 * 60 * 60 * 1000
-  const filter = ['deprecated = false', `timestamp < ${Math.trunc(cutoff)}`].join(' AND ')
-  const records = await fetchRecords(filter, config, false)
-  return records.filter(
-    record => (record.usageCount ?? 0) === 0 && (record.retrievalCount ?? 0) === 0
-  )
+  return findStaleUnusedRecordsCore(createLanceDbMemoryStore(config), resolveMaintenanceSettings(settings), systemClock)
 }
 
 export async function checkValidity(record: MemoryRecord, settings?: MaintenanceSettings): Promise<ValidityResult> {
@@ -288,38 +213,11 @@ export async function fetchRecords(
   return records
 }
 
-export function isValidEmbedding(embedding: number[] | undefined): embedding is number[] {
-  return Array.isArray(embedding) && embedding.length === EMBEDDING_DIM
-}
-
-/**
- * Check if a record is a candidate for global promotion based on usage metrics.
- * The actual decision is made by the LLM in checkGlobalPromotion().
- */
-function isGlobalCandidate(record: MemoryRecord, settings: MaintenanceSettings): boolean {
-  // Only command, error, and discovery types can be promoted
-  if (record.type !== 'command' && record.type !== 'error' && record.type !== 'discovery') {
-    return false
-  }
-
-  const successCount = record.successCount ?? 0
-  const usageCount = record.usageCount ?? 0
-
-  // Commands need successful executions, other types need usage
-  if (record.type === 'command') {
-    if (successCount < settings.globalPromotionMinSuccessCount) return false
-  } else if (usageCount < settings.globalPromotionMinSuccessCount) {
-    return false
-  }
-
-  // Check usage ratio if we have enough retrievals
-  const retrievalCount = record.retrievalCount ?? 0
-  if (retrievalCount >= settings.globalPromotionMinRetrievalsForUsageRatio) {
-    const ratio = usageCount / retrievalCount
-    if (ratio < settings.globalPromotionMinUsageRatio) return false
-  }
-
-  return true
+export function isValidEmbedding(
+  embedding: number[] | undefined,
+  expectedDim: number = EMBEDDING_DIM
+): embedding is number[] {
+  return isValidEmbeddingCore(embedding, expectedDim)
 }
 
 function pickProcedureSteps(steps: string[], maxSteps: number): string[] {

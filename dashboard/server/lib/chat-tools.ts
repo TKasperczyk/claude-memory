@@ -3,15 +3,13 @@ import type Anthropic from '@anthropic-ai/sdk'
 import {
   hybridSearch,
   insertRecord,
-  updateRecord,
   deleteRecord,
   getRecord
 } from '../../../src/lib/lancedb.js'
-import { markDeprecated } from '../../../src/lib/maintenance/operations.js'
+import { createLanceDbMemoryStore } from '../../../src/lib/core-adapters.js'
 import { paginateExtractionRuns, loadExtractionRunDetail } from '../../../src/lib/extraction-query.js'
-import { canonicalizePath } from '../../../src/lib/paths.js'
-import { sanitizeRecordUpdates } from '../../../src/lib/record-updates.js'
 import {
+  applyMemoryUpdateCore,
   asBoolean,
   asConfidence,
   asNumber,
@@ -20,10 +18,14 @@ import {
   asScope,
   asSeverity,
   asStringArray,
-  asTrimmedString
-} from '../../../src/lib/parsing.js'
+  asTrimmedString,
+  systemClock,
+  type ExtractionReview,
+  type ExtractionRun,
+  type HybridSearchResult
+} from '@claude-memory/core'
+import { canonicalizePath } from '../../../src/lib/paths.js'
 import type { Config, MemoryRecord, RecordType } from '../../../src/lib/types.js'
-import type { ExtractionReview, ExtractionRun, HybridSearchResult } from '../../../shared/types.js'
 import { parseNonNegativeInt } from '../utils/params.js'
 
 export type ChatToolName = 'search_memories' | 'create_memory' | 'update_memory' | 'delete_memories' | 'list_extractions' | 'get_extraction'
@@ -524,51 +526,50 @@ async function runUpdateTool(
     return { result: { error: 'id is required for update_memory.' }, isError: true }
   }
 
-  const existing = await getRecord(id, context.config)
-  if (!existing) {
+  const { id: _ignoredId, ...restFields } = record
+  const result = await applyMemoryUpdateCore(
+    { id, fields: restFields },
+    {
+      store: createLanceDbMemoryStore(context.config),
+      clock: systemClock,
+      allowDeprecatedRecords: true,
+      allowDeprecatedField: true,
+      rejectInvalidFields: false,
+      deprecateReason: 'manual:dashboard',
+      sanitizeOptions: { canonicalizePath },
+      validateMergedRecord: false
+    }
+  )
+
+  if (!result.ok) {
+    if (result.code === 'not_found') {
+      return {
+        result: { id, success: false, updates: {}, record: null, error: 'Memory not found.' },
+        isError: true
+      }
+    }
+    if (result.code === 'no_updates') {
+      const ignoredFields = result.rejectedFields && result.rejectedFields.length > 0
+        ? result.rejectedFields
+        : Object.keys(record).filter(key => key !== 'id')
+      const error = ignoredFields.length > 0
+        ? `No valid updates parsed for ${result.recordType ?? 'memory'} record from provided fields: ${ignoredFields.join(', ')}. Check field names and types for this record type.`
+        : 'No updates provided.'
+      return { result: { id, success: false, updates: {}, error }, isError: true }
+    }
     return {
-      result: { id, success: false, updates: {}, record: null, error: 'Memory not found.' },
+      result: { id, success: false, updates: {}, record: null, error: result.message },
       isError: true
     }
   }
 
-  const { id: _ignoredId, deprecated: rawDeprecated, ...restFields } = record
-  const deprecated = asBoolean(rawDeprecated)
-  const shouldDeprecate = deprecated === true
-
-  const { updates, rejectedFields } = sanitizeRecordUpdates(existing, restFields)
-  if (deprecated === false) {
-    updates.deprecated = false
-  }
-
-  if (Object.keys(updates).length === 0 && !shouldDeprecate) {
-    const ignoredFields = rejectedFields.length > 0
-      ? rejectedFields
-      : Object.keys(record).filter(key => key !== 'id')
-    const error = ignoredFields.length > 0
-      ? `No valid updates parsed for ${existing.type} record from provided fields: ${ignoredFields.join(', ')}. Check field names and types for this record type.`
-      : 'No updates provided.'
-    return { result: { id, success: false, updates, error }, isError: true }
-  }
-
-  let success = true
-  if (Object.keys(updates).length > 0) {
-    success = await updateRecord(id, updates, context.config)
-  }
-  if (success && shouldDeprecate) {
-    success = await markDeprecated(id, context.config, { reason: 'manual:dashboard' })
-  }
-  const updatedRecord = success ? await getRecord(id, context.config) : null
-
   return {
     result: {
       id,
-      success,
-      updates,
-      record: updatedRecord,
-      ...(success ? {} : { error: 'Memory not found.' })
-    },
-    isError: !success
+      success: true,
+      updates: result.updates,
+      record: result.record
+    }
   }
 }
 

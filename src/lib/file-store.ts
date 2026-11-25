@@ -1,7 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import { readJsonFileSafe, writeJsonFile } from './json.js'
-import { sanitizeRunId } from './shared.js'
+import { sanitizeRunId } from '@claude-memory/core'
 import { DEFAULT_CONFIG } from './types.js'
 import { CLAUDE_MEMORY_ROOT } from './paths.js'
 

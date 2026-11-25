@@ -1,8 +1,17 @@
 import { type ExtractionReview, type ExtractionReviewIssue } from './extraction-review.js'
 import { type InjectedMemoryVerdict, type InjectionReview, type MissedMemory } from './injection-review.js'
-import { asBoolean, asInteger, asNumber, asString, isPlainObject } from './parsing.js'
+import {
+  asBoolean,
+  asInteger,
+  asNumber,
+  asString,
+  isPlainObject
+} from '@claude-memory/core'
 import { JsonStore } from './file-store.js'
-import { sanitizeRunId, sanitizeSessionId } from './shared.js'
+import {
+  sanitizeRunId,
+  sanitizeSessionId
+} from '@claude-memory/core'
 import { loadSessionTracking, saveSessionTracking } from './session-tracking.js'
 import {
   clampScore,
@@ -13,7 +22,7 @@ import {
   coerceSettingsRecommendation,
   parseReviewRating
 } from './review-coercion.js'
-import { type MaintenanceReview } from '../../shared/types.js'
+import { type MaintenanceReview } from '@claude-memory/core'
 
 const reviewStore = new JsonStore('reviews')
 

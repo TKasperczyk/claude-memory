@@ -1,4 +1,4 @@
-import type { HookEvent } from '../../shared/types.js'
+import type { HookEvent } from './types.js'
 
 export const DIST_DIRECTORY = 'dist'
 export const HOOKS_DIRECTORY = 'hooks'

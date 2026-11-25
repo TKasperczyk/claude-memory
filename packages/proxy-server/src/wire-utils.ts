@@ -1,0 +1,762 @@
+import {
+  isPlainObject,
+  normalizePortableProject,
+  sha256Hex,
+  type PortableProject,
+  type TranscriptContextTurn
+} from '@claude-memory/core'
+import { stripInjectedAndMachineText } from './text-sanitize.js'
+import type { ParsedAnchor, ParsedWireRequest, WireProvider } from './wire-types.js'
+
+export const COMPACTION_HEADER_NAMES = [
+  'x-cc-compaction-request',
+  'x-claude-code-compaction'
+] as const
+
+export const POST_COMPACTION_HEADER_NAMES = [
+  'x-claude-code-context-compacted'
+] as const
+
+export const ALL_COMPACTION_HEADER_NAMES = [
+  ...COMPACTION_HEADER_NAMES,
+  ...POST_COMPACTION_HEADER_NAMES
+] as const
+
+export const SUBAGENT_HEADER_NAMES = [
+  'x-claude-code-agent-id',
+  'x-claude-code-parent-agent-id',
+  'x-claude-code-agent-type'
+] as const
+
+export const SHELL_TOOL_NAME_RE =
+  /^(?:bash|shell|shell_command|exec_command|exec(?:ute)?(?:_command)?|terminal)$/i
+
+const COMPACT_MAX_TEXT_CHARS = 32 * 1024
+const COMPACT_MAX_TOOL_INPUT_CHARS = 16 * 1024
+const COMPACT_MAX_SNAPSHOT_CHARS = 512 * 1024
+const BASE64_DATA_URI_RE = /data:[^;\s,"']+;base64,[A-Za-z0-9+/=]{64,}/g
+const BINARY_FIELD_NAMES = new Set(['data', 'file_data', 'base64', 'image_url'])
+
+export interface AnchorTarget {
+  kind: 'prompt' | 'tool'
+  target: Record<string, unknown>
+}
+
+export type AnchorTargetIndex = Map<string, AnchorTarget>
+
+export interface AnalyzedWireRequest extends ParsedWireRequest {
+  anchorTargets?: AnchorTargetIndex
+}
+
+export interface WireAnalyzeParams {
+  path: string
+  headers: Record<string, string>
+  body: Record<string, unknown>
+  sessionId?: string | null
+}
+
+export interface WireProviderAdapter {
+  readonly provider: WireProvider
+  analyze(params: WireAnalyzeParams): AnalyzedWireRequest
+  applyAnchor(
+    parsedBody: Record<string, unknown>,
+    anchor: ParsedAnchor,
+    injectedText: string,
+    anchorTargets?: AnchorTargetIndex
+  ): boolean
+}
+
+export interface AnchorCollector {
+  readonly anchorsInRequest: ParsedAnchor[]
+  readonly anchorTargets: AnchorTargetIndex
+  addPromptAnchor(cleanText: string, target: Record<string, unknown>): ParsedAnchor
+  addToolAnchor(toolId: string, target: Record<string, unknown>): ParsedAnchor
+}
+
+export interface ResolveSessionIdOptions {
+  /** Primary wire header candidate that, if defined, must be valid and match `secondaryCandidate`. */
+  strictHeaderCandidate?: string
+  /** Secondary wire candidate that must not contradict `strictHeaderCandidate` when both exist. */
+  secondaryCandidate?: string | null
+  /** Priority-ordered fallback wire candidates where the first valid ID wins. */
+  fallbackCandidates?: unknown[]
+  /** Explicit caller-provided sessionId parameter (`params.sessionId`). */
+  paramSessionId?: string | null
+}
+
+export interface CompactObserveSnapshot {
+  provider: WireProvider
+  path: string
+  sessionId: string
+  cwd?: string
+  portableProject: PortableProject
+  isDeltaMode: boolean
+  /** Compact text-only sanitized wire payload (`{ messages }` or `{ input, previous_response_id? }`). */
+  requestBody: Record<string, unknown>
+  approxChars: number
+}
+
+export interface ArrivalDeadlineResolution {
+  deadlineMs: number | undefined
+  remainingMs: number | undefined
+  exhausted: boolean
+}
+
+export function makeAnchorLookupKey(anchorKey: string, occurrenceIdx: number): string {
+  return `${anchorKey}#${occurrenceIdx}`
+}
+
+export function validSessionId(id: unknown): id is string {
+  return (
+    typeof id === 'string'
+    && id.length > 0
+    && id.length <= 200
+    && !/[\s\u0000-\u001f\u007f]/u.test(id)
+  )
+}
+
+export function resolveWireSessionId(options: ResolveSessionIdOptions): string | null {
+  let wireSession: string | null = null
+
+  if (options.strictHeaderCandidate !== undefined) {
+    if (!validSessionId(options.strictHeaderCandidate)) {
+      return null
+    }
+    if (
+      options.secondaryCandidate !== undefined
+      && options.secondaryCandidate !== null
+      && options.strictHeaderCandidate !== options.secondaryCandidate
+    ) {
+      return null
+    }
+    wireSession = options.strictHeaderCandidate
+  } else if (validSessionId(options.secondaryCandidate)) {
+    wireSession = options.secondaryCandidate
+  } else if (options.fallbackCandidates) {
+    for (const candidate of options.fallbackCandidates) {
+      if (validSessionId(candidate)) {
+        wireSession = candidate
+        break
+      }
+    }
+  }
+
+  let paramSession: string | null = null
+  const rawParam = options.paramSessionId
+  if (rawParam !== undefined && rawParam !== null && rawParam !== '') {
+    if (!validSessionId(rawParam)) {
+      return null
+    }
+    if (wireSession !== null && wireSession !== rawParam) {
+      return null
+    }
+    paramSession = rawParam
+  }
+
+  return wireSession ?? paramSession
+}
+
+export function createAnchorCollector(): AnchorCollector {
+  const promptOccurrenceCounts = new Map<string, number>()
+  const toolOccurrenceCounts = new Map<string, number>()
+  const anchorsInRequest: ParsedAnchor[] = []
+  const anchorTargets: AnchorTargetIndex = new Map()
+
+  return {
+    anchorsInRequest,
+    anchorTargets,
+    addPromptAnchor(cleanText: string, target: Record<string, unknown>): ParsedAnchor {
+      const anchorKey = `prompt:${sha256Hex(cleanText)}`
+      const occurrenceIdx = promptOccurrenceCounts.get(anchorKey) ?? 0
+      promptOccurrenceCounts.set(anchorKey, occurrenceIdx + 1)
+      const anchor: ParsedAnchor = { anchorKey, occurrenceIdx }
+      anchorsInRequest.push(anchor)
+      anchorTargets.set(makeAnchorLookupKey(anchorKey, occurrenceIdx), {
+        kind: 'prompt',
+        target
+      })
+      return anchor
+    },
+    addToolAnchor(toolId: string, target: Record<string, unknown>): ParsedAnchor {
+      const anchorKey = `tool:${toolId}`
+      const occurrenceIdx = toolOccurrenceCounts.get(anchorKey) ?? 0
+      toolOccurrenceCounts.set(anchorKey, occurrenceIdx + 1)
+      const anchor: ParsedAnchor = { anchorKey, occurrenceIdx }
+      anchorsInRequest.push(anchor)
+      anchorTargets.set(makeAnchorLookupKey(anchorKey, occurrenceIdx), {
+        kind: 'tool',
+        target
+      })
+      return anchor
+    }
+  }
+}
+
+export function extractTextContent(
+  content: unknown,
+  allowedBlockTypes: ReadonlySet<string>
+): { rawText: string; cleanText: string } {
+  if (typeof content === 'string') {
+    return {
+      rawText: content,
+      cleanText: stripInjectedAndMachineText(content)
+    }
+  }
+  if (!Array.isArray(content)) {
+    return { rawText: '', cleanText: '' }
+  }
+  const rawParts: string[] = []
+  const cleanParts: string[] = []
+  for (const block of content) {
+    if (
+      isPlainObject(block)
+      && typeof block.type === 'string'
+      && allowedBlockTypes.has(block.type)
+      && typeof block.text === 'string'
+    ) {
+      rawParts.push(block.text)
+      const cleaned = stripInjectedAndMachineText(block.text)
+      if (cleaned.length > 0) {
+        cleanParts.push(cleaned)
+      }
+    }
+  }
+  return {
+    rawText: rawParts.join('\n'),
+    cleanText: cleanParts.join('\n').trim()
+  }
+}
+
+export function appendTextInPlaceToField(
+  container: Record<string, unknown>,
+  field: 'content' | 'output',
+  injectedText: string,
+  allowedBlockTypes: ReadonlySet<string>
+): boolean {
+  const value = container[field]
+  if (typeof value === 'string') {
+    if (value.includes(injectedText)) return false
+    container[field] = `${value}\n\n${injectedText}`
+    return true
+  }
+
+  if (Array.isArray(value)) {
+    for (let i = value.length - 1; i >= 0; i -= 1) {
+      const block = value[i]
+      if (
+        isPlainObject(block)
+        && typeof block.type === 'string'
+        && allowedBlockTypes.has(block.type)
+        && typeof block.text === 'string'
+      ) {
+        if (block.text.includes(injectedText)) return false
+        block.text = `${block.text}\n\n${injectedText}`
+        return true
+      }
+    }
+  }
+
+  return false
+}
+
+export function applyAnchorFromTargetIndex(
+  anchorTargets: AnchorTargetIndex,
+  anchor: ParsedAnchor,
+  injectedText: string,
+  applyPrompt: (target: Record<string, unknown>, text: string) => boolean,
+  applyTool: (target: Record<string, unknown>, text: string) => boolean
+): boolean {
+  const entry = anchorTargets.get(makeAnchorLookupKey(anchor.anchorKey, anchor.occurrenceIdx))
+  if (!entry) return false
+  return entry.kind === 'prompt'
+    ? applyPrompt(entry.target, injectedText)
+    : applyTool(entry.target, injectedText)
+}
+
+export function makeNoopWireResult(
+  provider: WireProvider,
+  options: {
+    sessionId?: string | null
+    isCompactionRequest?: boolean
+    isDeltaMode?: boolean
+    previousResponseId?: string
+    cwd?: string
+    portableProject?: PortableProject
+    anchorsInRequest?: ParsedAnchor[]
+    anchorTargets?: AnchorTargetIndex
+    itemCount?: number
+    progressBytes?: number
+  } = {}
+): AnalyzedWireRequest {
+  const cwd = options.cwd
+  const portableProject = options.portableProject ?? normalizePortableProject(cwd)
+  return {
+    eligible: false,
+    provider,
+    kind: 'noop',
+    isCompactionRequest: options.isCompactionRequest ?? false,
+    isDeltaMode: options.isDeltaMode ?? false,
+    ...(options.previousResponseId ? { previousResponseId: options.previousResponseId } : {}),
+    sessionId: options.sessionId ?? null,
+    ...(cwd ? { cwd } : {}),
+    portableProject,
+    anchorsInRequest: options.anchorsInRequest ?? [],
+    ...(options.anchorTargets ? { anchorTargets: options.anchorTargets } : {}),
+    itemCount: options.itemCount ?? 0,
+    progressBytes: options.progressBytes ?? 0
+  }
+}
+
+export function normalizeHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!headers) return out
+  for (const [k, v] of Object.entries(headers)) {
+    if (typeof v === 'string') {
+      out[k.toLowerCase()] = v
+    }
+  }
+  return out
+}
+
+export function isTruthyHeader(value: string | undefined): boolean {
+  if (value === undefined) return false
+  const normalized = value.trim().toLowerCase()
+  return normalized.length > 0 && normalized !== '0' && normalized !== 'false'
+}
+
+export function normalizeWirePath(pathStr: string | undefined): string {
+  return (pathStr ?? '').split('?')[0]!.replace(/\/+$/, '') || '/'
+}
+
+export function isShellToolName(name: unknown): boolean {
+  return typeof name === 'string' && SHELL_TOOL_NAME_RE.test(name.trim())
+}
+
+export function isAnthropicCompactionHeaders(normalizedHeaders: Record<string, string>): boolean {
+  if (COMPACTION_HEADER_NAMES.some(name => isTruthyHeader(normalizedHeaders[name]))) {
+    return true
+  }
+  return normalizedHeaders['x-claude-code-request-class']?.trim().toLowerCase() === 'compaction'
+}
+
+export function isAnthropicPostCompactionHeaders(normalizedHeaders: Record<string, string>): boolean {
+  return POST_COMPACTION_HEADER_NAMES.some(name => isTruthyHeader(normalizedHeaders[name]))
+}
+
+export function parseCodexTurnMetadataHeader(rawMeta: string | undefined): {
+  present: boolean
+  valid: boolean
+  meta: Record<string, unknown> | null
+} {
+  if (rawMeta === undefined) {
+    return { present: false, valid: true, meta: null }
+  }
+  try {
+    const parsed = JSON.parse(rawMeta) as unknown
+    if (!isPlainObject(parsed)) {
+      return { present: true, valid: false, meta: null }
+    }
+    return { present: true, valid: true, meta: parsed }
+  } catch {
+    return { present: true, valid: false, meta: null }
+  }
+}
+
+export function detectCompactionFromWire(
+  pathStr: string,
+  headers: Record<string, string> | undefined
+): boolean {
+  if (normalizeWirePath(pathStr) === '/codex/responses/compact') return true
+
+  const h = normalizeHeaders(headers)
+  if (isAnthropicCompactionHeaders(h)) return true
+
+  const codexMeta = parseCodexTurnMetadataHeader(h['x-codex-turn-metadata'])
+  return codexMeta.valid && codexMeta.meta?.request_kind === 'compact'
+}
+
+export function detectPostCompactionFromWire(
+  headers: Record<string, string> | undefined
+): boolean {
+  return isAnthropicPostCompactionHeaders(normalizeHeaders(headers))
+}
+
+export function isCodexErrorOutputText(outText: string): boolean {
+  if (!outText) return false
+  return (
+    /(?:^|\n)\s*Exit code:\s*[1-9]\d*/i.test(outText)
+    || /"exit_code"\s*:\s*[1-9]\d*/.test(outText)
+  )
+}
+
+export function codexOutputFailed(item: Record<string, unknown>, outText: string): boolean {
+  if (item.is_error === true) return true
+  return isCodexErrorOutputText(outText)
+}
+
+/**
+ * Compute an arrival-anchored retrieval deadline from `requestStartMs` and `retrievalBudgetMs`,
+ * clamped safely against future clock skew (`Math.min(now + budget, requestStart + budget)`).
+ * When remaining budget is `<= 0`, `exhausted` is `true` so callers skip fresh retrieval cleanly.
+ */
+export function resolveArrivalDeadlineMs(
+  nowMs: number,
+  requestStartMs?: number,
+  retrievalBudgetMs?: number
+): ArrivalDeadlineResolution {
+  if (retrievalBudgetMs === undefined || !Number.isFinite(retrievalBudgetMs)) {
+    return { deadlineMs: undefined, remainingMs: undefined, exhausted: false }
+  }
+  if (retrievalBudgetMs <= 0) {
+    return { deadlineMs: nowMs, remainingMs: 0, exhausted: true }
+  }
+
+  const budget = Math.floor(retrievalBudgetMs)
+  const localDeadline = nowMs + budget
+  const deadlineMs =
+    requestStartMs !== undefined && Number.isFinite(requestStartMs)
+      ? Math.min(localDeadline, Math.floor(requestStartMs) + budget)
+      : localDeadline
+  const remainingMs = deadlineMs - nowMs
+
+  return {
+    deadlineMs,
+    remainingMs,
+    exhausted: remainingMs <= 0
+  }
+}
+
+function estimateJsonValueBytes(value: unknown, depth: number): number {
+  if (value === null || value === undefined) return 4
+  const kind = typeof value
+  if (kind === 'string') return (value as string).length + 2
+  if (kind === 'number') return 8
+  if (kind === 'boolean') return (value as boolean) ? 4 : 5
+  if (depth <= 0) return 16
+
+  if (Array.isArray(value)) {
+    let total = 2
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) total += 1
+      total += estimateJsonValueBytes(value[i], depth - 1)
+    }
+    return total
+  }
+
+  if (kind === 'object') {
+    let total = 2
+    let first = true
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined) continue
+      if (!first) total += 1
+      first = false
+      total += k.length + 3 + estimateJsonValueBytes(v, depth - 1)
+    }
+    return total
+  }
+
+  return 0
+}
+
+/**
+ * Lightweight zero-allocation estimate of JSON serialized byte length for
+ * conversation arrays (`messages` / `input`), avoiding `JSON.stringify` on hot paths.
+ */
+export function estimateProgressBytes(items: unknown[]): number {
+  return estimateJsonValueBytes(items, 12)
+}
+
+export function extractLastTurns(
+  items: unknown[],
+  count: number,
+  hooks: {
+    isUser: (item: Record<string, unknown>) => boolean
+    isAssistant: (item: Record<string, unknown>) => boolean
+    extractCleanText: (item: Record<string, unknown>) => string
+  }
+): TranscriptContextTurn[] {
+  if (count <= 0 || items.length === 0) return []
+  const turns: TranscriptContextTurn[] = []
+  let current: TranscriptContextTurn | null = null
+
+  for (const item of items) {
+    if (!isPlainObject(item)) continue
+    if (hooks.isUser(item)) {
+      const cleanText = hooks.extractCleanText(item)
+      if (cleanText.length > 0) {
+        if (current) {
+          turns.push(current)
+        }
+        current = { user: cleanText }
+      }
+    } else if (hooks.isAssistant(item)) {
+      const cleanText = hooks.extractCleanText(item)
+      if (cleanText.length > 0 && current) {
+        current.assistant = current.assistant ? `${current.assistant}\n${cleanText}` : cleanText
+      }
+    }
+  }
+
+  if (current) {
+    turns.push(current)
+  }
+
+  return turns.slice(-count)
+}
+
+function sanitizeCompactText(raw: string, maxChars: number): string {
+  if (!raw) return ''
+  const cleaned = stripInjectedAndMachineText(raw).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+  return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned
+}
+
+function sanitizeCompactValue(value: unknown, depth = 0): unknown {
+  if (typeof value === 'string') {
+    const stripped = value.replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+    return stripped.length > COMPACT_MAX_TOOL_INPUT_CHARS
+      ? stripped.slice(0, COMPACT_MAX_TOOL_INPUT_CHARS)
+      : stripped
+  }
+  if (value === null || typeof value !== 'object') return value
+  if (depth >= 4) return '[truncated]'
+  if (Array.isArray(value)) {
+    return value.slice(0, 32).map(v => sanitizeCompactValue(v, depth + 1))
+  }
+  const out: Record<string, unknown> = {}
+  let count = 0
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    count += 1
+    if (count > 32) break
+    if (BINARY_FIELD_NAMES.has(k) && typeof v === 'string' && v.length > 512) {
+      out[k] = '[binary-omitted]'
+      continue
+    }
+    out[k] = sanitizeCompactValue(v, depth + 1)
+  }
+  return out
+}
+
+function sanitizeCompactToolInput(input: unknown): unknown {
+  const sanitized = sanitizeCompactValue(input)
+  try {
+    const serialized = JSON.stringify(sanitized)
+    if (serialized && serialized.length > COMPACT_MAX_TOOL_INPUT_CHARS) {
+      return serialized.slice(0, COMPACT_MAX_TOOL_INPUT_CHARS)
+    }
+  } catch {
+    return {}
+  }
+  return sanitized
+}
+
+function compactAnthropicMessages(messages: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(messages)) return []
+  const out: Array<Record<string, unknown>> = []
+  for (const msg of messages) {
+    if (!isPlainObject(msg) || (msg.role !== 'user' && msg.role !== 'assistant')) continue
+    if (typeof msg.content === 'string') {
+      const text = sanitizeCompactText(msg.content, COMPACT_MAX_TEXT_CHARS)
+      if (text) out.push({ role: msg.role, content: text })
+      continue
+    }
+    if (!Array.isArray(msg.content)) continue
+    const blocks: Array<Record<string, unknown>> = []
+    for (const block of msg.content) {
+      if (!isPlainObject(block) || typeof block.type !== 'string') continue
+      if (block.type === 'text' && typeof block.text === 'string') {
+        const text = sanitizeCompactText(block.text, COMPACT_MAX_TEXT_CHARS)
+        if (text) blocks.push({ type: 'text', text })
+      } else if (
+        (block.type === 'tool_use' || block.type === 'server_tool_use')
+        && typeof block.name === 'string'
+      ) {
+        blocks.push({
+          type: block.type,
+          ...(typeof block.id === 'string' ? { id: block.id } : {}),
+          name: block.name,
+          input: sanitizeCompactToolInput(block.input ?? {})
+        })
+      } else if (block.type === 'tool_result') {
+        let content: unknown = ''
+        if (typeof block.content === 'string') {
+          content = sanitizeCompactText(block.content, COMPACT_MAX_TEXT_CHARS)
+        } else if (Array.isArray(block.content)) {
+          const textParts: Array<{ type: 'text'; text: string }> = []
+          for (const part of block.content) {
+            if (isPlainObject(part) && part.type === 'text' && typeof part.text === 'string') {
+              const text = sanitizeCompactText(part.text, COMPACT_MAX_TEXT_CHARS)
+              if (text) textParts.push({ type: 'text', text })
+            }
+          }
+          content = textParts
+        }
+        blocks.push({
+          type: 'tool_result',
+          ...(typeof block.tool_use_id === 'string' ? { tool_use_id: block.tool_use_id } : {}),
+          ...(block.is_error === true ? { is_error: true } : {}),
+          content
+        })
+      }
+    }
+    if (blocks.length > 0) {
+      out.push({ role: msg.role, content: blocks })
+    }
+  }
+  return out
+}
+
+function compactCodexInput(input: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(input)) return []
+  const out: Array<Record<string, unknown>> = []
+  for (const item of input) {
+    if (!isPlainObject(item)) continue
+    const type = typeof item.type === 'string' ? item.type : undefined
+    if (type === 'function_call' || type === 'custom_tool_call') {
+      if (typeof item.name !== 'string') continue
+      const entry: Record<string, unknown> = {
+        type,
+        ...(typeof item.call_id === 'string' ? { call_id: item.call_id } : {}),
+        ...(typeof item.id === 'string' ? { id: item.id } : {}),
+        name: item.name
+      }
+      if (item.arguments !== undefined) entry.arguments = sanitizeCompactToolInput(item.arguments)
+      if (item.input !== undefined) entry.input = sanitizeCompactToolInput(item.input)
+      out.push(entry)
+      continue
+    }
+    if (type === 'function_call_output' || type === 'custom_tool_call_output') {
+      let output: unknown = ''
+      if (typeof item.output === 'string') {
+        output = sanitizeCompactText(item.output, COMPACT_MAX_TEXT_CHARS)
+      } else if (Array.isArray(item.output)) {
+        const parts: Array<{ type: string; text: string }> = []
+        for (const p of item.output) {
+          if (
+            isPlainObject(p)
+            && (p.type === 'input_text' || p.type === 'output_text' || p.type === 'text')
+            && typeof p.text === 'string'
+          ) {
+            const text = sanitizeCompactText(p.text, COMPACT_MAX_TEXT_CHARS)
+            if (text) parts.push({ type: p.type, text })
+          }
+        }
+        output = parts
+      }
+      out.push({
+        type,
+        ...(typeof item.call_id === 'string' ? { call_id: item.call_id } : {}),
+        ...(item.is_error === true ? { is_error: true } : {}),
+        output
+      })
+      continue
+    }
+    if (
+      item.role === 'user'
+      || item.role === 'assistant'
+      || type === 'message'
+      || type === 'agent_message'
+    ) {
+      if (typeof item.content === 'string') {
+        const text = sanitizeCompactText(item.content, COMPACT_MAX_TEXT_CHARS)
+        if (text) {
+          out.push({
+            ...(type ? { type } : {}),
+            ...(typeof item.role === 'string' ? { role: item.role } : {}),
+            content: text
+          })
+        }
+      } else if (Array.isArray(item.content)) {
+        const parts: Array<{ type: string; text: string }> = []
+        for (const p of item.content) {
+          if (
+            isPlainObject(p)
+            && (p.type === 'input_text' || p.type === 'output_text' || p.type === 'text')
+            && typeof p.text === 'string'
+          ) {
+            const text = sanitizeCompactText(p.text, COMPACT_MAX_TEXT_CHARS)
+            if (text) parts.push({ type: p.type, text })
+          }
+        }
+        if (parts.length > 0) {
+          out.push({
+            ...(type ? { type } : {}),
+            ...(typeof item.role === 'string' ? { role: item.role } : {}),
+            content: parts
+          })
+        }
+      }
+    }
+  }
+  return out
+}
+
+function retainNewestWithinBudget(
+  items: Array<Record<string, unknown>>,
+  maxChars: number
+): { items: Array<Record<string, unknown>>; chars: number } {
+  const retained: Array<Record<string, unknown>> = []
+  let used = 2
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!
+    const cost = estimateJsonValueBytes(item, 8) + (retained.length > 0 ? 1 : 0)
+    if (used + cost <= maxChars) {
+      retained.unshift(item)
+      used += cost
+    } else {
+      break
+    }
+  }
+  return { items: retained, chars: used }
+}
+
+/**
+ * Extract a compact text-only snapshot from an analyzed wire request (stripping
+ * base64, images, documents, thinking blocks, system prompts, and tool schemas)
+ * so `server.ts` can cache it behind `X-Memory-Snapshot-Id` for `/v1/memory/observe`.
+ */
+export function extractCompactObserveSnapshot(
+  wire: AnalyzedWireRequest,
+  parsedBody?: Record<string, unknown> | null,
+  pathOverride?: string
+): CompactObserveSnapshot | null {
+  if (!wire.sessionId) return null
+  const body = parsedBody ?? null
+  const resolvedPath =
+    pathOverride
+    ?? (wire.provider === 'anthropic' ? '/v1/messages' : '/codex/responses')
+
+  let requestBody: Record<string, unknown>
+  let approxChars = 0
+
+  if (wire.provider === 'anthropic') {
+    const compacted = compactAnthropicMessages(body?.messages)
+    const bounded = retainNewestWithinBudget(compacted, COMPACT_MAX_SNAPSHOT_CHARS)
+    requestBody = { messages: bounded.items }
+    approxChars = bounded.chars
+  } else {
+    const compacted = compactCodexInput(body?.input)
+    const bounded = retainNewestWithinBudget(compacted, COMPACT_MAX_SNAPSHOT_CHARS)
+    requestBody = {
+      ...(wire.previousResponseId ? { previous_response_id: wire.previousResponseId } : {}),
+      input: bounded.items
+    }
+    approxChars = bounded.chars + (wire.previousResponseId?.length ?? 0)
+  }
+
+  approxChars +=
+    wire.sessionId.length
+    + resolvedPath.length
+    + (wire.cwd?.length ?? 0)
+    + wire.portableProject.project.length
+
+  return {
+    provider: wire.provider,
+    path: resolvedPath,
+    sessionId: wire.sessionId,
+    ...(wire.cwd ? { cwd: wire.cwd } : {}),
+    portableProject: wire.portableProject,
+    isDeltaMode: wire.isDeltaMode,
+    requestBody,
+    approxChars
+  }
+}

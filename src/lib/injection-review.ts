@@ -3,16 +3,31 @@ import { extractSignals, findAncestorProjects, stripNoiseWords, type ContextSign
 import { embedBatch } from './embed.js'
 import { buildFilter, escapeFilterValue, fetchRecordsByIds, vectorSearchSimilar } from './lancedb.js'
 import { dedupeInjectedMemories, loadSessionTracking } from './session-tracking.js'
-import { buildRecordSnippet, truncateSnippet } from './shared.js'
+import {
+  buildRecordSnippet,
+  truncateSnippet
+} from '@claude-memory/core'
 import { formatSimilarRecord } from './review-formatters.js'
-import { asString, isPlainObject, unwrapSingleKeyPayload } from './parsing.js'
+import {
+  asString,
+  isPlainObject,
+  unwrapSingleKeyPayload
+} from '@claude-memory/core'
 import { clampScore, coerceInjectedVerdict, coerceMissedMemory, parseReviewRating } from './review-coercion.js'
 import { executeReview, executeReviewStreaming, type ThinkingCallback } from './review-framework.js'
 import { loadSettings } from './settings.js'
 import { DEFAULT_CONFIG, type Config, type InjectedMemoryEntry, type MemoryRecord } from './types.js'
-import type { InjectedMemoryVerdict, InjectionReview, MissedMemory } from '../../shared/types.js'
+import type {
+  InjectedMemoryVerdict,
+  InjectionReview,
+  MissedMemory
+} from '@claude-memory/core'
 
-export type { InjectedMemoryVerdict, InjectionReview, MissedMemory } from '../../shared/types.js'
+export type {
+  InjectedMemoryVerdict,
+  InjectionReview,
+  MissedMemory
+} from '@claude-memory/core'
 
 const REVIEW_TOOL_NAME = 'emit_injection_review'
 const REVIEW_MAX_TOKENS = 4000

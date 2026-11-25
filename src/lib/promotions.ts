@@ -3,14 +3,23 @@ import { createHash } from 'crypto'
 import fs from 'fs'
 import { homedir } from 'os'
 import path from 'path'
-import { CLAUDE_CODE_SYSTEM_PROMPT, createAnthropicClient } from './anthropic.js'
-import { buildCacheControl } from './prompt-cache.js'
+import { CLAUDE_CODE_SYSTEM_PROMPT, buildCacheControl, createAnthropicClient } from './anthropic.js'
 import { queryRecords } from './lancedb.js'
-import { buildToolCallParams } from './model-capabilities.js'
+import { buildToolCallParams } from '@claude-memory/core'
 import { resolveMaintenanceModel } from './settings.js'
 import { recordTokenUsageFromResponse } from './token-usage-events.js'
-import { asString, isPlainObject, isToolUseBlock, type ToolUseBlock } from './parsing.js'
-import { looksLikeCommand, normalizeStep, readFileIfExists, truncateWithTail } from './shared.js'
+import {
+  asString,
+  isPlainObject,
+  isToolUseBlock,
+  type ToolUseBlock
+} from '@claude-memory/core'
+import {
+  looksLikeCommand,
+  normalizeStep,
+  truncateWithTail
+} from '@claude-memory/core'
+import { readFileIfExists } from './node-runtime.js'
 import { DEFAULT_CONFIG, type Config, type DiscoveryRecord, type MemoryRecord, type ProcedureRecord } from './types.js'
 
 const QUERY_PAGE_SIZE = 500

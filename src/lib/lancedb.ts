@@ -4,18 +4,20 @@
  * Canonical internal API surface for vector database operations.
  */
 
-export type { MemoryStats } from '../../shared/types.js'
+export type { MemoryStats } from '@claude-memory/core'
 
-export { escapeFilterValue } from './shared.js'
+export { escapeFilterValue, buildEmbeddingInput } from '@claude-memory/core'
 
 export { initLanceDB, closeLanceDB, compactTable, ensureFtsIndex, resolveDirectory } from './lancedb-client.js'
 
 export {
   insertRecord,
   updateRecord,
+  patchRecordsByIds,
   batchUpdateRecords,
   backfillSearchText,
   incrementRecordCounters,
+  incrementRecordsCounters,
   deleteRecord,
   deleteByFilter,
   deleteRecordsByIds,
@@ -47,8 +49,7 @@ export {
   buildFilter,
   buildKeywordFilter,
   escapeLikeValue,
-  computeUsageRatio,
-  computeSmoothedUsageRatio
+  computeUsageRatio
 } from './lancedb-search.js'
 
-export { buildLanceRow, buildEmbeddingInput } from './lancedb-records.js'
+export { buildLanceRow } from './lancedb-records.js'

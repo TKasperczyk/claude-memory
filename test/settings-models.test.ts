@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_MODEL_SETTINGS, MODEL_OPTIONS } from '../src/lib/settings-schema.js'
+import {
+  DEFAULT_MODEL_SETTINGS,
+  MODEL_OPTIONS
+} from '@claude-memory/core'
 import { validateSettingValue } from '../src/lib/settings.js'
 
 describe('model settings', () => {

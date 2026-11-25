@@ -7,8 +7,12 @@ import type {
   MissedMemory,
   ReviewRating,
   SettingsRecommendation
-} from '../../shared/types.js'
-import { asNumber, asString, isPlainObject } from './parsing.js'
+} from '@claude-memory/core'
+import {
+  asNumber,
+  asString,
+  isPlainObject
+} from '@claude-memory/core'
 
 export function coerceReviewIssue(value: unknown): ExtractionReviewIssue | null {
   if (!isPlainObject(value)) return null

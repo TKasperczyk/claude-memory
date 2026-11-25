@@ -3,8 +3,11 @@ import fs from 'fs/promises'
 import os from 'os'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getRunStatus, isTrueExtractionFailure } from '../src/lib/extraction-status.js'
-import type { ExtractionRun } from '../shared/types.js'
+import {
+  getRunStatus,
+  isTrueExtractionFailure
+} from '@claude-memory/core'
+import type { ExtractionRun } from '@claude-memory/core'
 
 let storageRoot = ''
 

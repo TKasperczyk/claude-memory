@@ -1,7 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import { homedir, tmpdir } from 'os'
-import type { RecordScope } from '../../shared/types.js'
+import type { RecordScope } from '@claude-memory/core'
 
 function safeCanonicalizePath(targetPath: string): string {
   const resolvedPath = path.resolve(targetPath)

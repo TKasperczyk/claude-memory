@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAnthropicClient } from '../src/lib/anthropic.js'
 import { buildMemoryWriteHintSection, extractRecords, formatTranscript, parsePromptTooLong, rateInjectedMemories } from '../src/lib/extract.js'
-import { emptyTokenUsage } from '../src/lib/token-usage.js'
+import { emptyTokenUsage } from '@claude-memory/core'
 import { recordTokenUsageEventsAsync } from '../src/lib/token-usage-events.js'
 import { DEFAULT_CONFIG } from '../src/lib/types.js'
 import type { Transcript } from '../src/lib/transcript.js'

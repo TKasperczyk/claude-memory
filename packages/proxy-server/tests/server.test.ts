@@ -1,0 +1,3288 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'bun:test'
+import {
+  DEFAULT_SERVER_EMBEDDING_DIM,
+  type DiscoveryRecord,
+  type ErrorRecord,
+  type LlmCompletionRequest,
+  type LlmCompletionResponse,
+  type LlmTransport,
+  type WarningRecord
+} from '@claude-memory/core'
+import { ProxyConfigError, loadProxyServerConfig } from '../src/config.js'
+import * as proxyServerEntry from '../src/index.js'
+import { SERVER_CONTEXT_PREAMBLE } from '../src/retrieval-service.js'
+import { createSidecarServer, sanitizeErrorMessage, type MemorySidecarServer } from '../src/server.js'
+import { createNamespaceAdapters } from '../src/store-adapter.js'
+
+const TEST_INTERNAL_SECRET = 'test-sidecar-internal-secret'
+const tempDirs: string[] = []
+const runningServers: MemorySidecarServer[] = []
+
+interface RawPrepareCallOptions {
+  namespace: string
+  provider: 'anthropic' | 'openai'
+  path?: string
+  sessionId?: string
+  userId?: string
+  headers?: Record<string, string>
+  body: string
+  mode?: 'full' | 'replay_only' | 'compaction'
+  requestStartMs?: number
+  retrievalBudgetMs?: number
+  hasOpenRouterKey?: '0' | '1'
+  openRouterKey?: string
+  secret?: string
+}
+
+interface ParsedRawPrepareResponse {
+  res: Response
+  status: number
+  modified: boolean
+  body?: string
+  kind: string
+  injectedCount: number
+  injectedIds: string[]
+  snapshotId?: string
+}
+
+async function postRawPrepare(
+  baseUrl: string,
+  opts: RawPrepareCallOptions
+): Promise<ParsedRawPrepareResponse> {
+  const reqHeaders: Record<string, string> = {
+    'content-type': 'application/json',
+    'X-Memory-Internal-Secret': opts.secret ?? TEST_INTERNAL_SECRET,
+    'X-Memory-Namespace': opts.namespace,
+    'X-Memory-Wire-Format': 'raw',
+    'X-Memory-Provider': opts.provider,
+    'X-Memory-Path': opts.path ?? (opts.provider === 'anthropic' ? '/v1/messages' : '/codex/responses')
+  }
+  if (opts.sessionId !== undefined) reqHeaders['X-Memory-Session-Id'] = opts.sessionId
+  if (opts.userId !== undefined) reqHeaders['X-Memory-User-Id'] = opts.userId
+  if (opts.headers !== undefined) reqHeaders['X-Memory-Headers'] = JSON.stringify(opts.headers)
+  if (opts.mode !== undefined) reqHeaders['X-Memory-Mode'] = opts.mode
+  if (opts.requestStartMs !== undefined) {
+    reqHeaders['X-Memory-Request-Start-Ms'] = String(opts.requestStartMs)
+  }
+  if (opts.retrievalBudgetMs !== undefined) {
+    reqHeaders['X-Memory-Retrieval-Budget-Ms'] = String(opts.retrievalBudgetMs)
+  }
+  if (opts.hasOpenRouterKey !== undefined) {
+    reqHeaders['X-Memory-Has-OpenRouter-Key'] = opts.hasOpenRouterKey
+  }
+  if (opts.openRouterKey !== undefined) {
+    reqHeaders['X-Memory-OpenRouter-Key'] = opts.openRouterKey
+  }
+
+  const res = await fetch(`${baseUrl}/v1/memory/prepare`, {
+    method: 'POST',
+    headers: reqHeaders,
+    body: opts.body
+  })
+  const rawText = res.status === 204 ? '' : await res.text()
+  const modified = res.headers.get('x-memory-modified') === '1'
+  const injectedIdsHeader = res.headers.get('x-memory-injected-ids')
+  const injectedIds = injectedIdsHeader ? (JSON.parse(injectedIdsHeader) as string[]) : []
+  const snapshotId = res.headers.get('x-memory-snapshot-id') ?? undefined
+  return {
+    res,
+    status: res.status,
+    modified,
+    ...(modified ? { body: rawText } : {}),
+    kind: res.headers.get('x-memory-kind') ?? 'noop',
+    injectedCount: Number(res.headers.get('x-memory-injected-count') ?? '0'),
+    injectedIds,
+    ...(snapshotId ? { snapshotId } : {})
+  }
+}
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-proxy-srv-test-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+function unitBasis(index: number): number[] {
+  const vec = new Array<number>(DEFAULT_SERVER_EMBEDDING_DIM).fill(0)
+  vec[index % DEFAULT_SERVER_EMBEDDING_DIM] = 1
+  return vec
+}
+
+afterEach(async () => {
+  while (runningServers.length > 0) {
+    await runningServers.pop()!.stop()
+  }
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /mcp, /me/*', () => {
+  it('keeps index.ts a lean entrypoint with zero side effects on import, no dead barrel, and fail-fast secret check', async () => {
+    expect(typeof proxyServerEntry.main).toBe('function')
+    expect(Object.keys(proxyServerEntry)).toEqual(['main'])
+    await expect(proxyServerEntry.main({})).rejects.toThrow(ProxyConfigError)
+    await expect(proxyServerEntry.main({ MEMORY_INTERNAL_SECRET: '   ' })).rejects.toThrow(
+      /MEMORY_INTERNAL_SECRET/
+    )
+  })
+
+  it('binds Unix socket with 0o660 mode, cleans stale socket, refuses symlink, and cleans up on stop()', async () => {
+    const dir = makeTempDir()
+    const sockPath = path.join(dir, 'sidecar.sock')
+    // Create stale regular file at socketPath before starting
+    fs.writeFileSync(sockPath, 'stale')
+
+    const cfg = loadProxyServerConfig({
+      MEMORY_DATA_DIR: path.join(dir, 'data'),
+      MEMORY_SOCKET_PATH: sockPath
+    })
+
+    const server = createSidecarServer(cfg)
+    runningServers.push(server)
+    await server.start()
+
+    const stat = fs.lstatSync(sockPath)
+    expect(stat.isSocket()).toBe(true)
+    expect(stat.mode & 0o777).toBe(0o660)
+
+    const healthRes = await fetch('http://localhost/health', { unix: sockPath } as RequestInit)
+    expect(healthRes.status).toBe(200)
+    const health = (await healthRes.json()) as {
+      ok: boolean
+      loadedNamespaces: string[]
+      vectorCacheBytes: number
+    }
+    expect(health.ok).toBe(true)
+    expect(health.loadedNamespaces).toEqual([])
+    expect(health.vectorCacheBytes).toBe(0)
+
+    await server.stop()
+    // Idempotent second stop()
+    await server.stop()
+    expect(fs.existsSync(sockPath)).toBe(false)
+
+    // Refuses symlinked socketPath
+    const targetFile = path.join(dir, 'real-target')
+    fs.writeFileSync(targetFile, '')
+    fs.symlinkSync(targetFile, sockPath)
+    const symServer = createSidecarServer(cfg)
+    await expect(symServer.start()).rejects.toThrow(/symlinked/i)
+    await symServer.stop()
+  })
+
+  it('enforces /health bypass, timing-safe internal secret, 404 before DB open, and strict namespace validation over TCP', async () => {
+    const dir = makeTempDir()
+    const dataDir = path.join(dir, 'data')
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dataDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: 'top-secret-value'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg)
+    runningServers.push(server)
+    await server.start()
+
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    // /health bypasses secret & namespace
+    const health = await fetch(`${baseUrl}/health`)
+    expect(health.status).toBe(200)
+
+    // Missing secret -> 401
+    const noSecret = await fetch(`${baseUrl}/v1/memory/me/stats`, {
+      headers: { 'X-Memory-Namespace': 'valid_ns' }
+    })
+    expect(noSecret.status).toBe(401)
+
+    // Mismatched secret -> 403
+    const badSecret = await fetch(`${baseUrl}/v1/memory/me/stats`, {
+      headers: {
+        'X-Memory-Namespace': 'valid_ns',
+        'X-Memory-Internal-Secret': 'wrong-secret'
+      }
+    })
+    expect(badSecret.status).toBe(403)
+
+    // Unknown route returns 404 without creating any DB
+    const unknown1 = await fetch(`${baseUrl}/does-not-exist`)
+    expect(unknown1.status).toBe(404)
+    const unknown2 = await fetch(`${baseUrl}/v1/memory/does-not-exist`, {
+      headers: {
+        'X-Memory-Internal-Secret': 'top-secret-value',
+        'X-Memory-Namespace': 'valid_ns_no_db'
+      }
+    })
+    expect(unknown2.status).toBe(404)
+    expect(fs.existsSync(path.join(dataDir, 'valid_ns_no_db.db'))).toBe(false)
+
+    // Invalid namespaces -> 400 and zero DB files created
+    for (const badNs of ['', '../escape', 'a/b', 'bad space', 'x'.repeat(65)]) {
+      const res = await fetch(`${baseUrl}/v1/memory/me/stats`, {
+        headers: {
+          'X-Memory-Internal-Secret': 'top-secret-value',
+          'X-Memory-Namespace': badNs
+        }
+      })
+      expect(res.status).toBe(400)
+    }
+    expect(fs.existsSync(path.join(dir, 'escape.db'))).toBe(false)
+
+    // Non-raw /prepare (legacy JSON envelope or missing header) -> 400
+    const prepLegacy = await fetch(`${baseUrl}/v1/memory/prepare`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': 'top-secret-value',
+        'X-Memory-Namespace': 'ns_valid'
+      },
+      body: JSON.stringify({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        body: '{}'
+      })
+    })
+    expect(prepLegacy.status).toBe(400)
+
+    const prepBadMode = await fetch(`${baseUrl}/v1/memory/prepare`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': 'top-secret-value',
+        'X-Memory-Namespace': 'ns_valid',
+        'X-Memory-Wire-Format': 'raw',
+        'X-Memory-Provider': 'anthropic',
+        'X-Memory-Mode': 'bogus'
+      },
+      body: '{}'
+    })
+    expect(prepBadMode.status).toBe(400)
+
+    const obsBad = await fetch(`${baseUrl}/v1/memory/observe`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': 'top-secret-value',
+        'X-Memory-Namespace': 'ns_valid'
+      },
+      body: '{not-json'
+    })
+    expect(obsBad.status).toBe(400)
+
+    // Invalid upstream JSON body on raw /prepare -> 204 noop fail-open
+    const prepInnerBad = await postRawPrepare(baseUrl, {
+      secret: 'top-secret-value',
+      namespace: 'ns_valid',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      sessionId: 'sess-inner-bad',
+      headers: { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' },
+      body: '{broken-inner'
+    })
+    expect(prepInnerBad.status).toBe(204)
+    expect(prepInnerBad.modified).toBe(false)
+    expect(prepInnerBad.injectedCount).toBe(0)
+    expect(prepInnerBad.injectedIds).toEqual([])
+    expect(prepInnerBad.kind).toBe('noop')
+  })
+
+  it('handles cache-safe multi-turn Anthropic & Codex /prepare replay, compaction flush, <50ms failed-Bash suppression, and non-blocking /observe', async () => {
+    const dir = makeTempDir()
+    const dataDir = path.join(dir, 'data')
+
+    let llmDelayMs = 0
+    let llmCallCount = 0
+    const mockLlm: LlmTransport = {
+      async complete(request: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        llmCallCount += 1
+        if (llmDelayMs > 0) {
+          await new Promise(resolve => setTimeout(resolve, llmDelayMs))
+        }
+        const toolName = request.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        if (toolName === 'emit_records') {
+          return {
+            toolUse: {
+              name: 'emit_records',
+              input: {
+                records: [
+                  {
+                    type: 'discovery',
+                    scope: 'project',
+                    what: 'Compaction flushed KestrelCompactionFlushToken insight',
+                    where: 'src/server.ts',
+                    evidence: 'Extracted during compaction flush',
+                    confidence: 'verified',
+                    sourceExcerpt: 'Configured WAL mode and verified KestrelCompactionFlushToken.'
+                  }
+                ]
+              }
+            },
+            usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        if (toolName === 'emit_usefulness') {
+          return {
+            toolUse: { name: 'emit_usefulness', input: { helpfulIds: [] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          text: 'ok',
+          usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dataDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-server-test'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm: mockLlm,
+      fetchFn: async (_url, init) => {
+        const bodyStr = String(init?.body ?? '')
+        const idx = bodyStr.includes('KestrelCompactionFlushToken') ? 99 : 4
+        return Response.json({
+          data: [{ index: 0, embedding: unitBasis(idx) }]
+        })
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+
+    // Seed one discovery memory (basis 4) & one error failure memory (basis 5) into ns_flow
+    let seedBasis = 4
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_flow',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(seedBasis)))
+        }
+      }
+    })
+    const discoveryRec: DiscoveryRecord = {
+      id: 'mem-disc-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:work',
+      what: 'Use WAL mode for concurrent SQLite access in work repo',
+      where: 'src/db.ts',
+      evidence: 'Eliminates busy errors under parallel readers',
+      confidence: 'verified',
+      timestamp: 1000
+    }
+    const failureRec: ErrorRecord = {
+      id: 'mem-fail-1',
+      type: 'error',
+      scope: 'project',
+      project: 'repo:work',
+      errorText: 'SQLITE_BUSY: database is locked during cargo test --package widget-core',
+      errorType: 'SQLITE_BUSY',
+      cause: 'Concurrent cargo test lock contention',
+      resolution: 'Set WIDGET_SQLITE_LOCK=1 before running cargo test',
+      context: { project: 'repo:work', file: 'src/db.rs', tool: 'cargo' },
+      timestamp: 1000
+    }
+    seedBasis = 4
+    await adapters.store.insert(discoveryRec)
+    seedBasis = 5
+    await adapters.store.insert(failureRec)
+
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    // 1. Turn 1 Anthropic prompt -> injects mem-disc-1 without adding extra blocks or changing cache_control
+    const ccTurn1 = {
+      model: 'claude-sonnet-4-5',
+      stream: true,
+      tools: [{ name: 'Bash', description: 'Run shell command', input_schema: { type: 'object' } }],
+      system: [
+        {
+          type: 'text',
+          text: 'System prompt\n<env>\nPrimary working directory: /srv/code/work\n</env>',
+          cache_control: { type: 'ephemeral' }
+        }
+      ],
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'How should we configure SQLite concurrency in work repo?'
+            }
+          ]
+        }
+      ]
+    }
+    const prep1 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_flow',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' },
+      sessionId: 'sess-cc-1',
+      body: JSON.stringify(ccTurn1)
+    })
+    expect(prep1.status).toBe(200)
+    expect(prep1.modified).toBe(true)
+    expect(prep1.kind).toBe('prompt')
+    expect(prep1.injectedIds).toContain('mem-disc-1')
+    expect(prep1.snapshotId).toBeTruthy()
+    const parsedPrep1 = JSON.parse(prep1.body!) as typeof ccTurn1
+    expect(parsedPrep1.system).toEqual(ccTurn1.system)
+    expect(parsedPrep1.messages[0]!.content.length).toBe(1)
+    expect(parsedPrep1.messages[0]!.content[0]!.text).toContain('<prior-knowledge>')
+
+    // 2. Turn 2 Anthropic failed Bash -> <50ms, 0 LLM calls, injects mem-fail-1, writes suppression
+    const llmBeforeFail = llmCallCount
+    const ccTurn2Fail = {
+      model: 'claude-sonnet-4-5',
+      stream: true,
+      tools: ccTurn1.tools,
+      system: ccTurn1.system,
+      messages: [
+        ccTurn1.messages[0],
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'cargo test --package widget-core' } }]
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'toolu_1',
+              is_error: true,
+              content: 'SQLITE_BUSY: database is locked during cargo test --package widget-core'
+            }
+          ]
+        }
+      ]
+    }
+    const t0 = performance.now()
+    const failData = await postRawPrepare(baseUrl, {
+      namespace: 'ns_flow',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' },
+      sessionId: 'sess-cc-1',
+      body: JSON.stringify(ccTurn2Fail)
+    })
+    const failElapsed = performance.now() - t0
+    expect(failData.status).toBe(200)
+    expect(failElapsed).toBeLessThan(100)
+    expect(llmCallCount).toBe(llmBeforeFail)
+    expect(failData.modified).toBe(true)
+    expect(failData.kind).toBe('failure')
+    expect(failData.injectedIds).toEqual(['mem-fail-1'])
+    const parsedFail = JSON.parse(failData.body!) as typeof ccTurn2Fail
+    // Historical turn 0 deterministically replayed!
+    expect((parsedFail.messages[0] as { content: Array<{ text: string }> }).content[0]!.text).toBe(
+      parsedPrep1.messages[0]!.content[0]!.text
+    )
+    // Turn 2 tool_result contains <known-failure-matches>
+    expect(String((parsedFail.messages[2] as { content: Array<{ content: string }> }).content[0]!.content)).toContain(
+      'WIDGET_SQLITE_LOCK=1'
+    )
+
+    // Turn 3 identical failed Bash with new toolu_2 is suppressed via recently_injected_ids_json
+    const ccTurn3RepeatFail = {
+      model: 'claude-sonnet-4-5',
+      stream: true,
+      tools: ccTurn1.tools,
+      system: ccTurn1.system,
+      messages: [
+        ...ccTurn2Fail.messages,
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu_2', name: 'Bash', input: { command: 'cargo test --package widget-core' } }]
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'toolu_2',
+              is_error: true,
+              content: 'SQLITE_BUSY: database is locked during cargo test --package widget-core'
+            }
+          ]
+        }
+      ]
+    }
+    const failRepeatData = await postRawPrepare(baseUrl, {
+      namespace: 'ns_flow',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' },
+      sessionId: 'sess-cc-1',
+      body: JSON.stringify(ccTurn3RepeatFail)
+    })
+    expect(failRepeatData.injectedCount).toBe(0)
+    expect(failRepeatData.injectedIds).toEqual([])
+
+    // 3. Observe returns 202 fast (<500ms) even when LLM is slow
+    llmDelayMs = 400
+    const obsStart = performance.now()
+    const obsRes = await fetch(`${baseUrl}/v1/memory/observe`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_flow'
+      },
+      body: JSON.stringify({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cc-1',
+        userId: 101,
+        requestBody: JSON.stringify(ccTurn1),
+        assistantText:
+          'Configured WAL mode and verified KestrelCompactionFlushToken with PRAGMA busy_timeout = 5000, PRAGMA synchronous = NORMAL, and clean transaction isolation across concurrent sidecar requests so compaction flush extracts this technical discovery reliably across multi-turn sessions without missing context or violating token threshold checks across extraction boundaries in production.',
+        usage: { input_tokens: 150, output_tokens: 40 }
+      })
+    })
+    expect(obsRes.status).toBe(202)
+    expect(performance.now() - obsStart).toBeLessThan(500)
+    expect(await obsRes.json()).toEqual({ ok: true, queued: true })
+
+    // Wait briefly for observer worker to record the delta, then trigger compaction
+    llmDelayMs = 0
+    await new Promise(resolve => setTimeout(resolve, 60))
+
+    const compData = await postRawPrepare(baseUrl, {
+      namespace: 'ns_flow',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      mode: 'compaction',
+      headers: {
+        'x-app': 'cli',
+        'user-agent': 'claude-cli/2.1.330',
+        'x-cc-compaction-request': 'true'
+      },
+      sessionId: 'sess-cc-1',
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        messages: [{ role: 'user', content: 'Summarize conversation' }]
+      })
+    })
+    expect(compData.status).toBe(204)
+    expect(compData.kind).toBe('compaction')
+    expect(compData.res.headers.get('x-memory-compacted')).toBeNull()
+    expect(compData.snapshotId).toBeUndefined()
+
+    // Allow async compaction flush to finish extraction
+    let listAfterJson: { total: number } = { total: 0 }
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const listAfterComp = await fetch(`${baseUrl}/v1/memory/me/records?q=KestrelCompactionFlushToken`, {
+        headers: {
+          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+          'X-Memory-Namespace': 'ns_flow'
+        }
+      })
+      expect(listAfterComp.status).toBe(200)
+      listAfterJson = (await listAfterComp.json()) as { total: number }
+      if (listAfterJson.total === 1) break
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    expect(listAfterJson.total).toBe(1)
+
+    // 4. Codex /codex/responses prepare & replay
+    seedBasis = 4
+    await adapters.store.insert({
+      id: 'mem-disc-2',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:work',
+      what: 'Configure busy_timeout = 5000 for SQLite WAL writers',
+      where: 'src/db.ts',
+      evidence: 'Prevents SQLITE_BUSY under write bursts',
+      confidence: 'verified',
+      timestamp: 2000
+    })
+
+    const cxTurn1 = {
+      model: 'gpt-5-codex',
+      store: false,
+      instructions: 'Codex base instructions',
+      prompt_cache_key: 'sess-cx-1',
+      input: [
+        {
+          type: 'message',
+          role: 'user',
+          content: [
+            {
+              type: 'input_text',
+              text: '<environment_context><cwd>/srv/code/work</cwd></environment_context>\nCheck SQLite WAL mode in work repo'
+            }
+          ]
+        }
+      ]
+    }
+    const cxPrep = await postRawPrepare(baseUrl, {
+      namespace: 'ns_flow',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: { 'x-codex-turn-metadata': JSON.stringify({ request_kind: 'turn', agent_name: '/root' }) },
+      sessionId: 'sess-cx-1',
+      body: JSON.stringify(cxTurn1)
+    })
+    expect(cxPrep.status).toBe(200)
+    expect(cxPrep.modified).toBe(true)
+    expect(cxPrep.kind).toBe('prompt')
+    const parsedCx = JSON.parse(cxPrep.body!) as typeof cxTurn1
+    expect(parsedCx.prompt_cache_key).toBe('sess-cx-1')
+    expect(parsedCx.instructions).toBe('Codex base instructions')
+    expect(parsedCx.input[0]!.content.length).toBe(1)
+    expect(parsedCx.input[0]!.content[0]!.text).toContain('<prior-knowledge>')
+
+    // 4b. Codex previous_response_id delta mode inherits session project from Turn 1
+    const cxTurn2Delta = {
+      model: 'gpt-5-codex',
+      previous_response_id: 'resp_prev_1',
+      prompt_cache_key: 'sess-cx-1',
+      input: [
+        {
+          type: 'message',
+          role: 'user',
+          content: [
+            {
+              type: 'input_text',
+              text: 'What busy_timeout setting should we configure for SQLite WAL writers?'
+            }
+          ]
+        }
+      ]
+    }
+    const cxDelta = await postRawPrepare(baseUrl, {
+      namespace: 'ns_flow',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: { 'x-codex-turn-metadata': JSON.stringify({ request_kind: 'turn', agent_name: '/root' }) },
+      sessionId: 'sess-cx-1',
+      body: JSON.stringify(cxTurn2Delta)
+    })
+    expect(cxDelta.status).toBe(200)
+    expect(cxDelta.kind).toBe('prompt')
+    expect(cxDelta.modified).toBe(true)
+    expect(cxDelta.injectedIds.length).toBe(1)
+    expect(cxDelta.injectedIds).not.toEqual(cxPrep.injectedIds)
+
+    // Verify dbPool eviction invalidates vectorCache
+    expect(server.vectorCache.isLoaded('ns_flow')).toBe(true)
+    server.dbPool.evictIdle(undefined, Date.now() + 999_999_999)
+    expect(server.vectorCache.isLoaded('ns_flow')).toBe(false)
+  })
+
+  it('x-claude-code-context-compacted bumps epoch once, retrieves/injects on main turn, and is observed by session-observer', async () => {
+    const tmpDir = makeTempDir()
+    const dbDir = path.join(tmpDir, 'data')
+    fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 })
+
+    const embedder = {
+      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+      async embed(texts: string[]) {
+        return texts.map(() => new Float32Array(unitBasis(7)))
+      }
+    }
+
+    let extractCallCount = 0
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        const toolName = req.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 15, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        if (toolName === 'rate_injected_memories') {
+          return {
+            toolUse: { name: 'rate_injected_memories', input: { helpfulIds: [] } },
+            usage: { inputTokens: 10, outputTokens: 3, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        if (toolName === 'emit_records') {
+          extractCallCount += 1
+          return {
+            toolUse: {
+              name: 'emit_records',
+              input: {
+                records: extractCallCount === 1
+                  ? [
+                      {
+                        type: 'discovery',
+                        scope: 'project',
+                        what: 'PreCompactFlushFact extracted on post-compaction boundary',
+                        where: 'src/session.ts',
+                        evidence: 'observed',
+                        confidence: 'verified',
+                        sourceExcerpt: 'PreCompactFlushFact extracted'
+                      }
+                    ]
+                  : []
+              }
+            },
+            usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          toolUse: { name: 'emit_reconciliation_decision', input: { action: 'ADD' } },
+          usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dbDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-server-test',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm,
+      fetchFn: async () =>
+        Response.json({
+          data: [{ index: 0, embedding: unitBasis(7) }]
+        })
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_post_compact',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder
+    })
+    await adapters.store.insert({
+      id: 'mem-post-compact-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:work',
+      what: 'PostCompactTargetFact must re-inject immediately after compaction',
+      where: 'src/compaction.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    const sessionId = 'sess-post-compact-1'
+    const makeCcBody = (messages: unknown[]) =>
+      JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/code/work\n</env>' }],
+        metadata: { user_id: JSON.stringify({ session_id: sessionId }) },
+        messages
+      })
+
+    // Turn 1: injects mem-post-compact-1 (epoch 0) and is observed
+    const t1Body = makeCcBody([{ role: 'user', content: [{ type: 'text', text: 'Check compaction handling' }] }])
+    const t1Json = await postRawPrepare(baseUrl, {
+      namespace: 'ns_post_compact',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' },
+      sessionId,
+      body: t1Body
+    })
+    expect(t1Json.status).toBe(200)
+    expect(t1Json.modified).toBe(true)
+    expect(t1Json.kind).toBe('prompt')
+    expect(t1Json.injectedIds).toEqual(['mem-post-compact-1'])
+
+    await fetch(`${baseUrl}/v1/memory/observe`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_post_compact'
+      },
+      body: JSON.stringify({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId,
+        requestBody: t1Body,
+        assistantText:
+          'Turn 1 complete with PreCompactFlushFact documenting how x-claude-code-context-compacted bumps compaction_epoch exactly once, resets suppression windows for post-compaction re-injection, and flushes buffered Turn 1 conversation events through the asynchronous session observer pipeline reliably without losing technical context across compaction boundaries in multi-turn conversations.'
+      })
+    })
+    for (let i = 0; i < 30 && server.observer.pendingCount() > 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(extractCallCount).toBe(0)
+
+    // Turn 2: post-compaction main turn with x-claude-code-context-compacted (omits Turn 1 anchor!)
+    const t2Body = makeCcBody([
+      { role: 'user', content: [{ type: 'text', text: 'Continue debugging PostCompactTargetFact after compact' }] }
+    ])
+    const t2Json = await postRawPrepare(baseUrl, {
+      namespace: 'ns_post_compact',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: {
+        'x-app': 'cli',
+        'user-agent': 'claude-cli/2.1.330',
+        'x-claude-code-context-compacted': 'manual'
+      },
+      sessionId,
+      body: t2Body
+    })
+    expect(t2Json.status).toBe(200)
+    expect(t2Json.modified).toBe(true)
+    expect(t2Json.kind).toBe('prompt')
+    expect(t2Json.injectedIds).toEqual(['mem-post-compact-1'])
+    expect(t2Json.body).toContain('<prior-knowledge>')
+    expect(t2Json.body).toContain('PostCompactTargetFact')
+
+    // Verify epoch bumped ONCE (0 -> 1), not twice despite Turn 1 anchor missing
+    const db = server.dbPool.getDb('ns_post_compact')
+    const sessionRow = db
+      .query<{ compaction_epoch: number }, [string]>(
+        'SELECT compaction_epoch FROM active_sessions WHERE session_id = ?'
+      )
+      .get(sessionId)
+    expect(sessionRow?.compaction_epoch).toBe(1)
+
+    // Observe Turn 2 with x-claude-code-context-compacted -> flushes Turn 1 AND records Turn 2 events
+    await fetch(`${baseUrl}/v1/memory/observe`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_post_compact'
+      },
+      body: JSON.stringify({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        headers: {
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.330',
+          'x-claude-code-context-compacted': 'manual'
+        },
+        sessionId,
+        requestBody: t2Body,
+        assistantText: 'Post-compaction turn observed cleanly.'
+      })
+    })
+    // Wait for async observer queue to process Turn 2 (flush Turn 1 + capture Turn 2)
+    for (let i = 0; i < 40 && (server.observer.pendingCount() > 0 || extractCallCount < 1); i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(extractCallCount).toBe(1)
+
+    const updatedRow = db
+      .query<{ events_json: string; last_extracted_event_idx: number }, [string]>(
+        'SELECT events_json, last_extracted_event_idx FROM active_sessions WHERE session_id = ?'
+      )
+      .get(sessionId)
+    expect(updatedRow?.events_json).toContain('Continue debugging PostCompactTargetFact after compact')
+    expect(updatedRow?.events_json).toContain('Post-compaction turn observed cleanly.')
+    expect(updatedRow?.last_extracted_event_idx).toBeGreaterThan(0)
+  })
+
+  it('re-injects distinct memory on duplicate prompt turns after SERVER_CONTEXT_PREAMBLE replay for both /v1/messages and /codex/responses (store: false)', async () => {
+    const tmpDir = makeTempDir()
+    const dbDir = path.join(tmpDir, 'data')
+    fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 })
+
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        const toolName = req.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          text: 'ok',
+          usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dbDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-server-test',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm,
+      fetchFn: async (_url, init) => {
+        const bodyStr = String(init?.body ?? '')
+        const basisIdx = bodyStr.includes('cargo') ? 9 : 8
+        return Response.json({
+          data: [{ index: 0, embedding: unitBasis(basisIdx) }]
+        })
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    let seedBasis = 8
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_dup_preamble',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(seedBasis)))
+        }
+      }
+    })
+
+    // Seed Anthropic pair (basis 8): warning Memory A (<known-pitfalls>) + discovery Memory B (<prior-knowledge>)
+    seedBasis = 8
+    const ccMemA: WarningRecord = {
+      id: 'mem-dup-cc-a',
+      type: 'warning',
+      scope: 'project',
+      project: 'repo:work',
+      avoid: 'Never disable synchronous WAL mode in sqlite',
+      reason: 'Causes corruption on crash',
+      useInstead: 'Keep PRAGMA synchronous = NORMAL with WAL',
+      severity: 'warning',
+      usageCount: 3,
+      successCount: 3,
+      timestamp: 2000
+    }
+    const ccMemB: DiscoveryRecord = {
+      id: 'mem-dup-cc-b',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:work',
+      what: 'Configure sqlite busy_timeout=5000 for concurrent readers',
+      where: 'src/db.ts',
+      evidence: 'Verified under multi-reader load',
+      confidence: 'verified',
+      timestamp: 1000
+    }
+    await adapters.store.insert(ccMemA)
+    await adapters.store.insert(ccMemB)
+
+    // Seed Codex pair (basis 9): warning Memory A (<known-pitfalls>) + discovery Memory B (<prior-knowledge>)
+    seedBasis = 9
+    const cxMemA: WarningRecord = {
+      id: 'mem-dup-cx-a',
+      type: 'warning',
+      scope: 'project',
+      project: 'repo:work',
+      avoid: 'Never run cargo clean inside shared target cache',
+      reason: 'Drops cached artifacts for parallel builds',
+      useInstead: 'Use cargo check --package instead',
+      severity: 'caution',
+      usageCount: 3,
+      successCount: 3,
+      timestamp: 2000
+    }
+    const cxMemB: DiscoveryRecord = {
+      id: 'mem-dup-cx-b',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:work',
+      what: 'Use cargo check --workspace for fast type verification',
+      where: 'Cargo.toml',
+      evidence: 'Runs 4x faster than full build',
+      confidence: 'verified',
+      timestamp: 1000
+    }
+    await adapters.store.insert(cxMemA)
+    await adapters.store.insert(cxMemB)
+
+    // 1. Anthropic /v1/messages multi-turn duplicate prompt
+    const ccHeaders = { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' }
+    const makeCcBody = (messages: unknown[]) =>
+      JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/code/work\n</env>' }],
+        metadata: { user_id: JSON.stringify({ session_id: 'sess-dup-cc' }) },
+        messages
+      })
+
+    const ccTurn0 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_dup_preamble',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: ccHeaders,
+      sessionId: 'sess-dup-cc',
+      body: makeCcBody([{ role: 'user', content: [{ type: 'text', text: 'Check sqlite configuration' }] }])
+    })
+    expect(ccTurn0.status).toBe(200)
+    expect(ccTurn0.modified).toBe(true)
+    expect(ccTurn0.kind).toBe('prompt')
+    expect(ccTurn0.injectedCount).toBe(1)
+    expect(ccTurn0.injectedIds).toEqual(['mem-dup-cc-a'])
+    const ccParsed0 = JSON.parse(ccTurn0.body!) as { messages: Array<{ content: Array<{ text: string }> }> }
+    expect(ccParsed0.messages[0]!.content).toHaveLength(1)
+    const ccTurn0ExpectedText = ccParsed0.messages[0]!.content[0]!.text
+    expect(ccTurn0ExpectedText).toContain(SERVER_CONTEXT_PREAMBLE)
+    expect(ccTurn0ExpectedText).toContain('<known-pitfalls>')
+    expect(ccTurn0ExpectedText).toContain('Never disable synchronous WAL mode in sqlite')
+
+    // Turn 1 sends the exact same prompt text again
+    const ccTurn1 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_dup_preamble',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: ccHeaders,
+      sessionId: 'sess-dup-cc',
+      body: makeCcBody([
+        { role: 'user', content: [{ type: 'text', text: 'Check sqlite configuration' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Checked WAL settings.' }] },
+        { role: 'user', content: [{ type: 'text', text: 'Check sqlite configuration' }] }
+      ])
+    })
+    expect(ccTurn1.status).toBe(200)
+    expect(ccTurn1.modified).toBe(true)
+    expect(ccTurn1.kind).toBe('prompt')
+    expect(ccTurn1.injectedCount).toBeGreaterThan(0)
+    expect(ccTurn1.injectedIds).toEqual(['mem-dup-cc-b'])
+    const ccParsed1 = JSON.parse(ccTurn1.body!) as { messages: Array<{ content: Array<{ text: string }> }> }
+    // Turn 0 replayed history stays byte-identical to Turn 0 + Memory A
+    expect(ccParsed1.messages[0]!.content[0]!.text).toBe(ccTurn0ExpectedText)
+    // Duplicate prompt Turn 1 gets Memory B
+    expect(ccParsed1.messages[2]!.content).toHaveLength(1)
+    const ccTurn1ExpectedText = ccParsed1.messages[2]!.content[0]!.text
+    expect(ccTurn1ExpectedText).toContain(SERVER_CONTEXT_PREAMBLE)
+    expect(ccTurn1ExpectedText).toContain('<prior-knowledge>')
+    expect(ccTurn1ExpectedText).toContain('Configure sqlite busy_timeout=5000')
+    expect(ccTurn1ExpectedText).not.toContain('Never disable synchronous WAL mode in sqlite')
+
+    // Turn 2 replay verifies both Turn 0 and Turn 1 replay byte-identically
+    const ccTurn2 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_dup_preamble',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: ccHeaders,
+      sessionId: 'sess-dup-cc',
+      body: makeCcBody([
+        { role: 'user', content: [{ type: 'text', text: 'Check sqlite configuration' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Checked WAL settings.' }] },
+        { role: 'user', content: [{ type: 'text', text: 'Check sqlite configuration' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Set busy_timeout=5000.' }] }
+      ])
+    })
+    expect(ccTurn2.status).toBe(200)
+    expect(ccTurn2.modified).toBe(true)
+    expect(ccTurn2.kind).toBe('replay')
+    const ccParsed2 = JSON.parse(ccTurn2.body!) as { messages: Array<{ content: Array<{ text: string }> }> }
+    expect(ccParsed2.messages[0]!.content[0]!.text).toBe(ccTurn0ExpectedText)
+    expect(ccParsed2.messages[2]!.content[0]!.text).toBe(ccTurn1ExpectedText)
+
+    // 2. Codex /codex/responses (store: false) multi-turn duplicate prompt
+    const cxHeaders = { 'x-codex-turn-metadata': JSON.stringify({ request_kind: 'turn', agent_name: '/root' }) }
+    const makeCxBody = (input: unknown[]) =>
+      JSON.stringify({
+        model: 'gpt-5-codex',
+        store: false,
+        instructions: 'Codex base instructions',
+        prompt_cache_key: 'sess-dup-cx',
+        input
+      })
+
+    const cxTurn0 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_dup_preamble',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: cxHeaders,
+      sessionId: 'sess-dup-cx',
+      body: makeCxBody([
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context><cwd>/srv/code/work</cwd></environment_context>' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Check cargo workspace workflow' }] }
+      ])
+    })
+    expect(cxTurn0.status).toBe(200)
+    expect(cxTurn0.modified).toBe(true)
+    expect(cxTurn0.kind).toBe('prompt')
+    expect(cxTurn0.injectedCount).toBe(1)
+    expect(cxTurn0.injectedIds).toEqual(['mem-dup-cx-a'])
+    const cxParsed0 = JSON.parse(cxTurn0.body!) as { input: Array<{ content: Array<{ text: string }> }> }
+    expect(cxParsed0.input[1]!.content).toHaveLength(1)
+    const cxTurn0ExpectedText = cxParsed0.input[1]!.content[0]!.text
+    expect(cxTurn0ExpectedText).toContain(SERVER_CONTEXT_PREAMBLE)
+    expect(cxTurn0ExpectedText).toContain('<known-pitfalls>')
+    expect(cxTurn0ExpectedText).toContain('Never run cargo clean inside shared target cache')
+
+    // Turn 1 sends the exact same prompt text again
+    const cxTurn1 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_dup_preamble',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: cxHeaders,
+      sessionId: 'sess-dup-cx',
+      body: makeCxBody([
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context><cwd>/srv/code/work</cwd></environment_context>' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Check cargo workspace workflow' }] },
+        { type: 'agent_message', content: 'Checked cargo workflow.' },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Check cargo workspace workflow' }] }
+      ])
+    })
+    expect(cxTurn1.status).toBe(200)
+    expect(cxTurn1.modified).toBe(true)
+    expect(cxTurn1.kind).toBe('prompt')
+    expect(cxTurn1.injectedCount).toBeGreaterThan(0)
+    expect(cxTurn1.injectedIds).toEqual(['mem-dup-cx-b'])
+    const cxParsed1 = JSON.parse(cxTurn1.body!) as { input: Array<{ content: Array<{ text: string }> }> }
+    // Turn 0 replayed history stays byte-identical to Turn 0 + Memory A
+    expect(cxParsed1.input[1]!.content[0]!.text).toBe(cxTurn0ExpectedText)
+    // Duplicate prompt Turn 1 gets Memory B
+    expect(cxParsed1.input[3]!.content).toHaveLength(1)
+    const cxTurn1ExpectedText = cxParsed1.input[3]!.content[0]!.text
+    expect(cxTurn1ExpectedText).toContain(SERVER_CONTEXT_PREAMBLE)
+    expect(cxTurn1ExpectedText).toContain('<prior-knowledge>')
+    expect(cxTurn1ExpectedText).toContain('Use cargo check --workspace for fast type verification')
+    expect(cxTurn1ExpectedText).not.toContain('Never run cargo clean inside shared target cache')
+
+    // Turn 2 replay verifies both Turn 0 and Turn 1 replay byte-identically
+    const cxTurn2 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_dup_preamble',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: cxHeaders,
+      sessionId: 'sess-dup-cx',
+      body: makeCxBody([
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context><cwd>/srv/code/work</cwd></environment_context>' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Check cargo workspace workflow' }] },
+        { type: 'agent_message', content: 'Checked cargo workflow.' },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Check cargo workspace workflow' }] },
+        { type: 'agent_message', content: 'Ran cargo check --workspace.' }
+      ])
+    })
+    expect(cxTurn2.status).toBe(200)
+    expect(cxTurn2.modified).toBe(true)
+    expect(cxTurn2.kind).toBe('replay')
+    const cxParsed2 = JSON.parse(cxTurn2.body!) as { input: Array<{ content: Array<{ text: string }> }> }
+    expect(cxParsed2.input[1]!.content[0]!.text).toBe(cxTurn0ExpectedText)
+    expect(cxParsed2.input[3]!.content[0]!.text).toBe(cxTurn1ExpectedText)
+  })
+
+  it('re-injects distinct memories across Codex previous_response_id delta mode duplicate prompts, replays retries idempotently, and resets on compaction', async () => {
+    const tmpDir = makeTempDir()
+    const dbDir = path.join(tmpDir, 'data')
+    fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 })
+
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        const toolName = req.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          text: 'ok',
+          usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dbDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-server-test',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm,
+      fetchFn: async () =>
+        Response.json({
+          data: [{ index: 0, embedding: unitBasis(10) }]
+        })
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_codex_delta_dup',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(10)))
+        }
+      }
+    })
+
+    const memA: WarningRecord = {
+      id: 'mem-delta-a',
+      type: 'warning',
+      scope: 'project',
+      project: 'repo:work',
+      avoid: 'Never skip checkpoint flush before delta mode compaction',
+      reason: 'Drops unextracted session state',
+      useInstead: 'Trigger checkpoint flush via /codex/responses/compact',
+      severity: 'warning',
+      usageCount: 5,
+      successCount: 5,
+      timestamp: 3000
+    }
+    const memB: DiscoveryRecord = {
+      id: 'mem-delta-b',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:work',
+      what: 'Checkpoint delta workflow tracks previous_response_id per turn',
+      where: 'packages/proxy-server/src/turn-injector.ts',
+      evidence: 'Verified multi-turn delta replay',
+      confidence: 'verified',
+      usageCount: 2,
+      successCount: 2,
+      timestamp: 2000
+    }
+    const memC: DiscoveryRecord = {
+      id: 'mem-delta-c',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:work',
+      what: 'Delta mode compaction epoch resets occurrence tracking cleanly',
+      where: 'packages/proxy-server/src/db.ts',
+      evidence: 'Verified post-compaction re-injection',
+      confidence: 'verified',
+      usageCount: 0,
+      successCount: 0,
+      timestamp: 1000
+    }
+    await adapters.store.insert(memA)
+    await adapters.store.insert(memB)
+    await adapters.store.insert(memC)
+
+    const sessionId = 'sess-codex-delta-dup'
+    const dupPrompt = 'Check delta mode checkpoint workflow'
+    const cxHeaders = { 'x-codex-turn-metadata': JSON.stringify({ request_kind: 'turn', agent_name: '/root' }) }
+    const makeDeltaBody = (input: unknown[], previousResponseId?: string) =>
+      JSON.stringify({
+        model: 'gpt-5-codex',
+        store: true,
+        instructions: 'Codex base instructions',
+        prompt_cache_key: sessionId,
+        ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
+        input
+      })
+
+    // Turn 0 (store: true, no previous_response_id) -> injects Memory A
+    const t0Json = await postRawPrepare(baseUrl, {
+      namespace: 'ns_codex_delta_dup',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: cxHeaders,
+      sessionId,
+      body: makeDeltaBody([
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context><cwd>/srv/code/work</cwd></environment_context>' }] },
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: dupPrompt }] }
+      ])
+    })
+    expect(t0Json.status).toBe(200)
+    expect(t0Json.modified).toBe(true)
+    expect(t0Json.kind).toBe('prompt')
+    expect(t0Json.injectedCount).toBe(1)
+    expect(t0Json.injectedIds).toEqual(['mem-delta-a'])
+    expect(t0Json.body).toContain('Never skip checkpoint flush before delta mode compaction')
+
+    // Turn 1 (store: true, previous_response_id: "resp_delta_turn_0", identical prompt) -> injects Memory B
+    const t1Body = makeDeltaBody(
+      [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: dupPrompt }] }],
+      'resp_delta_turn_0'
+    )
+    const t1Json = await postRawPrepare(baseUrl, {
+      namespace: 'ns_codex_delta_dup',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: cxHeaders,
+      sessionId,
+      body: t1Body
+    })
+    expect(t1Json.status).toBe(200)
+    expect(t1Json.modified).toBe(true)
+    expect(t1Json.kind).toBe('prompt')
+    expect(t1Json.injectedCount).toBe(1)
+    expect(t1Json.injectedIds).toEqual(['mem-delta-b'])
+    expect(t1Json.body).toContain('Checkpoint delta workflow tracks previous_response_id per turn')
+    expect(t1Json.body).not.toContain('Never skip checkpoint flush before delta mode compaction')
+
+    // Turn 1 Retry (store: true, previous_response_id: "resp_delta_turn_0", identical prompt) -> idempotent replay of Memory B
+    const t1RetryJson = await postRawPrepare(baseUrl, {
+      namespace: 'ns_codex_delta_dup',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: cxHeaders,
+      sessionId,
+      body: t1Body
+    })
+    expect(t1RetryJson.status).toBe(200)
+    expect(t1RetryJson.modified).toBe(true)
+    expect(t1RetryJson.kind).toBe('replay')
+    expect(t1RetryJson.injectedCount).toBe(0)
+    expect(t1RetryJson.injectedIds).toEqual([])
+    expect(t1RetryJson.body).toBe(t1Json.body)
+
+    // Turn 2 (store: true, previous_response_id: "resp_delta_turn_1", third identical prompt) -> injects Memory C
+    const t2Json = await postRawPrepare(baseUrl, {
+      namespace: 'ns_codex_delta_dup',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: cxHeaders,
+      sessionId,
+      body: makeDeltaBody(
+        [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: dupPrompt }] }],
+        'resp_delta_turn_1'
+      )
+    })
+    expect(t2Json.status).toBe(200)
+    expect(t2Json.modified).toBe(true)
+    expect(t2Json.kind).toBe('prompt')
+    expect(t2Json.injectedCount).toBe(1)
+    expect(t2Json.injectedIds).toEqual(['mem-delta-c'])
+    expect(t2Json.body).toContain('Delta mode compaction epoch resets occurrence tracking cleanly')
+    expect(t2Json.body).not.toContain('Checkpoint delta workflow tracks previous_response_id per turn')
+
+    // Compaction prepare replays without premature bump; upstream 2xx /observe (isCompaction: true) bumps epoch!
+    const compactJson = await postRawPrepare(baseUrl, {
+      namespace: 'ns_codex_delta_dup',
+      provider: 'openai',
+      path: '/codex/responses/compact',
+      mode: 'compaction',
+      headers: { 'x-codex-turn-metadata': JSON.stringify({ request_kind: 'compact', agent_name: '/root' }) },
+      sessionId,
+      body: makeDeltaBody([])
+    })
+    expect(compactJson.status).toBe(204)
+    expect(compactJson.kind).toBe('compaction')
+    expect(compactJson.snapshotId).toBeUndefined()
+
+    const compactObs = await fetch(`${baseUrl}/v1/memory/observe`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_codex_delta_dup'
+      },
+      body: JSON.stringify({
+        provider: 'openai',
+        path: '/codex/responses/compact',
+        sessionId,
+        isCompaction: true
+      })
+    })
+    expect(compactObs.status).toBe(202)
+    for (let i = 0; i < 40 && server.observer.pendingCount() > 0; i += 1) {
+      await Bun.sleep(5)
+    }
+
+    const t3Json = await postRawPrepare(baseUrl, {
+      namespace: 'ns_codex_delta_dup',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: cxHeaders,
+      sessionId,
+      body: makeDeltaBody(
+        [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: dupPrompt }] }],
+        'resp_delta_turn_compact'
+      )
+    })
+    expect(t3Json.status).toBe(200)
+    expect(t3Json.modified).toBe(true)
+    expect(t3Json.kind).toBe('prompt')
+    expect(t3Json.injectedCount).toBe(1)
+    expect(t3Json.injectedIds).toEqual(['mem-delta-a'])
+    expect(t3Json.body).toContain('Never skip checkpoint flush before delta mode compaction')
+
+    const db = server.dbPool.getDb('ns_codex_delta_dup')
+    const siRows = db
+      .query<{ occurrence_idx: number; compaction_epoch: number; previous_response_id: string | null }, [string]>(
+        `SELECT occurrence_idx, compaction_epoch, previous_response_id
+         FROM session_injections
+         WHERE session_id = ?
+         ORDER BY compaction_epoch ASC, occurrence_idx ASC`
+      )
+      .all(sessionId)
+    expect(siRows).toEqual([
+      { occurrence_idx: 0, compaction_epoch: 0, previous_response_id: null },
+      { occurrence_idx: 1, compaction_epoch: 0, previous_response_id: 'resp_delta_turn_0' },
+      { occurrence_idx: 2, compaction_epoch: 0, previous_response_id: 'resp_delta_turn_1' },
+      { occurrence_idx: 0, compaction_epoch: 1, previous_response_id: 'resp_delta_turn_compact' }
+    ])
+  })
+
+  it('isolates concurrent anthropic and openai sessions sharing an identical sessionId across HTTP /prepare and /observe (1D-Deep-Collision)', async () => {
+    const tmpDir = makeTempDir()
+    const dbDir = path.join(tmpDir, 'data')
+    fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 })
+
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        const toolName = req.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dbDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-server-test',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm,
+      fetchFn: async () =>
+        Response.json({
+          data: [{ index: 0, embedding: unitBasis(12) }]
+        })
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_http_collision',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(12)))
+        }
+      }
+    })
+    const memAnth: DiscoveryRecord = {
+      id: 'mem-collision-a1',
+      type: 'discovery',
+      what: 'Anthropic collision probe discovery: SQLite WAL composite PK isolates providers cleanly',
+      where: 'src/db.ts',
+      evidence: 'Verified under concurrent dual-provider collision test',
+      confidence: 'verified',
+      scope: 'project',
+      project: 'repo:collision-app',
+      timestamp: Date.now(),
+      retrievalCount: 0,
+      usageCount: 0,
+      lastUsed: 0
+    }
+    await adapters.store.insert(memAnth)
+
+    const sharedSessionId = 'collision-http-sess'
+    const ccHeaders = {
+      'x-app': 'cli',
+      'user-agent': 'claude-cli/2.1.330',
+      'x-claude-code-session-id': sharedSessionId,
+      'x-claude-code-request-class': 'main'
+    }
+    const cxHeaders = {
+      'x-codex-turn-metadata': JSON.stringify({ request_kind: 'user_turn', agent_name: '/root' }),
+      'session-id': sharedSessionId
+    }
+
+    // 1. Anthropic compacts to epoch 1, then Turn 1 (>512 progress bytes) injects mem-collision-a1
+    const makeAnthCollisionBody = (messages: unknown[]) =>
+      JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        max_tokens: 1024,
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        metadata: { user_id: JSON.stringify({ session_id: sharedSessionId }) },
+        system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/collision-app\n</env>' }],
+        messages
+      })
+
+    const compactPrep = await postRawPrepare(baseUrl, {
+      namespace: 'ns_http_collision',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      mode: 'compaction',
+      headers: { ...ccHeaders, 'x-claude-code-compaction': '1' },
+      sessionId: sharedSessionId,
+      body: makeAnthCollisionBody([{ role: 'user', content: 'compact' }])
+    })
+    expect(compactPrep.status).toBe(204)
+    expect(compactPrep.kind).toBe('compaction')
+
+    // Complete compaction via /observe isCompaction: true so Anthropic enters epoch 1
+    const anthCompactObs = await fetch(`${baseUrl}/v1/memory/observe`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_http_collision'
+      },
+      body: JSON.stringify({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: sharedSessionId,
+        isCompaction: true
+      })
+    })
+    expect(anthCompactObs.status).toBe(202)
+    for (let i = 0; i < 40 && server.observer.pendingCount() > 0; i += 1) {
+      await Bun.sleep(5)
+    }
+
+    const anthLargePrompt = `Verify SQLite WAL composite PK provider isolation in collision-app: ${'z'.repeat(650)}`
+    const anthT1Body = makeAnthCollisionBody([{ role: 'user', content: anthLargePrompt }])
+    const anthT1Json = await postRawPrepare(baseUrl, {
+      namespace: 'ns_http_collision',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: ccHeaders,
+      sessionId: sharedSessionId,
+      body: anthT1Body
+    })
+    expect(anthT1Json.status).toBe(200)
+    expect(anthT1Json.modified).toBe(true)
+    expect(anthT1Json.injectedIds).toEqual(['mem-collision-a1'])
+
+    // 2. Concurrent OpenAI Turn 1 with short prompt (<256 bytes) and identical sessionId must NOT trigger spurious progress_drop compaction
+    const openaiT1Json = await postRawPrepare(baseUrl, {
+      namespace: 'ns_http_collision',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: cxHeaders,
+      sessionId: sharedSessionId,
+      body: JSON.stringify({
+        model: 'gpt-5-codex',
+        store: false,
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'short codex hi' }] }]
+      })
+    })
+    expect(openaiT1Json.status).toBe(204)
+
+    // Observe OpenAI turn asynchronously
+    const obsOpenai = await fetch(`${baseUrl}/v1/memory/observe`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_http_collision'
+      },
+      body: JSON.stringify({
+        provider: 'openai',
+        path: '/codex/responses',
+        headers: cxHeaders,
+        sessionId: sharedSessionId,
+        requestBody: JSON.stringify({
+          input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'short codex hi' }] }]
+        }),
+        assistantText: 'Codex reply ok'
+      })
+    })
+    expect(obsOpenai.status).toBe(202)
+    for (let i = 0; i < 40 && server.observer.pendingCount() > 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+
+    // 3. Anthropic Turn 2 (clean client history) must stay at epoch 1 and byte-identically replay mem-collision-a1
+    const anthT1Parsed = JSON.parse(anthT1Json.body!) as {
+      messages: Array<Record<string, unknown>>
+    }
+    const anthT2Json = await postRawPrepare(baseUrl, {
+      namespace: 'ns_http_collision',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: ccHeaders,
+      sessionId: sharedSessionId,
+      body: makeAnthCollisionBody([
+        { role: 'user', content: anthLargePrompt },
+        { role: 'assistant', content: [{ type: 'text', text: 'Ack.' }] },
+        { role: 'user', content: 'ok' }
+      ])
+    })
+    expect(anthT2Json.status).toBe(200)
+    expect(anthT2Json.modified).toBe(true)
+    expect(anthT2Json.kind).toBe('prompt')
+    expect(anthT2Json.injectedCount).toBe(0)
+    expect(anthT2Json.injectedIds).toEqual([])
+    const anthT2Parsed = JSON.parse(anthT2Json.body!) as {
+      messages: Array<Record<string, unknown>>
+    }
+    expect(JSON.stringify(anthT2Parsed.messages[0])).toBe(JSON.stringify(anthT1Parsed.messages[0]))
+
+    const db = server.dbPool.getDb('ns_http_collision')
+    const activeRows = db
+      .query<{ provider: string; compaction_epoch: number }, [string]>(
+        'SELECT provider, compaction_epoch FROM active_sessions WHERE session_id = ? ORDER BY provider ASC'
+      )
+      .all(sharedSessionId)
+    expect(activeRows).toEqual([
+      { provider: 'anthropic', compaction_epoch: 1 },
+      { provider: 'openai', compaction_epoch: 0 }
+    ])
+  })
+
+  it('redacts standard base64 Bearer tokens, sk- keys, and header secrets in sanitizeErrorMessage and live handleServeError logs', async () => {
+    expect(
+      sanitizeErrorMessage(new Error('Upstream rejected Authorization: Bearer AbCdEf+GhIjKl/MnOp=='))
+    ).toBe('Upstream rejected Authorization: Bearer [REDACTED]')
+    expect(
+      sanitizeErrorMessage(new Error('Failed key sk-or-v1-AbCdEf+GhIjKl/MnOp== and x-api-key: sec+val/123=='))
+    ).toBe('Failed key sk-[REDACTED] and x-api-key: [REDACTED]')
+
+    const dir = makeTempDir()
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: path.join(dir, 'data'),
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET
+      }),
+      port: 0
+    }
+    const server = createSidecarServer(cfg, {
+      clock: {
+        now: () => {
+          throw new Error('Upstream rejected Authorization: Bearer AbCdEf+GhIjKl/MnOp==')
+        }
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+
+    const capturedLogs: string[] = []
+    const origError = console.error
+    console.error = (...args: unknown[]) => {
+      capturedLogs.push(args.map(a => String(a)).join(' '))
+    }
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/v1/memory/me/stats`, {
+        headers: {
+          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+          'X-Memory-Namespace': 'ns_redact_probe'
+        }
+      })
+      expect(res.status).toBe(500)
+      expect(await res.json()).toEqual({ error: { type: 'proxy_error', message: 'Internal server error' } })
+    } finally {
+      console.error = origError
+    }
+
+    const joined = capturedLogs.join('\n')
+    expect(joined).toContain('Bearer [REDACTED]')
+    expect(joined).not.toContain('AbCdEf')
+    expect(joined).not.toContain('GhIjKl')
+    expect(joined).not.toContain('MnOp==')
+  })
+
+  it('re-acquires live SQLite handle across await when NamespaceDbPool LRU eviction (maxOpenDbs: 1) closes handle during embed()', async () => {
+    const dir = makeTempDir()
+    const dataDir = path.join(dir, 'data')
+
+    let markNsAStarted!: () => void
+    const nsAEmbedStarted = new Promise<void>(resolveStarted => {
+      markNsAStarted = resolveStarted
+    })
+    let releaseNsAEmbed!: () => void
+    const nsAEmbedGate = new Promise<void>(resolve => {
+      releaseNsAEmbed = resolve
+    })
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dataDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        MEMORY_DB_MAX_OPEN: '1',
+        OPENROUTER_API_KEY: 'sk-or-server-test',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        const toolName = req.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          text: 'ok',
+          usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm,
+      fetchFn: async (_url, init) => {
+        const bodyStr = String(init?.body ?? '')
+        if (bodyStr.includes('LruTargetAlpha')) {
+          markNsAStarted()
+          await nsAEmbedGate
+          return Response.json({ data: [{ index: 0, embedding: unitBasis(14) }] })
+        }
+        return Response.json({ data: [{ index: 0, embedding: unitBasis(15) }] })
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    const seedEmbedder = (basis: number) => ({
+      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+      async embed(texts: string[]) {
+        return texts.map(() => new Float32Array(unitBasis(basis)))
+      }
+    })
+
+    const adaptersA = createNamespaceAdapters({
+      namespace: 'ns_lru_a',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: seedEmbedder(14)
+    })
+    await adaptersA.store.insert({
+      id: 'mem-lru-a',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:work',
+      what: 'LruTargetAlpha discovery survives maxOpenDbs eviction across await',
+      where: 'src/server.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    const adaptersB = createNamespaceAdapters({
+      namespace: 'ns_lru_b',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: seedEmbedder(15)
+    })
+    await adaptersB.store.insert({
+      id: 'mem-lru-b',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:work',
+      what: 'LruEvictorBeta discovery',
+      where: 'src/db.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    const makePrepReq = (namespace: string, sessionId: string, prompt: string) =>
+      postRawPrepare(baseUrl, {
+        namespace,
+        provider: 'anthropic',
+        path: '/v1/messages',
+        headers: { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' },
+        sessionId,
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-5',
+          stream: true,
+          tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+          system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/code/work\n</env>' }],
+          messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }]
+        })
+      })
+
+    // Start ns_lru_a and wait until it pauses inside embed()
+    const resAPromise = makePrepReq('ns_lru_a', 'sess-lru-a', 'Check LruTargetAlpha handling')
+    await nsAEmbedStarted
+    expect(server.dbPool.hasOpenDb('ns_lru_a')).toBe(true)
+
+    // Concurrent request on ns_lru_b with maxOpenDbs: 1 evicts & closes ns_lru_a's SQLite handle
+    const resB = await makePrepReq('ns_lru_b', 'sess-lru-b', 'Check LruEvictorBeta handling')
+    expect(resB.status).toBe(200)
+    expect(server.dbPool.hasOpenDb('ns_lru_a')).toBe(false)
+
+    // Release ns_lru_a's embed() -> must re-acquire a fresh DB handle and return 200 (never 500)
+    releaseNsAEmbed()
+    const bodyA = await resAPromise
+    expect(bodyA.status).toBe(200)
+    expect(bodyA.modified).toBe(true)
+    expect(bodyA.kind).toBe('prompt')
+    expect(bodyA.injectedIds).toEqual(['mem-lru-a'])
+
+    const injCount = server.dbPool
+      .getDb('ns_lru_a')
+      .query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM session_injections WHERE session_id = ?')
+      .get('sess-lru-a')
+    expect(injCount?.c).toBe(1)
+  })
+
+  it('re-acquires live SQLite handle across await when idleTimer (dbIdleTtlMs) evicts handle during embed()', async () => {
+    const dir = makeTempDir()
+    const dataDir = path.join(dir, 'data')
+
+    let markStarted!: () => void
+    const embedStarted = new Promise<void>(resolve => {
+      markStarted = resolve
+    })
+    let releaseEmbed!: () => void
+    const embedGate = new Promise<void>(resolve => {
+      releaseEmbed = resolve
+    })
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dataDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        MEMORY_DB_IDLE_TTL_MS: '30',
+        OPENROUTER_API_KEY: 'sk-or-server-test',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        const toolName = req.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          text: 'ok',
+          usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm,
+      fetchFn: async () => {
+        markStarted()
+        await embedGate
+        return Response.json({ data: [{ index: 0, embedding: unitBasis(16) }] })
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_idle_ttl',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(16)))
+        }
+      }
+    })
+    await adapters.store.insert({
+      id: 'mem-idle-a',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:work',
+      what: 'IdleTtlTarget discovery survives idleTimer eviction across await',
+      where: 'src/server.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    const resPromise = postRawPrepare(baseUrl, {
+      namespace: 'ns_idle_ttl',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' },
+      sessionId: 'sess-idle-ttl',
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/code/work\n</env>' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Check IdleTtlTarget handling' }] }]
+      })
+    })
+
+    await embedStarted
+    // Wait until idleTimer actually sweeps and evicts ns_idle_ttl's SQLite handle
+    for (let i = 0; i < 40 && server.dbPool.hasOpenDb('ns_idle_ttl'); i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    expect(server.dbPool.hasOpenDb('ns_idle_ttl')).toBe(false)
+
+    releaseEmbed()
+    const body = await resPromise
+    expect(body.status).toBe(200)
+    expect(body.modified).toBe(true)
+    expect(body.kind).toBe('prompt')
+    expect(body.injectedIds).toEqual(['mem-idle-a'])
+
+    const injCount = server.dbPool
+      .getDb('ns_idle_ttl')
+      .query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM session_injections WHERE session_id = ?')
+      .get('sess-idle-ttl')
+    expect(injCount?.c).toBe(1)
+  })
+
+  it('supports Contract A raw wire format (200 modified raw JSON, 204 unmodified, empty sessionId fallback, X-Memory-Timeout-Ms) and Contract C DELETE /v1/memory/mcp', async () => {
+    const dir = makeTempDir()
+    const dataDir = path.join(dir, 'data')
+
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        const toolName = req.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          text: 'ok',
+          usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dataDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-server-raw',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm,
+      fetchFn: async () =>
+        Response.json({
+          data: [{ index: 0, embedding: unitBasis(21) }]
+        })
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_raw_wire',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(21)))
+        }
+      }
+    })
+    await adapters.store.insert({
+      id: 'mem-raw-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:rawapp',
+      what: 'RawWireTargetFact uses lossless JSON without envelope double-encoding',
+      where: 'packages/proxy-server/src/server.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    // 1. Raw wire modified prompt with empty X-Memory-Session-Id -> resolves wire session from x-claude-code-session-id
+    const rawUpstreamBody = JSON.stringify({
+      model: 'claude-sonnet-4-5',
+      stream: true,
+      tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+      system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/rawapp\n</env>' }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'How does RawWireTargetFact work in rawapp?' }] }]
+    })
+    const rawModRes = await fetch(`${baseUrl}/v1/memory/prepare`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_raw_wire',
+        'X-Memory-Wire-Format': 'raw',
+        'X-Memory-Provider': 'anthropic',
+        'X-Memory-Path': '/v1/messages',
+        'X-Memory-Session-Id': '',
+        'X-Memory-Request-Start-Ms': String(Date.now()),
+        'X-Memory-Retrieval-Budget-Ms': '3000',
+        'X-Memory-Has-OpenRouter-Key': '0',
+        'X-Memory-Headers': JSON.stringify({
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.330',
+          'x-claude-code-session-id': 'sess-wire-from-header'
+        })
+      },
+      body: rawUpstreamBody
+    })
+    expect(rawModRes.status).toBe(200)
+    expect(rawModRes.headers.get('x-memory-wire-format')).toBe('raw')
+    expect(rawModRes.headers.get('x-memory-modified')).toBe('1')
+    expect(rawModRes.headers.get('x-memory-kind')).toBe('prompt')
+    expect(rawModRes.headers.get('x-memory-injected-count')).toBe('1')
+    expect(JSON.parse(rawModRes.headers.get('x-memory-injected-ids')!)).toEqual(['mem-raw-1'])
+    expect(rawModRes.headers.get('x-memory-snapshot-id')).toBeTruthy()
+    const rawOutParsed = (await rawModRes.json()) as {
+      messages: Array<{ content: Array<{ text: string }> }>
+      modified?: unknown
+    }
+    expect(rawOutParsed.modified).toBeUndefined()
+    expect(rawOutParsed.messages[0]!.content[0]!.text).toContain('RawWireTargetFact')
+
+    // Verify wire session ID was persisted in SQLite
+    const savedSid = server.dbPool
+      .getDb('ns_raw_wire')
+      .query<{ session_id: string }, []>('SELECT session_id FROM session_injections LIMIT 1')
+      .get()
+    expect(savedSid?.session_id).toBe('sess-wire-from-header')
+
+    // 2. Raw wire unmodified (trivial prompt) -> HTTP 204 with empty body AND X-Memory-Snapshot-Id
+    const rawNoopRes = await fetch(`${baseUrl}/v1/memory/prepare`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_raw_wire',
+        'X-Memory-Wire-Format': 'raw',
+        'X-Memory-Provider': 'anthropic',
+        'X-Memory-Path': '/v1/messages',
+        'X-Memory-Headers': JSON.stringify({
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.330',
+          'x-claude-code-session-id': 'sess-raw-noop'
+        })
+      },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/rawapp\n</env>' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'ok' }] }]
+      })
+    })
+    expect(rawNoopRes.status).toBe(204)
+    expect(rawNoopRes.headers.get('x-memory-wire-format')).toBe('raw')
+    expect(rawNoopRes.headers.get('x-memory-modified')).toBe('0')
+    expect(rawNoopRes.headers.get('x-memory-injected-count')).toBe('0')
+    expect(rawNoopRes.headers.get('x-memory-snapshot-id')).toBeTruthy()
+    expect(await rawNoopRes.text()).toBe('')
+
+    // 3. Contract C: DELETE /v1/memory/mcp routes to handleMcpRoute and echoes Mcp-Session-Id
+    const mcpDel = await fetch(`${baseUrl}/v1/memory/mcp`, {
+      method: 'DELETE',
+      headers: {
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_raw_wire',
+        'Mcp-Session-Id': 'mcp-sess-123'
+      }
+    })
+    expect(mcpDel.status).toBe(200)
+    expect(mcpDel.headers.get('mcp-session-id')).toBe('mcp-sess-123')
+    expect(await mcpDel.json()).toEqual({ ok: true })
+  })
+
+  it('prevents phantom commits on aborted /v1/memory/prepare requests (0 session_injections, 0 suppression, 0 retrieval_events)', async () => {
+    const dir = makeTempDir()
+    const dataDir = path.join(dir, 'data')
+
+    let markEmbedEntered!: () => void
+    const embedEntered = new Promise<void>(resolve => {
+      markEmbedEntered = resolve
+    })
+    let releaseEmbed!: () => void
+    const embedGate = new Promise<void>(resolve => {
+      releaseEmbed = resolve
+    })
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dataDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-server-abort',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm: {
+        async complete() {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      },
+      baseEmbedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          markEmbedEntered()
+          await embedGate
+          return texts.map(() => new Float32Array(unitBasis(22)))
+        }
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_abort_phantom',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(22)))
+        }
+      }
+    })
+    await adapters.store.insert({
+      id: 'mem-abort-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:abortapp',
+      what: 'AbortPhantomTarget must never commit when request aborts mid-retrieval',
+      where: 'src/server.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    const controller = new AbortController()
+    const req = new Request('http://localhost/v1/memory/prepare', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_abort_phantom',
+        'X-Memory-Wire-Format': 'raw',
+        'X-Memory-Provider': 'anthropic',
+        'X-Memory-Path': '/v1/messages',
+        'X-Memory-Headers': JSON.stringify({
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.330',
+          'x-claude-code-session-id': 'sess-abort-1'
+        })
+      },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/abortapp\n</env>' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Check AbortPhantomTarget handling in abortapp' }] }]
+      })
+    })
+
+    const resPromise = server.handleRequest(req)
+    await embedEntered
+    controller.abort(new Error('client timeout'))
+    releaseEmbed()
+
+    const res = await resPromise
+    expect(res.status).toBe(204)
+    expect(res.headers.get('x-memory-modified')).toBe('0')
+
+    const db = server.dbPool.getDb('ns_abort_phantom')
+    expect(
+      db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM session_injections').get()?.c
+    ).toBe(0)
+    expect(
+      db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM retrieval_events').get()?.c
+    ).toBe(0)
+    const activeRow = db
+      .query<{ recently_injected_ids_json: string; injected_memories_json: string }, [string]>(
+        'SELECT recently_injected_ids_json, injected_memories_json FROM active_sessions WHERE session_id = ?'
+      )
+      .get('sess-abort-1')
+    expect(activeRow).toBeNull()
+  })
+
+  it('enforces Contract D X-Memory-Has-OpenRouter-Key: 0 eviction across observer and maintenanceScheduler and handles Contract B Codex delta isCompaction: true over HTTP', async () => {
+    const dir = makeTempDir()
+    const dataDir = path.join(dir, 'data')
+    const usedEmbedKeys: Array<string | undefined> = []
+
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        const toolName = req.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        if (toolName === 'emit_records') {
+          return {
+            toolUse: { name: 'emit_records', input: { records: [] } },
+            usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          text: 'ok',
+          usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dataDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-server-fallback-only',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm,
+      fetchFn: async (_url, init) => {
+        const auth = new Headers(init?.headers).get('authorization') ?? undefined
+        usedEmbedKeys.push(auth)
+        return Response.json({
+          data: [{ index: 0, embedding: unitBasis(23) }]
+        })
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_key_evict_http',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(23)))
+        }
+      }
+    })
+    await adapters.store.insert({
+      id: 'mem-evict-delta-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:deltaapp',
+      what: 'DeltaCompactionFact resets cleanly on Contract B observe compaction',
+      where: 'src/server.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    // 1. Turn 1 Codex delta-mode prepare with personal key caches personal key
+    const sid = 'sess-http-delta-b'
+    const cxHeaders = { 'x-codex-turn-metadata': JSON.stringify({ request_kind: 'turn', agent_name: '/root' }) }
+    const prep1 = await fetch(`${baseUrl}/v1/memory/prepare`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_key_evict_http',
+        'X-Memory-Wire-Format': 'raw',
+        'X-Memory-Provider': 'openai',
+        'X-Memory-Path': '/codex/responses',
+        'X-Memory-Session-Id': sid,
+        'X-Memory-Has-OpenRouter-Key': '1',
+        'X-Memory-OpenRouter-Key': 'sk-or-user-personal-abc',
+        'X-Memory-Headers': JSON.stringify(cxHeaders)
+      },
+      body: JSON.stringify({
+        model: 'gpt-5-codex',
+        store: true,
+        prompt_cache_key: sid,
+        input: [
+          {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: '<environment_context><cwd>/srv/deltaapp</cwd></environment_context>' }]
+          },
+          {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'Check DeltaCompactionFact behavior in deltaapp' }]
+          }
+        ]
+      })
+    })
+    expect(prep1.status).toBe(200)
+    expect(JSON.parse(prep1.headers.get('x-memory-injected-ids')!)).toEqual(['mem-evict-delta-1'])
+    expect(server.observer.getNamespaceApiKey('ns_key_evict_http')).toBe('sk-or-user-personal-abc')
+    expect(usedEmbedKeys).toEqual(['Bearer sk-or-user-personal-abc'])
+
+    // 2. Contract D eviction via /v1/memory/me/stats with X-Memory-Has-OpenRouter-Key: 0
+    const statsEvict = await fetch(`${baseUrl}/v1/memory/me/stats`, {
+      headers: {
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_key_evict_http',
+        'X-Memory-Has-OpenRouter-Key': '0'
+      }
+    })
+    expect(statsEvict.status).toBe(200)
+    expect(server.observer.getNamespaceApiKey('ns_key_evict_http')).toBeUndefined()
+
+    // 3. Contract B /v1/memory/observe with isCompaction: true bumps compaction_epoch & clears suppression
+    const compactObs = await fetch(`${baseUrl}/v1/memory/observe`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_key_evict_http',
+        'X-Memory-Has-OpenRouter-Key': '0'
+      },
+      body: JSON.stringify({
+        provider: 'openai',
+        path: '/codex/responses/compact',
+        sessionId: sid,
+        userId: 99,
+        isCompaction: true,
+        hasOpenRouterKey: false,
+        assistantText: '',
+        toolCalls: [],
+        usage: { input: 0, output: 0, cache_read: 0, cache_creation: 0 }
+      })
+    })
+    expect(compactObs.status).toBe(202)
+    for (let i = 0; i < 40 && server.observer.pendingCount() > 0; i += 1) {
+      await Bun.sleep(5)
+    }
+
+    const db = server.dbPool.getDb('ns_key_evict_http')
+    const afterCompactRow = db
+      .query<{ compaction_epoch: number; recently_injected_ids_json: string }, [string]>(
+        "SELECT compaction_epoch, recently_injected_ids_json FROM active_sessions WHERE session_id = ? AND provider = 'openai'"
+      )
+      .get(sid)
+    expect(afterCompactRow?.compaction_epoch).toBe(1)
+    expect(JSON.parse(afterCompactRow!.recently_injected_ids_json)).toEqual([])
+
+    // 4. Next Codex delta turn uses server fallback key (never cached) and re-injects mem-evict-delta-1 in epoch 1
+    usedEmbedKeys.length = 0
+    const prep2 = await fetch(`${baseUrl}/v1/memory/prepare`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_key_evict_http',
+        'X-Memory-Wire-Format': 'raw',
+        'X-Memory-Provider': 'openai',
+        'X-Memory-Path': '/codex/responses',
+        'X-Memory-Session-Id': sid,
+        'X-Memory-Has-OpenRouter-Key': '0',
+        'X-Memory-Headers': JSON.stringify(cxHeaders)
+      },
+      body: JSON.stringify({
+        model: 'gpt-5-codex',
+        store: true,
+        previous_response_id: 'resp_post_compact_1',
+        prompt_cache_key: sid,
+        input: [
+          {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'Check DeltaCompactionFact behavior in deltaapp again' }]
+          }
+        ]
+      })
+    })
+    expect(prep2.status).toBe(200)
+    expect(JSON.parse(prep2.headers.get('x-memory-injected-ids')!)).toEqual(['mem-evict-delta-1'])
+    expect(usedEmbedKeys).toEqual(['Bearer sk-or-server-fallback-only'])
+    expect(server.observer.getNamespaceApiKey('ns_key_evict_http')).toBeUndefined()
+  })
+
+  it('rejects new requests with 503 during graceful shutdown and drains in-flight handlers before dbPool.closeAll()', async () => {
+    const dir = makeTempDir()
+    const dataDir = path.join(dir, 'data')
+
+    let markStarted!: () => void
+    const started = new Promise<void>(resolve => {
+      markStarted = resolve
+    })
+    let releaseHandler!: () => void
+    const gate = new Promise<void>(resolve => {
+      releaseHandler = resolve
+    })
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dataDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-shutdown-test',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm: {
+        async complete() {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      },
+      baseEmbedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          markStarted()
+          await gate
+          return texts.map(() => new Float32Array(unitBasis(24)))
+        }
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_graceful_stop',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(24)))
+        }
+      }
+    })
+    await adapters.store.insert({
+      id: 'mem-stop-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:stopapp',
+      what: 'GracefulShutdownTarget commits cleanly before dbPool.closeAll()',
+      where: 'src/server.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    const inFlightReq = new Request('http://localhost/v1/memory/prepare', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_graceful_stop',
+        'X-Memory-Wire-Format': 'raw',
+        'X-Memory-Provider': 'anthropic',
+        'X-Memory-Path': '/v1/messages',
+        'X-Memory-Headers': JSON.stringify({
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.330',
+          'x-claude-code-session-id': 'sess-graceful-1'
+        })
+      },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/stopapp\n</env>' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Check GracefulShutdownTarget behavior in stopapp' }] }]
+      })
+    })
+
+    const inFlightPromise = server.handleRequest(inFlightReq)
+    await started
+
+    // Initiate graceful stop while inFlightPromise is still paused in embed()
+    const stopPromise = server.stop()
+
+    // New requests during shutdown must immediately get 503
+    const rejectedRes = await server.handleRequest(new Request('http://localhost/health'))
+    expect(rejectedRes.status).toBe(503)
+
+    // dbPool MUST still be open until the in-flight request finishes
+    expect(server.dbPool.isClosed()).toBe(false)
+
+    // Release in-flight request -> completes with 200 BEFORE dbPool closes
+    releaseHandler()
+    const inFlightRes = await inFlightPromise
+    expect(inFlightRes.status).toBe(200)
+    expect(JSON.parse(inFlightRes.headers.get('x-memory-injected-ids')!)).toEqual(['mem-stop-1'])
+
+    await stopPromise
+    expect(server.dbPool.isClosed()).toBe(true)
+
+    // Post-stop requests still return 503 and never reopen SQLite
+    const postStopRes = await server.handleRequest(
+      new Request('http://localhost/v1/memory/me/stats', {
+        headers: { 'X-Memory-Namespace': 'ns_graceful_stop' }
+      })
+    )
+    expect(postStopRes.status).toBe(503)
+  })
+
+  it('enforces expectedRetrievalStateVersion CAS against concurrent compaction and clears topic suppression on topicChangeThreshold > 0 shift', async () => {
+    const dir = makeTempDir()
+    const dataDir = path.join(dir, 'data')
+
+    let pauseCasEmbed = false
+    let markCasEmbedStarted!: () => void
+    const casEmbedStarted = new Promise<void>(resolve => {
+      markCasEmbedStarted = resolve
+    })
+    let releaseCasEmbed!: () => void
+    const casEmbedGate = new Promise<void>(resolve => {
+      releaseCasEmbed = resolve
+    })
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dataDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-cas-topic-test',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm: {
+        async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+          const toolName = req.tools?.[0]?.name
+          if (toolName === 'emit_reranked_memories') {
+            return {
+              toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+              usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+            }
+          }
+          return {
+            text: 'ok',
+            usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      },
+      baseEmbedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          const joined = texts.join(' ')
+          if (pauseCasEmbed && joined.includes('CasTargetMemory')) {
+            markCasEmbedStarted()
+            await casEmbedGate
+            return texts.map(() => new Float32Array(unitBasis(25)))
+          }
+          if (joined.includes('UnrelatedTopicShiftVector')) {
+            return texts.map(() => new Float32Array(unitBasis(26)))
+          }
+          return texts.map(() => new Float32Array(unitBasis(25)))
+        }
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_cas_topic',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(25)))
+        }
+      }
+    })
+    await adapters.store.insert({
+      id: 'mem-cas-topic-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:casapp',
+      what: 'CasTargetMemory tracks retrieval_state_version and topicChangeThreshold cleanly',
+      where: 'packages/proxy-server/src/server.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    const makeAnthropicBody = (messages: unknown[]) =>
+      JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/casapp\n</env>' }],
+        messages
+      })
+
+    // Part A: expectedRetrievalStateVersion CAS guard prevents stale suppression writeback after concurrent compaction
+    pauseCasEmbed = true
+    const casSid = 'sess-cas-race-1'
+    const casPrepPromise = fetch(`${baseUrl}/v1/memory/prepare`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_cas_topic',
+        'X-Memory-Wire-Format': 'raw',
+        'X-Memory-Provider': 'anthropic',
+        'X-Memory-Path': '/v1/messages',
+        'X-Memory-Headers': JSON.stringify({
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.330',
+          'x-claude-code-session-id': casSid
+        })
+      },
+      body: makeAnthropicBody([
+        { role: 'user', content: [{ type: 'text', text: 'Explain CasTargetMemory behavior in casapp' }] }
+      ])
+    })
+
+    await casEmbedStarted
+
+    // Trigger concurrent compaction epoch bump while Turn 1 is paused mid-retrieval (bumping retrieval_state_version 0 -> 1)
+    const compactDuringRetrieval = await fetch(`${baseUrl}/v1/memory/observe`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_cas_topic'
+      },
+      body: JSON.stringify({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: casSid,
+        isCompaction: true
+      })
+    })
+    expect(compactDuringRetrieval.status).toBe(202)
+    for (let i = 0; i < 40 && server.observer.pendingCount() > 0; i += 1) {
+      await Bun.sleep(5)
+    }
+
+    releaseCasEmbed()
+    const casPrepRes = await casPrepPromise
+    expect(casPrepRes.status).toBe(200)
+    expect(JSON.parse(casPrepRes.headers.get('x-memory-injected-ids')!)).toEqual(['mem-cas-topic-1'])
+
+    // Because retrieval_state_version advanced during compaction, CAS skipped stale suppression writeback!
+    const db = server.dbPool.getDb('ns_cas_topic')
+    const casRow = db
+      .query<{ compaction_epoch: number; retrieval_state_version: number; recently_injected_ids_json: string }, [string]>(
+        "SELECT compaction_epoch, retrieval_state_version, recently_injected_ids_json FROM active_sessions WHERE session_id = ? AND provider = 'anthropic'"
+      )
+      .get(casSid)
+    expect(casRow?.compaction_epoch).toBe(1)
+    expect(casRow?.retrieval_state_version).toBe(1)
+    expect(JSON.parse(casRow!.recently_injected_ids_json)).toEqual([])
+
+    // Part B: topicChangeThreshold > 0 persists previous_prompt_embedding and clears suppression on topic shift
+    pauseCasEmbed = false
+    const settingsRes = await fetch(`${baseUrl}/v1/memory/me/settings`, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_cas_topic'
+      },
+      body: JSON.stringify({ topicChangeThreshold: 0.5 })
+    })
+    expect(settingsRes.status).toBe(200)
+
+    const topicSid = 'sess-topic-shift-1'
+    const sendTopicTurn = (messages: unknown[]) =>
+      fetch(`${baseUrl}/v1/memory/prepare`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+          'X-Memory-Namespace': 'ns_cas_topic',
+          'X-Memory-Wire-Format': 'raw',
+          'X-Memory-Provider': 'anthropic',
+          'X-Memory-Path': '/v1/messages',
+          'X-Memory-Headers': JSON.stringify({
+            'x-app': 'cli',
+            'user-agent': 'claude-cli/2.1.330',
+            'x-claude-code-session-id': topicSid
+          })
+        },
+        body: makeAnthropicBody(messages)
+      })
+
+    // Turn 1 (basis 25): injects mem-cas-topic-1, persists previous_prompt_embedding and recently_injected_ids_json
+    const t1Msg = { role: 'user', content: [{ type: 'text', text: 'Check CasTargetMemory details in casapp' }] }
+    const t1Res = await sendTopicTurn([t1Msg])
+    expect(t1Res.status).toBe(200)
+    expect(JSON.parse(t1Res.headers.get('x-memory-injected-ids')!)).toEqual(['mem-cas-topic-1'])
+
+    const rowAfterT1 = db
+      .query<{ recently_injected_ids_json: string; previous_prompt_embedding: Uint8Array | null }, [string]>(
+        "SELECT recently_injected_ids_json, previous_prompt_embedding FROM active_sessions WHERE session_id = ? AND provider = 'anthropic'"
+      )
+      .get(topicSid)
+    expect(JSON.parse(rowAfterT1!.recently_injected_ids_json)).toEqual(['mem-cas-topic-1'])
+    expect(rowAfterT1?.previous_prompt_embedding?.byteLength).toBe(DEFAULT_SERVER_EMBEDDING_DIM * 4)
+
+    // Turn 2 (same topic, basis 25 -> cosine 1.0 >= 0.5): mem-cas-topic-1 stays suppressed
+    const t2Msg = { role: 'user', content: [{ type: 'text', text: 'Any other CasTargetMemory notes in casapp?' }] }
+    const t2Res = await sendTopicTurn([
+      t1Msg,
+      { role: 'assistant', content: [{ type: 'text', text: 'Noted.' }] },
+      t2Msg
+    ])
+    expect(t2Res.status).toBe(200)
+    expect(t2Res.headers.get('x-memory-injected-count')).toBe('0')
+    expect(JSON.parse(t2Res.headers.get('x-memory-injected-ids')!)).toEqual([])
+
+    // Turn 3 (orthogonal topic, basis 26 -> cosine 0.0 < 0.5): topic shift clears recently_injected_ids_json
+    const t3Msg = { role: 'user', content: [{ type: 'text', text: 'Switch completely to UnrelatedTopicShiftVector layout styling' }] }
+    const t3Res = await sendTopicTurn([
+      t1Msg,
+      { role: 'assistant', content: [{ type: 'text', text: 'Noted.' }] },
+      t2Msg,
+      { role: 'assistant', content: [{ type: 'text', text: 'Nothing else.' }] },
+      t3Msg
+    ])
+    expect(t3Res.status).toBe(200)
+    expect(t3Res.headers.get('x-memory-injected-count')).toBe('0')
+
+    const rowAfterShift = db
+      .query<{ recently_injected_ids_json: string }, [string]>(
+        "SELECT recently_injected_ids_json FROM active_sessions WHERE session_id = ? AND provider = 'anthropic'"
+      )
+      .get(topicSid)
+    expect(JSON.parse(rowAfterShift!.recently_injected_ids_json)).toEqual([])
+
+    // Turn 4 (returns to basis 25): suppression was cleared so mem-cas-topic-1 re-injects immediately
+    const t4Msg = { role: 'user', content: [{ type: 'text', text: 'Back to CasTargetMemory retrieval in casapp' }] }
+    const t4Res = await sendTopicTurn([
+      t1Msg,
+      { role: 'assistant', content: [{ type: 'text', text: 'Noted.' }] },
+      t2Msg,
+      { role: 'assistant', content: [{ type: 'text', text: 'Nothing else.' }] },
+      t3Msg,
+      { role: 'assistant', content: [{ type: 'text', text: 'Done styling.' }] },
+      t4Msg
+    ])
+    expect(t4Res.status).toBe(200)
+    expect(JSON.parse(t4Res.headers.get('x-memory-injected-ids')!)).toEqual(['mem-cas-topic-1'])
+  })
+
+  it('fails closed (403) on all /v1/memory/* routes when MEMORY_INTERNAL_SECRET is unset while keeping /health accessible (Bug #10c)', async () => {
+    const dir = makeTempDir()
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: path.join(dir, 'data'),
+        MEMORY_HOST: '127.0.0.1'
+      }),
+      port: 0
+    }
+    expect(cfg.internalSecret).toBeUndefined()
+
+    const server = createSidecarServer(cfg)
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    expect((await fetch(`${baseUrl}/health`)).status).toBe(200)
+
+    const routes: Array<{ path: string; method: string; body?: string; extraHeaders?: Record<string, string> }> = [
+      {
+        path: '/v1/memory/prepare',
+        method: 'POST',
+        body: '{}',
+        extraHeaders: { 'X-Memory-Wire-Format': 'raw', 'X-Memory-Provider': 'anthropic' }
+      },
+      { path: '/v1/memory/observe', method: 'POST', body: '{}' },
+      { path: '/v1/memory/mcp', method: 'POST', body: '{}' },
+      { path: '/v1/memory/me/stats', method: 'GET' }
+    ]
+
+    for (const r of routes) {
+      const res = await fetch(`${baseUrl}${r.path}`, {
+        method: r.method,
+        headers: {
+          'content-type': 'application/json',
+          'X-Memory-Namespace': 'ns_no_secret',
+          ...(r.extraHeaders ?? {})
+        },
+        ...(r.body !== undefined ? { body: r.body } : {})
+      })
+      expect(res.status).toBe(403)
+    }
+  })
+
+  it('enforces replay_only & compaction modes, preserves replays on arrival-budget exhaustion (Bug #1), and returns X-Memory-Snapshot-Id on both 200 and 204 (Bug #7)', async () => {
+    const dir = makeTempDir()
+    const dataDir = path.join(dir, 'data')
+
+    let embedCalls = 0
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dataDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-wave2b-test',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm: {
+        async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+          const toolName = req.tools?.[0]?.name
+          if (toolName === 'emit_reranked_memories') {
+            return {
+              toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+              usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+            }
+          }
+          return {
+            toolUse: { name: 'emit_records', input: { records: [] } },
+            usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      },
+      baseEmbedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          embedCalls += 1
+          return texts.map(() => new Float32Array(unitBasis(28)))
+        }
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_wave2b_modes',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(28)))
+        }
+      }
+    })
+    await adapters.store.insert({
+      id: 'mem-wave2b-1',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:modeapp',
+      what: 'Wave2bReplayGuarantee preserves prompt cache across replay_only, budget expiry, and compaction',
+      where: 'packages/proxy-server/src/prepare-handler.ts',
+      evidence: 'verified',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    const sid = 'sess-wave2b-modes'
+    const ccHeaders = {
+      'x-app': 'cli',
+      'user-agent': 'claude-cli/2.1.331',
+      'x-claude-code-session-id': sid
+    }
+    const makeBody = (messages: unknown[]) =>
+      JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: 'System\n - Primary working directory: /srv/modeapp' }],
+        messages
+      })
+
+    // 1. Unmodified Turn 0 (trivial prompt) -> 204 with X-Memory-Snapshot-Id
+    const t0Noop = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wave2b_modes',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: ccHeaders,
+      sessionId: sid,
+      body: makeBody([{ role: 'user', content: [{ type: 'text', text: 'ok' }] }])
+    })
+    expect(t0Noop.status).toBe(204)
+    expect(t0Noop.modified).toBe(false)
+    expect(t0Noop.snapshotId).toBeTruthy()
+
+    // 2. Turn 1 full prompt -> 200 modified with mem-wave2b-1 and X-Memory-Snapshot-Id
+    const msg1 = { role: 'user', content: [{ type: 'text', text: 'How does Wave2bReplayGuarantee work in modeapp?' }] }
+    const t1 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wave2b_modes',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: ccHeaders,
+      sessionId: sid,
+      requestStartMs: Date.now(),
+      retrievalBudgetMs: 2500,
+      body: makeBody([msg1])
+    })
+    expect(t1.status).toBe(200)
+    expect(t1.modified).toBe(true)
+    expect(t1.kind).toBe('prompt')
+    expect(t1.injectedIds).toEqual(['mem-wave2b-1'])
+    expect(t1.snapshotId).toBeTruthy()
+    const t1Parsed = JSON.parse(t1.body!) as { messages: Array<{ content: Array<{ text: string }> }> }
+    const expectedTurn1Text = t1Parsed.messages[0]!.content[0]!.text
+    expect(expectedTurn1Text).toContain('Wave2bReplayGuarantee')
+
+    // Verify /v1/memory/observe accepts snapshotId without requestBody
+    const obsSnap = await fetch(`${baseUrl}/v1/memory/observe`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_wave2b_modes'
+      },
+      body: JSON.stringify({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: sid,
+        snapshotId: t1.snapshotId,
+        assistantText: 'Explained Wave2bReplayGuarantee.'
+      })
+    })
+    expect(obsSnap.status).toBe(202)
+    expect(await obsSnap.json()).toEqual({ ok: true, queued: true })
+
+    // 3. Turn 2 with X-Memory-Mode: replay_only -> replays Turn 1 byte-for-byte, 0 embed calls, 0 new injections
+    const embedsBeforeReplayOnly = embedCalls
+    const msg2 = { role: 'user', content: [{ type: 'text', text: 'Follow up question about Wave2bReplayGuarantee' }] }
+    const t2ReplayOnly = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wave2b_modes',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      mode: 'replay_only',
+      headers: ccHeaders,
+      sessionId: sid,
+      retrievalBudgetMs: 0,
+      body: makeBody([msg1, { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, msg2])
+    })
+    expect(t2ReplayOnly.status).toBe(200)
+    expect(t2ReplayOnly.modified).toBe(true)
+    expect(t2ReplayOnly.kind).toBe('replay')
+    expect(t2ReplayOnly.injectedCount).toBe(0)
+    expect(t2ReplayOnly.injectedIds).toEqual([])
+    expect(t2ReplayOnly.snapshotId).toBeUndefined()
+    expect(embedCalls).toBe(embedsBeforeReplayOnly)
+    const t2ReplayParsed = JSON.parse(t2ReplayOnly.body!) as {
+      messages: Array<{ content: Array<{ text: string }> }>
+    }
+    expect(t2ReplayParsed.messages[0]!.content[0]!.text).toBe(expectedTurn1Text)
+
+    // 4. Turn 2 full mode with EXPIRED arrival budget -> skips embed cleanly, STILL returns 200 with Turn 1 replayed!
+    const embedsBeforeExpired = embedCalls
+    const t2Expired = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wave2b_modes',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      mode: 'full',
+      headers: ccHeaders,
+      sessionId: sid,
+      requestStartMs: Date.now() - 10_000,
+      retrievalBudgetMs: 2500,
+      body: makeBody([msg1, { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }, msg2])
+    })
+    expect(t2Expired.status).toBe(200)
+    expect(t2Expired.modified).toBe(true)
+    expect(t2Expired.injectedCount).toBe(0)
+    expect(t2Expired.injectedIds).toEqual([])
+    expect(t2Expired.snapshotId).toBeTruthy()
+    expect(embedCalls).toBe(embedsBeforeExpired)
+    const t2ExpiredParsed = JSON.parse(t2Expired.body!) as {
+      messages: Array<{ content: Array<{ text: string }> }>
+    }
+    expect(t2ExpiredParsed.messages[0]!.content[0]!.text).toBe(expectedTurn1Text)
+
+    // 5. X-Memory-Mode: compaction -> replays Turn 1 byte-for-byte (200), emits NO snapshot,
+    //    and does NOT prematurely bump compaction_epoch so retried compaction still hits cache!
+    const compactionBody = makeBody([
+      msg1,
+      { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Summarize the conversation so far' }] }
+    ])
+    const t3Compaction = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wave2b_modes',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      mode: 'compaction',
+      headers: { ...ccHeaders, 'x-claude-code-request-class': 'compaction' },
+      sessionId: sid,
+      retrievalBudgetMs: 0,
+      body: compactionBody
+    })
+    expect(t3Compaction.status).toBe(200)
+    expect(t3Compaction.modified).toBe(true)
+    expect(t3Compaction.kind).toBe('compaction')
+    expect(t3Compaction.snapshotId).toBeUndefined()
+    const t3CompParsed = JSON.parse(t3Compaction.body!) as {
+      messages: Array<{ content: Array<{ text: string }> }>
+    }
+    expect(t3CompParsed.messages[0]!.content[0]!.text).toBe(expectedTurn1Text)
+
+    // Retrying the compaction request STILL hits prompt cache (replays Turn 1 byte-for-byte)!
+    const t3CompactionRetry = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wave2b_modes',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      mode: 'compaction',
+      headers: { ...ccHeaders, 'x-claude-code-request-class': 'compaction' },
+      sessionId: sid,
+      retrievalBudgetMs: 0,
+      body: compactionBody
+    })
+    expect(t3CompactionRetry.status).toBe(200)
+    expect(t3CompactionRetry.body).toBe(t3Compaction.body)
+
+    const db = server.dbPool.getDb('ns_wave2b_modes')
+    const epochBeforePost = db
+      .query<{ compaction_epoch: number }, [string]>(
+        "SELECT compaction_epoch FROM active_sessions WHERE session_id = ? AND provider = 'anthropic'"
+      )
+      .get(sid)
+    expect(epochBeforePost?.compaction_epoch).toBe(0)
+
+    // Post-compaction Turn 4 (old anchor missing) advances compaction_epoch to 1 and re-injects!
+    const t4PostCompact = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wave2b_modes',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      mode: 'full',
+      headers: ccHeaders,
+      sessionId: sid,
+      body: makeBody([{ role: 'user', content: [{ type: 'text', text: 'Post-compaction question about Wave2bReplayGuarantee' }] }])
+    })
+    expect(t4PostCompact.status).toBe(200)
+    expect(t4PostCompact.injectedIds).toEqual(['mem-wave2b-1'])
+    const epochAfterPost = db
+      .query<{ compaction_epoch: number }, [string]>(
+        "SELECT compaction_epoch FROM active_sessions WHERE session_id = ? AND provider = 'anthropic'"
+      )
+      .get(sid)
+    expect(epochAfterPost?.compaction_epoch).toBe(1)
+  })
+
+  it('returns HTTP 503 when observe queue is full (Bug #4), scopes OpenRouter keys by X-Memory-User-Id, and catches compaction flush rejections', async () => {
+    const dir = makeTempDir()
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: path.join(dir, 'data'),
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-fallback-shared',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm: {
+        async complete() {
+          return {
+            toolUse: { name: 'emit_records', input: { records: [] } },
+            usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      },
+      baseEmbedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(29)))
+        }
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    // 1. Shared-namespace OpenRouter key scoping via X-Memory-User-Id:
+    //    claude-code sets a personal key; keyless codex request must NOT clear claude-code's key!
+    const ccKeyRes = await fetch(`${baseUrl}/v1/memory/me/stats`, {
+      headers: {
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_shared_user_keys',
+        'X-Memory-User-Id': 'claude-code',
+        'X-Memory-Has-OpenRouter-Key': '1',
+        'X-Memory-OpenRouter-Key': 'sk-or-cc-owned-key'
+      }
+    })
+    expect(ccKeyRes.status).toBe(200)
+    expect(server.observer.getNamespaceApiKey('ns_shared_user_keys')).toBe('sk-or-cc-owned-key')
+
+    const codexKeylessRes = await fetch(`${baseUrl}/v1/memory/me/stats`, {
+      headers: {
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_shared_user_keys',
+        'X-Memory-User-Id': 'codex',
+        'X-Memory-Has-OpenRouter-Key': '0'
+      }
+    })
+    expect(codexKeylessRes.status).toBe(200)
+    expect(server.observer.getNamespaceApiKey('ns_shared_user_keys')).toBe('sk-or-cc-owned-key')
+
+    // claude-code removing its own key clears the namespace cache cleanly
+    const ccRevokeRes = await fetch(`${baseUrl}/v1/memory/me/stats`, {
+      headers: {
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_shared_user_keys',
+        'X-Memory-User-Id': 'claude-code',
+        'X-Memory-Has-OpenRouter-Key': '0'
+      }
+    })
+    expect(ccRevokeRes.status).toBe(200)
+    expect(server.observer.getNamespaceApiKey('ns_shared_user_keys')).toBeUndefined()
+
+    // 2. Full observe queue returns HTTP 503 { ok: false, error: 'Observe queue full' } instead of 202
+    const origEnqueue = server.observer.enqueue.bind(server.observer)
+    server.observer.enqueue = () => false
+    try {
+      const fullRes = await fetch(`${baseUrl}/v1/memory/observe`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+          'X-Memory-Namespace': 'ns_shared_user_keys',
+          'X-Memory-User-Id': 'claude-code'
+        },
+        body: JSON.stringify({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          sessionId: 'sess-queue-full',
+          assistantText: 'dropped'
+        })
+      })
+      expect(fullRes.status).toBe(503)
+      expect(await fullRes.json()).toEqual({ ok: false, error: 'Observe queue full' })
+    } finally {
+      server.observer.enqueue = origEnqueue
+    }
+
+    // 3. Rejection from observer.flushSession during compaction prepare is caught and logged cleanly
+    const origFlush = server.observer.flushSession.bind(server.observer)
+    const origConsoleError = console.error
+    const loggedErrors: string[] = []
+    console.error = (...args: unknown[]) => {
+      loggedErrors.push(args.map(a => String(a)).join(' '))
+    }
+    server.observer.flushSession = async () => {
+      throw new Error('simulated compaction flush failure')
+    }
+    try {
+      const compRes = await postRawPrepare(baseUrl, {
+        namespace: 'ns_shared_user_keys',
+        provider: 'anthropic',
+        path: '/v1/messages',
+        mode: 'compaction',
+        userId: 'claude-code',
+        headers: {
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.331',
+          'x-claude-code-session-id': 'sess-flush-reject',
+          'x-claude-code-compaction': '1'
+        },
+        sessionId: 'sess-flush-reject',
+        body: JSON.stringify({
+          model: 'claude-sonnet-4-5',
+          messages: [{ role: 'user', content: 'Compact' }]
+        })
+      })
+      expect(compRes.status).toBe(204)
+      expect(compRes.kind).toBe('compaction')
+      await Bun.sleep(10)
+      expect(loggedErrors.some(msg => msg.includes('simulated compaction flush failure'))).toBe(true)
+    } finally {
+      server.observer.flushSession = origFlush
+      console.error = origConsoleError
+    }
+  })
+})

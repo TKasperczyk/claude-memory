@@ -3,7 +3,10 @@ import { Button } from '@/components/ui/button'
 import ListItem from '@/components/ListItem'
 import { formatDuration, formatRelativeTimeShort, formatTokenCount, truncateText } from '@/lib/format'
 import type { ExtractionRun } from '@/lib/api'
-import { formatExtractionFailureSummary, getRunStatus } from '../../../../src/lib/extraction-status.js'
+import {
+  formatExtractionFailureSummary,
+  getRunStatus
+} from '@claude-memory/core'
 
 function getFirstSentence(text: string | undefined, maxLength = 60): string | undefined {
   if (!text) return undefined

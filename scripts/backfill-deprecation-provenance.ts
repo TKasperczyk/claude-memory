@@ -8,7 +8,7 @@
 import { loadConfig } from '../src/lib/config.js'
 import { JsonStore } from '../src/lib/file-store.js'
 import { batchUpdateRecords, closeLanceDB, fetchRecordsByIds, initLanceDB } from '../src/lib/lancedb.js'
-import { isProcessEntrypoint } from '../src/lib/shared.js'
+import { isProcessEntrypoint } from '../src/lib/node-runtime.js'
 import type { Config, MemoryRecord } from '../src/lib/types.js'
 
 const MERGE_OPERATIONS = new Set(['consolidation', 'cross-type-consolidation'])

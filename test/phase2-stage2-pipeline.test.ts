@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_CONFIG, type MemoryRecord, type RetrievalSettings } from '../src/lib/types.js'
-import { DEFAULT_SETTINGS } from '../src/lib/settings-schema.js'
+import { DEFAULT_SETTINGS } from '@claude-memory/core'
 
 vi.mock('../src/lib/lancedb.js', () => ({
   initLanceDB: vi.fn(),
@@ -11,15 +11,13 @@ vi.mock('../src/lib/lancedb.js', () => ({
 }))
 
 vi.mock('../src/lib/embed.js', () => ({
-  embed: vi.fn()
+  embed: vi.fn(),
+  embedBatch: vi.fn()
 }))
 
-vi.mock('../src/lib/retrieval-query-generator.js', () => ({
-  generateRetrievalQueryPlan: vi.fn()
-}))
-
-vi.mock('../src/lib/retrieval-reranker.js', () => ({
-  rerankRetrievedCandidates: vi.fn()
+vi.mock('../src/lib/anthropic.js', () => ({
+  CLAUDE_CODE_SYSTEM_PROMPT: 'Claude Code system prompt',
+  createAnthropicClient: vi.fn()
 }))
 
 vi.mock('../src/lib/token-usage-events.js', () => ({
@@ -33,19 +31,18 @@ vi.mock('../src/lib/session-tracking.js', () => ({
 }))
 
 import { retrieveContext } from '../src/lib/retrieval.js'
+import { createAnthropicClient } from '../src/lib/anthropic.js'
 import { hybridSearch } from '../src/lib/lancedb.js'
 import { embed } from '../src/lib/embed.js'
-import { generateRetrievalQueryPlan } from '../src/lib/retrieval-query-generator.js'
-import { rerankRetrievedCandidates } from '../src/lib/retrieval-reranker.js'
 import { recordTokenUsageEventsAsync } from '../src/lib/token-usage-events.js'
 import { loadSessionTracking } from '../src/lib/session-tracking.js'
 
 const mockedHybridSearch = vi.mocked(hybridSearch)
 const mockedEmbed = vi.mocked(embed)
-const mockedGenerateQueryPlan = vi.mocked(generateRetrievalQueryPlan)
-const mockedRerank = vi.mocked(rerankRetrievedCandidates)
+const mockedCreateAnthropicClient = vi.mocked(createAnthropicClient)
 const mockedRecordTokens = vi.mocked(recordTokenUsageEventsAsync)
 const mockedLoadSession = vi.mocked(loadSessionTracking)
+const mockedMessagesCreate = vi.fn()
 
 function makeRec(id: string, what: string, vecVal: number): MemoryRecord {
   return {
@@ -77,11 +74,27 @@ const STAGE2_SETTINGS: RetrievalSettings = {
   recentlyInjectedWindow: 200
 }
 
+function mockRerankResponse(input: { selectedIndices: number[]; abstainReason?: string }, usage?: Record<string, number>) {
+  mockedMessagesCreate.mockResolvedValueOnce({
+    content: [{
+      type: 'tool_use',
+      id: 'toolu_rerank',
+      name: 'emit_reranked_memories',
+      input
+    }],
+    usage: usage ?? { input_tokens: 450, output_tokens: 20, cache_read_input_tokens: 300 }
+  })
+}
+
 describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mockedEmbed.mockResolvedValue([1, 0])
     mockedLoadSession.mockReturnValue(null)
+    mockedMessagesCreate.mockReset()
+    mockedCreateAnthropicClient.mockResolvedValue({
+      messages: { create: mockedMessagesCreate, stream: vi.fn() }
+    } as any)
   })
 
   it('skips pre-retrieval Haiku, runs Stage-1 BM25 + single vector, and injects Stage-2 selected records', async () => {
@@ -98,14 +111,7 @@ describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () =>
       ]
     })
 
-    mockedRerank.mockImplementation(async (req) => ({
-      selected: [req.candidates[0]],
-      selectedIndices: [0],
-      abstained: false,
-      model: 'claude-haiku-5-5',
-      durationMs: 320,
-      tokenUsage: { inputTokens: 450, outputTokens: 20, cacheReadInputTokens: 300 }
-    }))
+    mockRerankResponse({ selectedIndices: [0] })
 
     const res = await retrieveContext(
       { prompt: 'Why is caddy localhost TLS failing?', cwd: '/repo/demo', sessionId: 's1' },
@@ -113,9 +119,12 @@ describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () =>
       { projectRoot: '/repo/demo', settingsOverride: STAGE2_SETTINGS, diagnostic: true }
     )
 
-    expect(mockedGenerateQueryPlan).not.toHaveBeenCalled()
     expect(mockedEmbed).toHaveBeenCalledTimes(1)
-    expect(mockedRerank).toHaveBeenCalledTimes(1)
+    expect(mockedMessagesCreate).toHaveBeenCalledTimes(1)
+    expect(mockedMessagesCreate.mock.calls[0]![0].tool_choice).toEqual({
+      type: 'tool',
+      name: 'emit_reranked_memories'
+    })
     expect(res.injectedRecords.map(r => r.id)).toEqual([recA.id])
     expect(res.telemetry?.pipeline).toBe('stage2-rerank')
     expect(res.telemetry?.rerankerCalled).toBe(true)
@@ -124,7 +133,7 @@ describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () =>
       nm.record.record.id === recB.id && nm.exclusionReasons.some(e => e.reason === 'rerank_abstained')
     )).toBe(true)
     expect(mockedRecordTokens).toHaveBeenCalledWith(
-      [expect.objectContaining({ source: 'rerank', model: 'claude-haiku-5-5' })],
+      [expect.objectContaining({ source: 'rerank' })],
       expect.any(Object)
     )
   })
@@ -134,15 +143,10 @@ describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () =>
     mockedHybridSearch.mockImplementation(async (params: any) =>
       params.vectorWeight === 0 ? [] : [{ record: rec, score: 0.55, similarity: 0.55, keywordMatch: false }]
     )
-    mockedRerank.mockResolvedValue({
-      selected: [],
-      selectedIndices: [],
-      abstained: true,
-      abstainReason: 'No materially helpful candidate',
-      model: 'claude-haiku-5-5',
-      durationMs: 250,
-      tokenUsage: { inputTokens: 300, outputTokens: 15 }
-    })
+    mockRerankResponse(
+      { selectedIndices: [], abstainReason: 'No materially helpful candidate' },
+      { input_tokens: 300, output_tokens: 15 }
+    )
 
     const res = await retrieveContext(
       { prompt: 'Rename helper variable in utils.ts', cwd: '/repo/demo' },
@@ -178,7 +182,7 @@ describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () =>
       { projectRoot: '/repo/demo', settingsOverride: STAGE2_SETTINGS }
     )
 
-    expect(mockedRerank).not.toHaveBeenCalled()
+    expect(mockedMessagesCreate).not.toHaveBeenCalled()
     expect(res.injectedRecords).toEqual([])
     expect(res.telemetry?.suppressedCount).toBe(1)
     expect(res.telemetry?.abstainReason).toBe('all_candidates_suppressed')
@@ -196,7 +200,7 @@ describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () =>
             { record: weakRec, score: 0.48, similarity: 0.48, keywordMatch: false }
           ]
     )
-    mockedRerank.mockResolvedValue(null)
+    mockedCreateAnthropicClient.mockResolvedValueOnce(null)
 
     const res = await retrieveContext(
       { prompt: 'Check the TLS setup', cwd: '/repo/demo' },
@@ -219,9 +223,9 @@ describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () =>
         ? []
         : [{ record: strongRec, score: 0.92, similarity: 0.92, keywordMatch: false }]
     )
-    mockedRerank.mockImplementation(async () => {
+    mockedMessagesCreate.mockImplementation(async () => {
       await new Promise(resolve => setTimeout(resolve, 500))
-      return null
+      return { content: [] }
     })
 
     const tightSettings: RetrievalSettings = {
@@ -236,7 +240,7 @@ describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () =>
     )
 
     expect(res.timedOut).toBe(false)
-    expect(mockedRerank).not.toHaveBeenCalled()
+    expect(mockedMessagesCreate).not.toHaveBeenCalled()
     expect(res.telemetry?.rerankerFallback).toBe(true)
     expect(res.injectedRecords.map(r => r.id)).toEqual([strongRec.id])
   })

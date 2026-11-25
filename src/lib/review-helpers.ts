@@ -1,5 +1,5 @@
 import type { MemoryRecord } from './types.js'
-import { getRecordReviewFields } from './record-fields.js'
+import { getRecordReviewFields } from '@claude-memory/core'
 import { clampScore } from './review-coercion.js'
 
 export type ReviewScoreParseOptions = {

@@ -26,6 +26,7 @@ import {
   markInjectedForSuppression,
   markSessionRetrievalCounted,
   removeSessionTracking,
+  updateSessionPromptStateIfVersion,
   updateSessionRetrievalState
 } from '../src/lib/session-tracking.js'
 import { EMBEDDING_DIM } from '../src/lib/types.js'
@@ -199,5 +200,41 @@ describe('session tracking suppression state', () => {
     expect(removed).toBe(1)
     expect(loadSessionTracking(staleId, collection)).toBeNull()
     expect(loadSessionTracking(freshId, collection)).not.toBeNull()
+  })
+
+  it('preserves non-4096 prompt embeddings (e.g. 1024-dim) across prompt update, suppression, append, and load', () => {
+    const collection = testCollection()
+    const sessionId = testSessionId('custom-dim-1024')
+    const dim = 1024
+    const vec1024 = new Array<number>(dim).fill(0)
+    vec1024[0] = 0.6
+    vec1024[1] = 0.8
+
+    const updated = updateSessionPromptStateIfVersion(sessionId, {
+      previousPromptEmbedding: vec1024,
+      lastPromptAt: '2026-04-27T00:00:00.000Z',
+      expectedRetrievalStateVersion: 0
+    }, collection, { embeddingDim: dim })
+    expect(updated?.previousPromptEmbedding).toEqual(vec1024)
+
+    markInjectedForSuppression(sessionId, ['mem-1024'], 5, collection, {
+      expectedRetrievalStateVersion: updated?.retrievalStateVersion,
+      embeddingDim: dim
+    })
+
+    appendSessionTracking(sessionId, [{
+      id: 'mem-1024',
+      snippet: 'discovery: custom dim',
+      type: 'discovery',
+      injectedAt: 1
+    }], '/repo', 'hello', 'injected', collection, { embeddingDim: dim })
+
+    const loadedCustom = loadSessionTracking(sessionId, collection, { embeddingDim: dim })
+    expect(loadedCustom?.previousPromptEmbedding).toEqual(vec1024)
+    expect(loadedCustom?.recentlyInjectedIds).toEqual(['mem-1024'])
+
+    // Loading with default 4096 dim still rejects mismatched 1024-dim vector
+    const loadedDefault = loadSessionTracking(sessionId, collection)
+    expect(loadedDefault?.previousPromptEmbedding).toBeNull()
   })
 })

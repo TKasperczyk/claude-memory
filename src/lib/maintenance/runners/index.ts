@@ -1,4 +1,4 @@
-export type { MaintenanceRunResult, ProgressCallback } from './types.js'
+export type { MaintenanceRunResult, ProgressCallback } from '@claude-memory/core'
 
 export {
   runStaleCheck,

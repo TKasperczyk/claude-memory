@@ -1,116 +1,91 @@
-// Record type definitions for Claude Memory
-// See PLAN.md for full schemas
-
 import path from 'path'
-import type { NearMissRecord, RecordType, ScoredRecord } from '../../shared/types.js'
+import {
+  DEFAULT_LOCAL_EMBEDDING_DIM,
+  EMBEDDING_DIM,
+  SIMILARITY_THRESHOLDS
+} from '@claude-memory/core'
 import { CLAUDE_MEMORY_ROOT } from './paths.js'
 
-export const EMBEDDING_DIM = 4096
-
-// Re-export from shared for backwards compatibility
-export { SIMILARITY_THRESHOLDS } from './constants.js'
+export { DEFAULT_LOCAL_EMBEDDING_DIM, EMBEDDING_DIM, SIMILARITY_THRESHOLDS }
 
 export type {
   BaseRecord,
   CommandRecord,
+  DiagnosticContextResult,
+  DiagnosticQueryInfo,
+  DiagnosticSearchResults,
   DiscoveryRecord,
   ErrorRecord,
   ExclusionReason,
   ExtractionFailure,
   ExtractionRecordOutcome,
   ExtractionRecordSummary,
+  HybridSearchParams,
+  HybridSearchParamsBase,
+  HybridSearchParamsWithDiagnostic,
+  HybridSearchParamsWithoutDiagnostic,
   HybridSearchResult,
   InjectedMemoryEntry,
+  InjectionBudgetConfig,
+  InjectionConfig,
   InjectionPromptEntry,
   InjectionSessionRecord,
   InjectionStatus,
   MemoryRecord,
-  MemoryWriteHintEvent,
   MemoryStats,
   MemoryStatsSummary,
+  MemoryWriteHintEvent,
   NearMissRecord,
   ProcedureRecord,
-  Relation,
-  RelationKind,
   RecordScope,
   RecordType,
   RecordVolatility,
+  Relation,
+  RelationKind,
   RetrievalActivity,
   RetrievalActivityBucket,
   RetrievalActivityPeriod,
   RetrievalEvent,
+  ScoredRecord,
+  SearchResult,
+  StatsSnapshot,
   SuppressionDiagnostic,
   SuppressionMode,
+  TokenUsage,
   TokenUsageActivity,
   TokenUsageBucket,
   TokenUsageEvent,
   TokenUsageSource,
-  ScoredRecord,
-  SearchResult,
-  StatsSnapshot,
-  TokenUsage,
   WarningRecord,
   WarningSeverity
-} from '../../shared/types.js'
+} from '@claude-memory/core'
 
-export interface HybridSearchParamsBase {
-  query: string
-  /** Keyword needles used instead of `query` for keyword matching. */
-  keywordQueries?: string[]
-  limit?: number
-  project?: string
-  ancestorProjects?: string[]
-  linkedWorkspaces?: string[]
-  /** When true and project is absent (catch-all cwd), restrict to global + environment scopes only. */
-  onlySharedScopes?: boolean
-  type?: RecordType
-  excludeDeprecated?: boolean
-  /** Strict causal upper bound: only match records with timestamp < maxTimestamp. */
-  maxTimestamp?: number
-  embedding?: number[]
-  vectorWeight?: number
-  keywordWeight?: number
-  minSimilarity?: number
-  minScore?: number
-  usageRatioWeight?: number
-  vectorLimit?: number
-  keywordLimit?: number
-  includeEmbeddings?: boolean
-  signal?: AbortSignal
+export type HookEvent = 'UserPromptSubmit' | 'SessionEnd' | 'PreCompact' | 'PostToolUse' | 'PostToolUseFailure'
+
+export interface HookStatus {
+  installed: boolean
+  configured: string | null
+  expected: string
 }
 
-export type HybridSearchParamsWithDiagnostic = HybridSearchParamsBase & {
-  diagnostic: true
+export interface CommandStatus {
+  installed: boolean
+  modified: boolean
+  path: string
 }
 
-export type HybridSearchParamsWithoutDiagnostic = HybridSearchParamsBase & {
-  diagnostic?: false | undefined
+export interface McpStatus {
+  installed: boolean
+  configured: string | null
+  expected: string
 }
 
-export type HybridSearchParams =
-  | HybridSearchParamsWithDiagnostic
-  | HybridSearchParamsWithoutDiagnostic
-
-export interface DiagnosticQueryInfo {
-  semanticQuery: string
-  keywordQueries: string[]
-  effectivePrompt: string
-  haikuUsed: boolean
+export interface InstallationStatus {
+  hooks: Record<HookEvent, HookStatus>
+  commands: Record<string, CommandStatus>
+  mcp: McpStatus
 }
 
-export interface DiagnosticSearchResults {
-  qualified: ScoredRecord[]
-  nearMisses: NearMissRecord[]
-  queryInfo?: DiagnosticQueryInfo
-}
-
-export interface DiagnosticContextResult {
-  context: string
-  injectedRecords: ScoredRecord[]
-  exclusions: NearMissRecord[]
-}
-
-// Hook input types (from Claude Code)
 export interface HookInput {
   session_id: string
   transcript_path: string
@@ -160,10 +135,8 @@ export interface PostToolUseFailureInput extends HookInput {
   is_interrupt?: boolean
 }
 
-/** Input for extraction hooks - either SessionEnd or PreCompact */
 export type ExtractionHookInput = SessionEndInput | PreCompactInput
 
-// Configuration
 export interface Config {
   lancedb: {
     directory: string
@@ -172,6 +145,7 @@ export interface Config {
   embeddings: {
     baseUrl: string
     model: string
+    dimensions?: number
     apiKey?: string
     insecure?: boolean
     /**
@@ -215,9 +189,6 @@ export const DEFAULT_CONFIG: Config = {
   }
 }
 
-/**
- * Create a config with optional overrides, respecting environment variables.
- */
 export function createConfig(overrides: Partial<Config> = {}): Config {
   return {
     lancedb: { ...DEFAULT_CONFIG.lancedb, ...overrides.lancedb },

@@ -1,4 +1,12 @@
 import Anthropic from '@anthropic-ai/sdk'
+import {
+  buildCacheControl as coreBuildCacheControl,
+  reverseToolNameForRequest,
+  transformOutboundOAuthToolsBody,
+  transformSseEventToolNames,
+  type EphemeralCacheControl,
+  type PromptCacheTtl
+} from '@claude-memory/core'
 import { execFileSync } from 'child_process'
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs'
 import { homedir, platform, userInfo } from 'os'
@@ -11,104 +19,10 @@ const OAUTH_BETAS_WITH_CLAUDE_CODE = 'oauth-2025-04-20,claude-code-20250219,inte
 const OAUTH_USER_AGENT = 'claude-cli/2.1.330 (external, cli)'
 // This MUST be sent as the first system message for OAuth to work
 export const CLAUDE_CODE_SYSTEM_PROMPT = "You are Claude Code, Anthropic's official CLI for Claude."
-export { buildCacheControl, type EphemeralCacheControl, type PromptCacheTtl } from './prompt-cache.js'
+export type { EphemeralCacheControl, PromptCacheTtl }
 
-/**
- * Transform tool name for OAuth requests.
- * Anthropic's OAuth validation requires tool names to either:
- * - Start with an uppercase letter (PascalCase or Capital_snake)
- * - Have the mcp__ prefix
- *
- * This capitalizes the first letter of tool names that don't match these patterns.
- */
-function transformToolNameForOAuth(name: string): string {
-  if (!name) return name
-  // MCP tools already valid
-  if (name.startsWith('mcp__')) return name
-  // Already starts with uppercase
-  if (name.charAt(0) === name.charAt(0).toUpperCase() && /[A-Z]/.test(name.charAt(0))) return name
-  // Capitalize first letter
-  return name.charAt(0).toUpperCase() + name.slice(1)
-}
-
-/**
- * Reverse the OAuth tool name transformation.
- * Converts back from Capital_case to original lowercase.
- */
-function reverseToolNameTransform(name: string): string {
-  if (!name) return name
-  // MCP tools unchanged
-  if (name.startsWith('mcp__')) return name
-  // Lowercase first letter
-  return name.charAt(0).toLowerCase() + name.slice(1)
-}
-
-function reverseToolNameForRequest(
-  name: string,
-  renamedTools: ReadonlyMap<string, string>,
-  trackedRequestTools: boolean
-): string {
-  const mapped = renamedTools.get(name)
-  if (mapped !== undefined) return mapped
-  if (trackedRequestTools) return name
-  return reverseToolNameTransform(name)
-}
-
-function mutateToolUseNames(
-  value: unknown,
-  renamedTools: ReadonlyMap<string, string>,
-  trackedRequestTools: boolean
-): boolean {
-  if (!value || typeof value !== 'object') return false
-  let changed = false
-
-  if (Array.isArray(value)) {
-    for (const entry of value) {
-      if (mutateToolUseNames(entry, renamedTools, trackedRequestTools)) changed = true
-    }
-    return changed
-  }
-
-  const record = value as Record<string, unknown>
-  if (record.type === 'tool_use' && typeof record.name === 'string') {
-    const original = reverseToolNameForRequest(record.name, renamedTools, trackedRequestTools)
-    if (original !== record.name) {
-      record.name = original
-      changed = true
-    }
-  }
-
-  for (const key of Object.keys(record)) {
-    if (mutateToolUseNames(record[key], renamedTools, trackedRequestTools)) changed = true
-  }
-
-  return changed
-}
-
-function transformSseEvent(
-  event: string,
-  renamedTools: ReadonlyMap<string, string>,
-  trackedRequestTools: boolean
-): string {
-  if (!event.includes('data:')) return event
-  const lines = event.split('\n')
-  const transformed = lines.map(line => {
-    if (!line.startsWith('data:')) return line
-    const prefixMatch = line.match(/^data:\s*/)
-    const prefix = prefixMatch ? prefixMatch[0] : 'data: '
-    const data = line.slice(prefix.length)
-    if (!data || data === '[DONE]') return line
-    try {
-      const parsed = JSON.parse(data) as unknown
-      if (mutateToolUseNames(parsed, renamedTools, trackedRequestTools)) {
-        return `${prefix}${JSON.stringify(parsed)}`
-      }
-      return line
-    } catch {
-      return line
-    }
-  })
-  return transformed.join('\n')
+export function buildCacheControl(defaultTtl: PromptCacheTtl = '1h'): EphemeralCacheControl {
+  return coreBuildCacheControl(defaultTtl, process.env.CC_PROMPT_CACHE_TTL)
 }
 
 function cloneHeadersForDecodedBody(headers: Headers): Headers {
@@ -142,71 +56,14 @@ export function createOAuthFetch(): typeof fetch {
     const renamedTools = new Map<string, string>()
     let trackedRequestTools = false
 
-    const mapOutboundToolName = (originalName: string): string => {
-      const transformed = transformToolNameForOAuth(originalName)
-      if (transformed !== originalName) {
-        renamedTools.set(transformed, originalName)
-      }
-      return transformed
-    }
-
     // Transform tool names in request body
     let modifiedInit = init
     if (init?.body && typeof init.body === 'string') {
       try {
         const parsed = JSON.parse(init.body) as Record<string, unknown>
-        let modified = false
-
-        // Transform tools array
-        if (parsed.tools && Array.isArray(parsed.tools)) {
-          trackedRequestTools = true
-          parsed.tools = (parsed.tools as Array<{ name?: string }>).map(tool => {
-            if (tool.name) {
-              const transformed = mapOutboundToolName(tool.name)
-              if (transformed !== tool.name) modified = true
-              return { ...tool, name: transformed }
-            }
-            return tool
-          })
-        }
-
-        // Transform tool_choice.name if present
-        const toolChoice = parsed.tool_choice as { name?: string } | undefined
-        if (toolChoice?.name) {
-          const transformed = mapOutboundToolName(toolChoice.name)
-          if (transformed !== toolChoice.name) {
-            parsed.tool_choice = { ...toolChoice, name: transformed }
-            modified = true
-          }
-        }
-
-        // Transform tool_use block names in multi-turn conversation messages
-        if (Array.isArray(parsed.messages)) {
-          parsed.messages = (parsed.messages as Array<{ role?: string; content?: unknown }>).map(message => {
-            if (!message || !Array.isArray(message.content)) return message
-            let messageModified = false
-            const nextContent = message.content.map(block => {
-              if (
-                block
-                && typeof block === 'object'
-                && (block as { type?: unknown }).type === 'tool_use'
-                && typeof (block as { name?: unknown }).name === 'string'
-              ) {
-                const originalName = (block as { name: string }).name
-                const transformed = mapOutboundToolName(originalName)
-                if (transformed !== originalName) {
-                  messageModified = true
-                  modified = true
-                  return { ...(block as Record<string, unknown>), name: transformed }
-                }
-              }
-              return block
-            })
-            return messageModified ? { ...message, content: nextContent } : message
-          })
-        }
-
-        if (modified) {
+        const transformResult = transformOutboundOAuthToolsBody(parsed, renamedTools)
+        trackedRequestTools = transformResult.trackedRequestTools
+        if (transformResult.modified) {
           modifiedInit = { ...init, body: JSON.stringify(parsed) }
         }
       } catch {
@@ -266,7 +123,7 @@ export function createOAuthFetch(): typeof fetch {
           if (done) {
             buffer += decoder.decode()
             if (buffer.length > 0) {
-              const flushed = transformSseEvent(buffer, renamedTools, trackedRequestTools)
+              const flushed = transformSseEventToolNames(buffer, renamedTools, trackedRequestTools)
               controller.enqueue(encoder.encode(flushed))
               buffer = ''
             }
@@ -279,7 +136,7 @@ export function createOAuthFetch(): typeof fetch {
           buffer = events.pop() ?? ''
           if (events.length > 0) {
             const transformed = events
-              .map(event => transformSseEvent(event, renamedTools, trackedRequestTools))
+              .map(event => transformSseEventToolNames(event, renamedTools, trackedRequestTools))
               .join('\n\n') + '\n\n'
             controller.enqueue(encoder.encode(transformed))
           }

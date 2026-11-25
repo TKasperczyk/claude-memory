@@ -8,14 +8,26 @@ import {
   coerceSettingsRecommendation,
   parseReviewRating
 } from './review-coercion.js'
-import { asString, isPlainObject } from './parsing.js'
+import {
+  asString,
+  isPlainObject
+} from '@claude-memory/core'
 import { executeReview, executeReviewStreaming, type ThinkingCallback } from './review-framework.js'
 import { formatRecordForReview, parseReviewScore } from './review-helpers.js'
-import { buildRecordSnippet, truncateSnippet, truncateWithTail } from './shared.js'
+import {
+  buildRecordSnippet,
+  truncateSnippet,
+  truncateWithTail
+} from '@claude-memory/core'
 import { safeStringify } from './json.js'
-import type { MaintenanceReview, OperationResult, MaintenanceAction, MaintenanceCandidateGroup } from '../../shared/types.js'
+import type {
+  MaintenanceReview,
+  OperationResult,
+  MaintenanceAction,
+  MaintenanceCandidateGroup
+} from '@claude-memory/core'
 
-export type { MaintenanceReview } from '../../shared/types.js'
+export type { MaintenanceReview } from '@claude-memory/core'
 
 const REVIEW_TOOL_NAME = 'emit_maintenance_review'
 const REVIEW_MAX_TOKENS = 6000

@@ -13,7 +13,7 @@ import {
 import { readJsonFile, readJsonFileSafe, writeJsonFile } from './json.js'
 import { acquireFileLock } from './lock.js'
 import { createLogger } from './logger.js'
-import { asInteger, asString, isPlainObject } from './parsing.js'
+import { asInteger, asString, isPlainObject, toErrorMessage, truncateWithTail } from '@claude-memory/core'
 import {
   canonicalizePath,
   CLAUDE_SETTINGS_PATH,
@@ -28,8 +28,6 @@ import {
   getDistPath,
   getMissingDistArtifacts
 } from './runtime-artifacts.js'
-import { truncateWithTail } from './shared.js'
-import { toErrorMessage } from './maintenance/runners/shared.js'
 
 const logger = createLogger('self-update')
 
@@ -46,7 +44,74 @@ const COMMAND_ERROR_TAIL_CHARS = 2_000
 const STAGING_DIST_DIRECTORY = 'dist.next'
 const PREVIOUS_DIST_DIRECTORY = 'dist.prev'
 const SAVED_PREVIOUS_DIST_DIRECTORY = 'dist.prev.saved'
-const SOURCE_INPUTS = ['src', 'shared', 'tsconfig.json', 'package.json'] as const
+const CORE_PACKAGE_RELATIVE_PATH = path.join('packages', 'core')
+const STAGED_TSCONFIG_FILENAME = '.tsconfig.staged.json'
+
+function getCoreDistPath(root: string, outputDirectory: string = DIST_DIRECTORY): string {
+  return path.resolve(root, CORE_PACKAGE_RELATIVE_PATH, outputDirectory)
+}
+
+function hasCorePackage(root: string): boolean {
+  return fs.existsSync(path.resolve(root, CORE_PACKAGE_RELATIVE_PATH, 'package.json'))
+}
+
+function swapDirectoryWithPrevious(baseDir: string): SwapResult {
+  const distPath = path.join(baseDir, DIST_DIRECTORY)
+  const previousPath = path.join(baseDir, PREVIOUS_DIST_DIRECTORY)
+  const stagingPath = path.join(baseDir, STAGING_DIST_DIRECTORY)
+
+  if (!fs.existsSync(previousPath)) {
+    return { ok: true }
+  }
+  if (!fs.existsSync(distPath)) {
+    try {
+      fs.renameSync(previousPath, distPath)
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error: toErrorMessage(error) }
+    }
+  }
+
+  try {
+    fs.rmSync(stagingPath, { recursive: true, force: true })
+  } catch (error) {
+    return { ok: false, error: toErrorMessage(error) }
+  }
+  let movedCurrent = false
+  let installedPrevious = false
+  try {
+    fs.renameSync(distPath, stagingPath)
+    movedCurrent = true
+    fs.renameSync(previousPath, distPath)
+    installedPrevious = true
+    fs.renameSync(stagingPath, previousPath)
+    return { ok: true }
+  } catch (error) {
+    const originalError = toErrorMessage(error)
+    try {
+      if (installedPrevious && fs.existsSync(distPath) && !fs.existsSync(previousPath)) {
+        fs.renameSync(distPath, previousPath)
+      }
+      if (movedCurrent && fs.existsSync(stagingPath) && !fs.existsSync(distPath)) {
+        fs.renameSync(stagingPath, distPath)
+      }
+    } catch (restoreError) {
+      return {
+        ok: false,
+        error: `${originalError}; failed to restore original build: ${toErrorMessage(restoreError)}`
+      }
+    }
+    return { ok: false, error: originalError }
+  }
+}
+const SOURCE_INPUTS = [
+  'src',
+  'packages/core/src',
+  'packages/core/package.json',
+  'packages/core/tsconfig.json',
+  'tsconfig.json',
+  'package.json'
+] as const
 const INSTALL_FIXED_INPUTS = ['pnpm-lock.yaml', 'pnpm-workspace.yaml'] as const
 const INSTALL_WALK_EXCLUDED_DIRECTORIES = new Set([
   '.git',
@@ -285,10 +350,13 @@ export function inspectBuildState(root: string): BuildState {
   const installInputsFingerprint = computeInstallInputsFingerprint(validatedRoot)
   const buildStamp = loadBuildStamp(validatedRoot)
   const missingDistArtifacts = getMissingDistArtifacts(validatedRoot)
+  const missingCoreDist = hasCorePackage(validatedRoot)
+    && !fs.existsSync(path.join(getCoreDistPath(validatedRoot), 'index.js'))
 
   return {
     stale: sourceState.missingInput
       || !fs.existsSync(distPath)
+      || missingCoreDist
       || missingDistArtifacts.length > 0
       || buildStamp === null
       || buildStamp.sourceFingerprint !== sourceState.fingerprint
@@ -332,55 +400,34 @@ export function writeBuildStamp(
 
 export function rollbackBuild(root: string, dryRun: boolean = false): RollbackBuildResult {
   const validatedRoot = validatePackageRoot(root)
-  const distPath = getDistPath(validatedRoot)
   const previousPath = getDistPath(validatedRoot, PREVIOUS_DIST_DIRECTORY)
-  const stagingPath = getDistPath(validatedRoot, STAGING_DIST_DIRECTORY)
 
   if (!fs.existsSync(previousPath)) {
     return { status: 'skipped', skipReason: 'no-previous-build' }
   }
   if (dryRun) return { status: 'would-run' }
 
-  if (!fs.existsSync(distPath)) {
-    try {
-      fs.renameSync(previousPath, distPath)
-      return { status: 'rolled-back' }
-    } catch (error) {
-      return { status: 'failed', error: toErrorMessage(error) }
+  const rootSwap = swapDirectoryWithPrevious(validatedRoot)
+  if (!rootSwap.ok) {
+    return { status: 'failed', error: rootSwap.error }
+  }
+
+  const coreBaseDir = path.resolve(validatedRoot, CORE_PACKAGE_RELATIVE_PATH)
+  if (fs.existsSync(path.join(coreBaseDir, PREVIOUS_DIST_DIRECTORY))) {
+    const coreSwap = swapDirectoryWithPrevious(coreBaseDir)
+    if (!coreSwap.ok) {
+      const revert = swapDirectoryWithPrevious(validatedRoot)
+      if (!revert.ok) {
+        return {
+          status: 'failed',
+          error: `Core rollback failed (${coreSwap.error}); failed to restore root dist: ${revert.error}`
+        }
+      }
+      return { status: 'failed', error: `Core rollback failed: ${coreSwap.error}` }
     }
   }
 
-  try {
-    fs.rmSync(stagingPath, { recursive: true, force: true })
-  } catch (error) {
-    return { status: 'failed', error: toErrorMessage(error) }
-  }
-  let movedCurrent = false
-  let installedPrevious = false
-  try {
-    fs.renameSync(distPath, stagingPath)
-    movedCurrent = true
-    fs.renameSync(previousPath, distPath)
-    installedPrevious = true
-    fs.renameSync(stagingPath, previousPath)
-    return { status: 'rolled-back' }
-  } catch (error) {
-    const originalError = toErrorMessage(error)
-    try {
-      if (installedPrevious && fs.existsSync(distPath) && !fs.existsSync(previousPath)) {
-        fs.renameSync(distPath, previousPath)
-      }
-      if (movedCurrent && fs.existsSync(stagingPath) && !fs.existsSync(distPath)) {
-        fs.renameSync(stagingPath, distPath)
-      }
-    } catch (restoreError) {
-      return {
-        status: 'failed',
-        error: `${originalError}; failed to restore original build: ${toErrorMessage(restoreError)}`
-      }
-    }
-    return { status: 'failed', error: originalError }
-  }
+  return { status: 'rolled-back' }
 }
 
 export function runSelfUpdate(options: SelfUpdateOptions = {}): SelfUpdateResult {
@@ -985,16 +1032,15 @@ function finishResult(
   return result
 }
 
-function recoverMissingBuild(root: string): RecoveryResult {
-  const distPath = getDistPath(root)
-  const previousPath = getDistPath(root, PREVIOUS_DIST_DIRECTORY)
-  const savedPreviousPath = getDistPath(root, SAVED_PREVIOUS_DIST_DIRECTORY)
+function recoverDirectoryMissingBuild(baseDir: string): RecoveryResult {
+  const distPath = path.join(baseDir, DIST_DIRECTORY)
+  const previousPath = path.join(baseDir, PREVIOUS_DIST_DIRECTORY)
+  const savedPreviousPath = path.join(baseDir, SAVED_PREVIOUS_DIST_DIRECTORY)
   let restored = false
   try {
     if (!fs.existsSync(distPath) && fs.existsSync(previousPath)) {
       fs.renameSync(previousPath, distPath)
       restored = true
-      logger.warn('Recovered missing dist directory from dist.prev')
     }
     if (fs.existsSync(savedPreviousPath)) {
       if (!fs.existsSync(previousPath)) {
@@ -1012,6 +1058,29 @@ function recoverMissingBuild(root: string): RecoveryResult {
   } catch (error) {
     return { restored, error: toErrorMessage(error) }
   }
+}
+
+function recoverMissingBuild(root: string): RecoveryResult {
+  const rootRecovery = recoverDirectoryMissingBuild(root)
+  if (rootRecovery.restored) {
+    logger.warn('Recovered missing dist directory from dist.prev')
+  }
+  if (rootRecovery.error) {
+    return rootRecovery
+  }
+
+  const coreBaseDir = path.resolve(root, CORE_PACKAGE_RELATIVE_PATH)
+  if (fs.existsSync(coreBaseDir)) {
+    const coreRecovery = recoverDirectoryMissingBuild(coreBaseDir)
+    if (coreRecovery.restored) {
+      logger.warn('Recovered missing packages/core/dist directory from packages/core/dist.prev')
+    }
+    if (coreRecovery.error) {
+      return { restored: rootRecovery.restored || coreRecovery.restored, error: coreRecovery.error }
+    }
+    return { restored: rootRecovery.restored || coreRecovery.restored }
+  }
+  return rootRecovery
 }
 
 function reconcileInstallation(root: string, dryRun: boolean): SelfUpdateResult['reconciliation'] {
@@ -1424,7 +1493,7 @@ function ensureDependencies(
   if (dryRun) return { status: 'would-run' }
 
   logger.info('Installing dependencies')
-  const install = runner('pnpm', ['install', '--frozen-lockfile'], {
+  const install = runner('pnpm', ['install', '--frozen-lockfile', '--ignore-scripts'], {
     cwd: root,
     timeoutMs: COMMAND_TIMEOUT_MS,
     env: {
@@ -1458,41 +1527,123 @@ function buildProject(options: {
   }
   if (options.dryRun) return base
 
+  const corePresent = hasCorePackage(options.root)
   const stagingPath = getDistPath(options.root, STAGING_DIST_DIRECTORY)
+  const coreStagingPath = getCoreDistPath(options.root, STAGING_DIST_DIRECTORY)
+  const stagedTsconfigPath = path.join(stagingPath, STAGED_TSCONFIG_FILENAME)
+
+  const cleanupStaging = (): void => {
+    try {
+      fs.rmSync(stagingPath, { recursive: true, force: true })
+    } catch {
+      // best effort
+    }
+    if (corePresent) {
+      try {
+        fs.rmSync(coreStagingPath, { recursive: true, force: true })
+      } catch {
+        // best effort
+      }
+    }
+  }
+
   try {
     fs.rmSync(stagingPath, { recursive: true, force: true })
+    if (corePresent) {
+      fs.rmSync(coreStagingPath, { recursive: true, force: true })
+    }
   } catch (error) {
     return { ...base, status: 'failed', error: toErrorMessage(error) }
   }
+
+  const abortBuild = (errorMessage: string): SelfUpdateResult['build'] => {
+    cleanupStaging()
+    return { ...base, status: 'failed', error: errorMessage }
+  }
+
+  if (corePresent) {
+    logger.info('Building staged @claude-memory/core package')
+    const coreBuild = options.runner('pnpm', [
+      'exec',
+      'tsc',
+      '-p',
+      path.posix.join('packages', 'core', 'tsconfig.json'),
+      '--outDir',
+      path.posix.join('packages', 'core', STAGING_DIST_DIRECTORY),
+      '--tsBuildInfoFile',
+      path.posix.join('packages', 'core', STAGING_DIST_DIRECTORY, 'tsconfig.tsbuildinfo')
+    ], {
+      cwd: options.root,
+      timeoutMs: COMMAND_TIMEOUT_MS,
+      env: process.env
+    })
+    if (!coreBuild.ok) {
+      return abortBuild(formatCommandFailure(coreBuild))
+    }
+    if (!fs.existsSync(path.join(coreStagingPath, 'index.js'))) {
+      return abortBuild('Core build completed without creating packages/core/dist.next/index.js')
+    }
+  }
+
   logger.info('Building staged dist directory')
-  const build = options.runner('pnpm', [
-    'exec',
-    'tsc',
-    '-p',
-    'tsconfig.json',
-    '--outDir',
-    STAGING_DIST_DIRECTORY
-  ], {
-    cwd: options.root,
-    timeoutMs: COMMAND_TIMEOUT_MS,
-    env: process.env
-  })
+  let tscProjectArg = 'tsconfig.json'
+  if (corePresent) {
+    try {
+      const stagedConfig = {
+        extends: '../tsconfig.json',
+        compilerOptions: {
+          rootDir: '../src',
+          outDir: '.',
+          baseUrl: '..',
+          paths: {
+            '@claude-memory/core': [`./packages/core/${STAGING_DIST_DIRECTORY}/index.d.ts`]
+          }
+        },
+        include: ['../src/**/*'],
+        references: [],
+        exclude: ['../node_modules', '../dist', `../${STAGING_DIST_DIRECTORY}`]
+      }
+      writeJsonFile(stagedTsconfigPath, stagedConfig, { ensureDir: true, pretty: 2 })
+      tscProjectArg = path.posix.join(STAGING_DIST_DIRECTORY, STAGED_TSCONFIG_FILENAME)
+    } catch (error) {
+      return abortBuild(toErrorMessage(error))
+    }
+  }
+
+  let build: SelfUpdateCommandResult
+  try {
+    build = options.runner('pnpm', [
+      'exec',
+      'tsc',
+      '-p',
+      tscProjectArg,
+      '--outDir',
+      STAGING_DIST_DIRECTORY
+    ], {
+      cwd: options.root,
+      timeoutMs: COMMAND_TIMEOUT_MS,
+      env: process.env
+    })
+  } finally {
+    if (corePresent) {
+      try {
+        fs.rmSync(stagedTsconfigPath, { force: true })
+      } catch {
+        // best effort
+      }
+    }
+  }
+
   if (!build.ok) {
-    fs.rmSync(stagingPath, { recursive: true, force: true })
-    return { ...base, status: 'failed', error: formatCommandFailure(build) }
+    return abortBuild(formatCommandFailure(build))
   }
   if (!fs.existsSync(stagingPath)) {
-    return { ...base, status: 'failed', error: 'Build completed without creating dist.next' }
+    return abortBuild('Build completed without creating dist.next')
   }
 
   const missingArtifacts = getMissingDistArtifacts(options.root, STAGING_DIST_DIRECTORY)
   if (missingArtifacts.length > 0) {
-    fs.rmSync(stagingPath, { recursive: true, force: true })
-    return {
-      ...base,
-      status: 'failed',
-      error: `Staged build is missing required artifacts: ${missingArtifacts.join(', ')}`
-    }
+    return abortBuild(`Staged build is missing required artifacts: ${missingArtifacts.join(', ')}`)
   }
 
   const completedSourceState = inspectSourceState(options.root)
@@ -1501,12 +1652,7 @@ function buildProject(options: {
     completedSourceState.fingerprint !== options.buildState.sourceFingerprint
     || completedInstallInputsFingerprint !== options.buildState.installInputsFingerprint
   ) {
-    fs.rmSync(stagingPath, { recursive: true, force: true })
-    return {
-      ...base,
-      status: 'failed',
-      error: 'Build inputs changed during compilation; refusing to install staged output'
-    }
+    return abortBuild('Build inputs changed during compilation; refusing to install staged output')
   }
 
   try {
@@ -1522,15 +1668,24 @@ function buildProject(options: {
       pretty: 2
     })
   } catch (error) {
-    fs.rmSync(stagingPath, { recursive: true, force: true })
-    return { ...base, status: 'failed', error: toErrorMessage(error) }
+    return abortBuild(toErrorMessage(error))
   }
 
-  const swap = swapStagedBuild(options.root)
+  const swap = swapStagedBuilds(options.root, corePresent)
   if (!swap.ok) {
-    const distPath = getDistPath(options.root)
-    if (fs.existsSync(distPath)) {
-      fs.rmSync(stagingPath, { recursive: true, force: true })
+    if (fs.existsSync(getDistPath(options.root))) {
+      try {
+        fs.rmSync(stagingPath, { recursive: true, force: true })
+      } catch {
+        // best effort
+      }
+    }
+    if (corePresent && fs.existsSync(getCoreDistPath(options.root))) {
+      try {
+        fs.rmSync(coreStagingPath, { recursive: true, force: true })
+      } catch {
+        // best effort
+      }
     }
     return { ...base, status: 'failed', error: swap.error }
   }
@@ -1538,11 +1693,22 @@ function buildProject(options: {
   return { ...base, status: 'rebuilt' }
 }
 
-function swapStagedBuild(root: string): SwapResult {
-  const distPath = getDistPath(root)
-  const previousPath = getDistPath(root, PREVIOUS_DIST_DIRECTORY)
-  const savedPreviousPath = getDistPath(root, SAVED_PREVIOUS_DIST_DIRECTORY)
-  const stagingPath = getDistPath(root, STAGING_DIST_DIRECTORY)
+type PreparedDirectorySwap =
+  | {
+      ok: true
+      commit: () => void
+      rollback: () => SwapResult
+    }
+  | {
+      ok: false
+      error: string
+    }
+
+function prepareDirectorySwap(baseDir: string): PreparedDirectorySwap {
+  const distPath = path.join(baseDir, DIST_DIRECTORY)
+  const previousPath = path.join(baseDir, PREVIOUS_DIST_DIRECTORY)
+  const savedPreviousPath = path.join(baseDir, SAVED_PREVIOUS_DIST_DIRECTORY)
+  const stagingPath = path.join(baseDir, STAGING_DIST_DIRECTORY)
 
   if (fs.existsSync(savedPreviousPath)) {
     return {
@@ -1553,32 +1719,51 @@ function swapStagedBuild(root: string): SwapResult {
 
   let savedPrevious = false
   let movedCurrent = false
+  let installedStaging = false
+
+  const rollback = (): SwapResult => {
+    try {
+      if (installedStaging && fs.existsSync(distPath) && !fs.existsSync(stagingPath)) {
+        fs.renameSync(distPath, stagingPath)
+      }
+      if (movedCurrent && fs.existsSync(previousPath) && !fs.existsSync(distPath)) {
+        fs.renameSync(previousPath, distPath)
+      }
+      if (savedPrevious && fs.existsSync(savedPreviousPath) && !fs.existsSync(previousPath)) {
+        fs.renameSync(savedPreviousPath, previousPath)
+      }
+      return { ok: true }
+    } catch (rollbackError) {
+      return { ok: false, error: toErrorMessage(rollbackError) }
+    }
+  }
+
   try {
     if (fs.existsSync(distPath) && fs.existsSync(previousPath)) {
       fs.renameSync(previousPath, savedPreviousPath)
       savedPrevious = true
     }
     if (fs.existsSync(distPath)) {
-      try {
-        fs.renameSync(distPath, previousPath)
-        movedCurrent = true
-      } catch (error) {
-        const moveError = toErrorMessage(error)
-        if (savedPrevious) {
-          try {
-            fs.renameSync(savedPreviousPath, previousPath)
-          } catch (restoreError) {
-            return {
-              ok: false,
-              error: `${moveError}; failed to restore prior rollback build: ${toErrorMessage(restoreError)}`
-            }
-          }
-        }
-        return { ok: false, error: moveError }
+      fs.renameSync(distPath, previousPath)
+      movedCurrent = true
+    }
+    fs.renameSync(stagingPath, distPath)
+    installedStaging = true
+  } catch (error) {
+    const swapError = toErrorMessage(error)
+    const revert = rollback()
+    if (!revert.ok) {
+      return {
+        ok: false,
+        error: `${swapError}; immediate rollback failed: ${revert.error}`
       }
     }
-    try {
-      fs.renameSync(stagingPath, distPath)
+    return { ok: false, error: swapError }
+  }
+
+  return {
+    ok: true,
+    commit: () => {
       if (savedPrevious) {
         try {
           fs.rmSync(savedPreviousPath, { recursive: true, force: true })
@@ -1586,27 +1771,38 @@ function swapStagedBuild(root: string): SwapResult {
           logger.warn('Could not remove superseded rollback build', error)
         }
       }
-      return { ok: true }
-    } catch (error) {
-      const swapError = toErrorMessage(error)
-      try {
-        if (movedCurrent && fs.existsSync(previousPath) && !fs.existsSync(distPath)) {
-          fs.renameSync(previousPath, distPath)
-        }
-        if (savedPrevious && fs.existsSync(savedPreviousPath) && !fs.existsSync(previousPath)) {
-          fs.renameSync(savedPreviousPath, previousPath)
-        }
-      } catch (rollbackError) {
-        return {
-          ok: false,
-          error: `${swapError}; immediate rollback failed: ${toErrorMessage(rollbackError)}`
-        }
-      }
-      return { ok: false, error: swapError }
-    }
-  } catch (error) {
-    return { ok: false, error: toErrorMessage(error) }
+    },
+    rollback
   }
+}
+
+function swapStagedBuilds(root: string, includeCore: boolean): SwapResult {
+  if (!includeCore) {
+    const rootSwap = prepareDirectorySwap(root)
+    if (!rootSwap.ok) return rootSwap
+    rootSwap.commit()
+    return { ok: true }
+  }
+
+  const coreBaseDir = path.resolve(root, CORE_PACKAGE_RELATIVE_PATH)
+  const coreSwap = prepareDirectorySwap(coreBaseDir)
+  if (!coreSwap.ok) return coreSwap
+
+  const rootSwap = prepareDirectorySwap(root)
+  if (!rootSwap.ok) {
+    const revertCore = coreSwap.rollback()
+    if (!revertCore.ok) {
+      return {
+        ok: false,
+        error: `${rootSwap.error}; failed to roll back packages/core/dist: ${revertCore.error}`
+      }
+    }
+    return rootSwap
+  }
+
+  coreSwap.commit()
+  rootSwap.commit()
+  return { ok: true }
 }
 
 function buildDashboard(

@@ -1,0 +1,111 @@
+import path from 'node:path'
+import { describe, expect, it } from 'bun:test'
+import {
+  DEFAULT_MEMORY_HOST,
+  DEFAULT_MEMORY_PORT,
+  DEFAULT_MEMORY_SOCKET_MODE,
+  ProxyConfigError,
+  loadProxyServerConfig
+} from '../src/config.js'
+
+describe('config.ts — ProxyServerConfig env loading & validation', () => {
+  it('loads sensible defaults with optional secrets/keys omitted at boot', () => {
+    const cfg = loadProxyServerConfig({ HOME: '/tmp/cm-home' })
+
+    expect(cfg.dataDir).toBe(path.join('/tmp/cm-home', '.claude-memory', 'proxy-data'))
+    expect(cfg.socketPath).toBeUndefined()
+    expect(cfg.socketMode).toBe(DEFAULT_MEMORY_SOCKET_MODE)
+    expect(cfg.socketMode).toBe(0o660)
+    expect(cfg.host).toBe(DEFAULT_MEMORY_HOST)
+    expect(cfg.host).toBe('127.0.0.1')
+    expect(cfg.port).toBe(DEFAULT_MEMORY_PORT)
+    expect(cfg.port).toBe(8090)
+    expect(cfg.internalSecret).toBeUndefined()
+    expect(cfg.openRouterApiKey).toBeUndefined()
+    expect(cfg.openRouterBaseUrl).toBe('https://openrouter.ai/api/v1')
+    expect(cfg.aiProxyInternalUrl).toBe('')
+    expect(cfg.memoryProxyApiKey).toBe('')
+    expect(cfg.sessionIdleMs).toBe(900_000)
+    expect(cfg.idleSweepIntervalMs).toBe(60_000)
+    expect(cfg.maintenanceInitialDelayMs).toBe(60_000)
+    expect(cfg.maintenanceIntervalMs).toBe(3_600_000)
+    expect(cfg.hasExplicitMaintenanceIntervalOverride).toBe(false)
+    expect(cfg.vectorMaxBytes).toBe(256 * 1024 * 1024)
+    expect(cfg.vectorIdleTtlMs).toBe(900_000)
+    expect(cfg.maxOpenDbs).toBe(32)
+    expect(cfg.dbIdleTtlMs).toBe(900_000)
+  })
+
+  it('parses all explicit env overrides and octal socket modes cleanly', () => {
+    const cfg = loadProxyServerConfig({
+      MEMORY_DATA_DIR: '/var/lib/claude-memory',
+      MEMORY_SOCKET_PATH: '/run/claude-memory/mem.sock',
+      MEMORY_SOCKET_MODE: '0o600',
+      MEMORY_HOST: '127.0.0.2',
+      MEMORY_PORT: '9095',
+      MEMORY_INTERNAL_SECRET: 'sec-123',
+      OPENROUTER_API_KEY: 'sk-or-test',
+      OPENROUTER_BASE_URL: 'https://openrouter.example/api/v1/',
+      AI_PROXY_INTERNAL_URL: 'http://127.0.0.1:8080/',
+      MEMORY_PROXY_API_KEY: 'ap-mem-key',
+      MEMORY_SESSION_IDLE_MS: '250',
+      MEMORY_IDLE_SWEEP_INTERVAL_MS: '100',
+      MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '0',
+      MEMORY_MAINTENANCE_INTERVAL_MS: '200',
+      MEMORY_VECTOR_CACHE_MAX_BYTES: '1048576',
+      MEMORY_VECTOR_CACHE_IDLE_TTL_MS: '5000',
+      MEMORY_DB_MAX_OPEN: '8',
+      MEMORY_DB_IDLE_TTL_MS: '4000'
+    })
+
+    expect(cfg.dataDir).toBe('/var/lib/claude-memory')
+    expect(cfg.socketPath).toBe('/run/claude-memory/mem.sock')
+    expect(cfg.socketMode).toBe(0o600)
+    expect(cfg.host).toBe('127.0.0.2')
+    expect(cfg.port).toBe(9095)
+    expect(cfg.internalSecret).toBe('sec-123')
+    expect(cfg.openRouterApiKey).toBe('sk-or-test')
+    expect(cfg.openRouterBaseUrl).toBe('https://openrouter.example/api/v1')
+    expect(cfg.aiProxyInternalUrl).toBe('http://127.0.0.1:8080')
+    expect(cfg.memoryProxyApiKey).toBe('ap-mem-key')
+    expect(cfg.sessionIdleMs).toBe(250)
+    expect(cfg.idleSweepIntervalMs).toBe(100)
+    expect(cfg.maintenanceInitialDelayMs).toBe(0)
+    expect(cfg.maintenanceIntervalMs).toBe(200)
+    expect(cfg.hasExplicitMaintenanceIntervalOverride).toBe(true)
+    expect(cfg.vectorMaxBytes).toBe(1_048_576)
+    expect(cfg.vectorIdleTtlMs).toBe(5_000)
+    expect(cfg.maxOpenDbs).toBe(8)
+    expect(cfg.dbIdleTtlMs).toBe(4_000)
+
+    expect(loadProxyServerConfig({ MEMORY_SOCKET_MODE: '0660' }).socketMode).toBe(0o660)
+    expect(loadProxyServerConfig({ MEMORY_SOCKET_MODE: '640' }).socketMode).toBe(0o640)
+  })
+
+  it('rejects invalid ports, octal socket modes, URLs, null bytes, and out-of-range integers', () => {
+    const invalidCases: Array<Record<string, string>> = [
+      { MEMORY_PORT: '0' },
+      { MEMORY_PORT: '65536' },
+      { MEMORY_PORT: '8090abc' },
+      { MEMORY_PORT: '80.5' },
+      { MEMORY_SOCKET_MODE: '0888' },
+      { MEMORY_SOCKET_MODE: '1000' },
+      { MEMORY_SOCKET_MODE: 'rwx' },
+      { MEMORY_SESSION_IDLE_MS: '0' },
+      { MEMORY_IDLE_SWEEP_INTERVAL_MS: '9' },
+      { MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '-1' },
+      { MEMORY_MAINTENANCE_INTERVAL_MS: '5' },
+      { MEMORY_MAINTENANCE_INTERVAL_MS: '100ms' },
+      { MEMORY_VECTOR_CACHE_MAX_BYTES: '-10' },
+      { MEMORY_DB_MAX_OPEN: '0' },
+      { OPENROUTER_BASE_URL: 'ftp://invalid.example' },
+      { AI_PROXY_INTERNAL_URL: 'not-a-url' },
+      { MEMORY_DATA_DIR: '/tmp/bad\0dir' },
+      { MEMORY_SOCKET_PATH: '/tmp/bad\0sock' }
+    ]
+
+    for (const env of invalidCases) {
+      expect(() => loadProxyServerConfig(env)).toThrow(ProxyConfigError)
+    }
+  })
+})

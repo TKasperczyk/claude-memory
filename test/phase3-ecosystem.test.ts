@@ -21,7 +21,7 @@ import { isNativeAutoMemoryFileWrite } from '../src/hooks/memory-write-hint.js'
 import { queryDaemon, startDaemonServer } from '../src/lib/daemon.js'
 import { getInstallationStatus, installHooks } from '../src/lib/installer.js'
 import { sanitizeMergedUpdates, selectReconcileTarget } from '../src/lib/write-reconciliation.js'
-import { sanitizeRecordUpdates } from '../src/lib/record-updates.js'
+import { sanitizeRecordUpdates } from '@claude-memory/core'
 import { findGlobalCandidates } from '../src/lib/maintenance/scans.js'
 
 function unitVec(axis: number): number[] {

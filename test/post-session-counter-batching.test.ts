@@ -1,20 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { MemoryCounterDelta } from '@claude-memory/core'
 import { DEFAULT_CONFIG, type InjectedMemoryEntry, type MemoryRecord } from '../src/lib/types.js'
 import { createMockDiscoveryRecord } from './helpers.js'
 
 const mocks = vi.hoisted(() => ({
-  batchUpdateRecords: vi.fn(),
-  fetchRecordsByIds: vi.fn(),
+  incrementRecordsCounters: vi.fn(),
   rateInjectedMemories: vi.fn(),
   removeSessionTracking: vi.fn(),
   sessionMemories: [] as InjectedMemoryEntry[]
 }))
 
 vi.mock('../src/lib/lancedb.js', () => ({
-  batchUpdateRecords: mocks.batchUpdateRecords,
   closeLanceDB: vi.fn(async () => {}),
-  fetchRecordsByIds: mocks.fetchRecordsByIds,
   flushCollection: vi.fn(async () => {}),
+  incrementRecordsCounters: mocks.incrementRecordsCounters,
   initLanceDB: vi.fn(async () => {})
 }))
 
@@ -41,12 +40,12 @@ const transcript = {
 
 describe('post-session counter batching', () => {
   const records = new Map<string, MemoryRecord>()
-  const batches: MemoryRecord[][] = []
+  const deltaBatches: MemoryCounterDelta[][] = []
   const lifecycle: string[] = []
 
   beforeEach(() => {
     records.clear()
-    batches.length = 0
+    deltaBatches.length = 0
     lifecycle.length = 0
     vi.clearAllMocks()
 
@@ -68,27 +67,21 @@ describe('post-session counter batching', () => {
       embedding: [0.3, 0.4]
     }))
 
-    mocks.fetchRecordsByIds.mockImplementation(async (ids: string[]) => {
-      lifecycle.push(`fetch:${ids.join(',')}`)
-      return ids
-        .map(id => records.get(id))
-        .filter((record): record is MemoryRecord => Boolean(record))
-        .map(record => ({ ...record, embedding: [...(record.embedding ?? [])] }))
-    })
-    mocks.batchUpdateRecords.mockImplementation(async (updatedRecords: MemoryRecord[], updates: Partial<MemoryRecord>) => {
-      lifecycle.push(`batch:${updatedRecords.some(record => record.usageCount === 3) ? 'usage' : 'retrieval'}`)
-      expect(updates).toEqual({})
-      batches.push(updatedRecords.map(record => ({
-        ...record,
-        embedding: record.embedding ? [...record.embedding] : undefined
-      })))
-      for (const record of updatedRecords) {
-        records.set(record.id, {
-          ...record,
-          embedding: record.embedding ? [...record.embedding] : undefined
-        })
+    mocks.incrementRecordsCounters.mockImplementation(async (deltas: MemoryCounterDelta[]) => {
+      const kind = deltas.some(delta => delta.usageDelta) ? 'usage' : 'retrieval'
+      lifecycle.push(`increment:${kind}`)
+      deltaBatches.push(deltas.map(delta => ({ ...delta })))
+      let updated = 0
+      for (const delta of deltas) {
+        const existing = records.get(delta.id)
+        if (!existing) continue
+        if (delta.retrievalDelta) existing.retrievalCount = (existing.retrievalCount ?? 0) + delta.retrievalDelta
+        if (delta.usageDelta) existing.usageCount = (existing.usageCount ?? 0) + delta.usageDelta
+        if (delta.lastRetrievedAt !== undefined) existing.lastRetrievedAt = delta.lastRetrievedAt
+        if (delta.lastUsed !== undefined) existing.lastUsed = delta.lastUsed
+        updated += 1
       }
-      return { updated: updatedRecords.length, failed: 0 }
+      return updated
     })
     mocks.rateInjectedMemories.mockImplementation(async () => {
       lifecycle.push('rate')
@@ -104,7 +97,7 @@ describe('post-session counter batching', () => {
     })
   })
 
-  it('uses one retrieval batch and a later refetched usefulness batch without dropping embeddings', async () => {
+  it('sends one atomic retrieval delta batch and a later usage delta batch', async () => {
     const result = await processUsefulnessRating({
       hook_event_name: 'SessionEnd',
       session_id: 'batch-session',
@@ -114,68 +107,40 @@ describe('post-session counter batching', () => {
 
     expect(result).toMatchObject({ updated: true, ran: true })
     expect(lifecycle).toEqual([
-      'fetch:memory-1,memory-2',
-      'batch:retrieval',
+      'increment:retrieval',
       'rate',
-      'fetch:memory-1',
-      'batch:usage'
+      'increment:usage'
     ])
-    expect(mocks.fetchRecordsByIds).toHaveBeenNthCalledWith(
-      1,
-      ['memory-1', 'memory-2'],
-      DEFAULT_CONFIG,
-      { includeEmbeddings: true }
-    )
-    expect(mocks.fetchRecordsByIds).toHaveBeenNthCalledWith(
-      2,
-      ['memory-1'],
-      DEFAULT_CONFIG,
-      { includeEmbeddings: true }
-    )
-    expect(batches).toHaveLength(2)
-    expect(batches[0]).toEqual(expect.arrayContaining([
+    expect(deltaBatches).toHaveLength(2)
+    expect(deltaBatches[0]).toEqual(expect.arrayContaining([
       expect.objectContaining({
         id: 'memory-1',
-        retrievalCount: 6,
-        usageCount: 2,
-        embedding: [0.1, 0.2],
-        lastUsed: expect.any(Number)
+        retrievalDelta: 2,
+        lastRetrievedAt: expect.any(Number)
       }),
       expect.objectContaining({
         id: 'memory-2',
-        retrievalCount: 8,
-        usageCount: 0,
-        embedding: [0.3, 0.4],
-        lastUsed: expect.any(Number)
+        retrievalDelta: 1,
+        lastRetrievedAt: expect.any(Number)
       })
     ]))
-    expect(batches[1]).toEqual([
+    expect(deltaBatches[1]).toEqual([
       expect.objectContaining({
         id: 'memory-1',
-        retrievalCount: 6,
-        usageCount: 3,
-        embedding: [0.1, 0.2],
+        usageDelta: 1,
         lastUsed: expect.any(Number)
       })
     ])
-    expect(mocks.batchUpdateRecords).toHaveBeenNthCalledWith(
-      1,
-      expect.any(Array),
-      {},
-      DEFAULT_CONFIG,
-      { continueOnBatchError: true }
-    )
-    expect(mocks.batchUpdateRecords).toHaveBeenNthCalledWith(
-      2,
-      expect.any(Array),
-      {},
-      DEFAULT_CONFIG,
-      { continueOnBatchError: true }
-    )
+    expect(records.get('memory-1')?.retrievalCount).toBe(6)
+    expect(records.get('memory-1')?.usageCount).toBe(3)
+    expect(records.get('memory-2')?.retrievalCount).toBe(8)
+    expect(records.get('memory-2')?.usageCount).toBe(0)
+    expect(mocks.incrementRecordsCounters).toHaveBeenNthCalledWith(1, expect.any(Array), DEFAULT_CONFIG)
+    expect(mocks.incrementRecordsCounters).toHaveBeenNthCalledWith(2, expect.any(Array), DEFAULT_CONFIG)
     expect(mocks.removeSessionTracking).toHaveBeenCalledWith('batch-session', DEFAULT_CONFIG.lancedb.table)
   })
 
-  it('skips missing record IDs without fabricating an update', async () => {
+  it('reports updated=false when missing record IDs match zero rows', async () => {
     mocks.sessionMemories = [{ id: 'missing-memory', snippet: 'missing', injectedAt: 1 }]
     mocks.rateInjectedMemories.mockResolvedValueOnce({
       helpfulIds: [],
@@ -195,23 +160,17 @@ describe('post-session counter batching', () => {
     }, DEFAULT_CONFIG, transcript)
 
     expect(result).toMatchObject({ updated: false, ran: true })
-    expect(mocks.fetchRecordsByIds).toHaveBeenCalledWith(
-      ['missing-memory'],
-      DEFAULT_CONFIG,
-      { includeEmbeddings: true }
+    expect(mocks.incrementRecordsCounters).toHaveBeenCalledWith(
+      [expect.objectContaining({ id: 'missing-memory', retrievalDelta: 1 })],
+      DEFAULT_CONFIG
     )
-    expect(mocks.batchUpdateRecords).not.toHaveBeenCalled()
     expect(mocks.rateInjectedMemories).toHaveBeenCalledTimes(1)
   })
 
-  it('preserves a row-preparation failure cause while continuing usefulness rating', async () => {
+  it('logs counter increment failures while continuing usefulness rating', async () => {
     mocks.sessionMemories = [{ id: 'memory-1', snippet: 'first', injectedAt: 1 }]
-    const preparationError = new Error('embedding vector was not preserved')
-    mocks.batchUpdateRecords.mockResolvedValueOnce({
-      updated: 0,
-      failed: 1,
-      failures: [{ recordIds: ['memory-1'], stage: 'prepare', error: preparationError }]
-    })
+    const incrementError = new Error('embedding vector was not preserved')
+    mocks.incrementRecordsCounters.mockRejectedValueOnce(incrementError)
     mocks.rateInjectedMemories.mockResolvedValueOnce({
       helpfulIds: [],
       tokenUsage: {
@@ -233,8 +192,6 @@ describe('post-session counter batching', () => {
     expect(result).toMatchObject({ updated: false, ran: true })
     expect(mocks.rateInjectedMemories).toHaveBeenCalledTimes(1)
     const loggedFailure = errorLog.mock.calls.find(call => call[0] === '[claude-memory] Failed to update retrieval counts:')?.[1]
-    expect(loggedFailure).toBeInstanceOf(AggregateError)
-    expect((loggedFailure as AggregateError).errors).toContain(preparationError)
-    expect((loggedFailure as Error).message).toContain('embedding vector was not preserved')
+    expect(loggedFailure).toBe(incrementError)
   })
 })

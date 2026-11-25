@@ -10,9 +10,10 @@ import { homedir } from 'os'
 import { JsonStore } from '../src/lib/file-store.js'
 import { writeJsonFile } from '../src/lib/json.js'
 import { loadConfig } from '../src/lib/config.js'
-import { getPrimaryRecordText } from '../src/lib/record-fields.js'
+import { getPrimaryRecordText } from '@claude-memory/core'
 import { batchUpdateRecords, closeLanceDB, escapeFilterValue, initLanceDB, iterateRecords, vectorSearchSimilar } from '../src/lib/lancedb.js'
-import { buildRecordSnippet, isProcessEntrypoint } from '../src/lib/shared.js'
+import { buildRecordSnippet } from '@claude-memory/core'
+import { isProcessEntrypoint } from '../src/lib/node-runtime.js'
 import { EMBEDDING_DIM, type Config, type MemoryRecord, type RecordScope, type RecordType } from '../src/lib/types.js'
 
 const DEFAULT_TOP_K = 5

@@ -62,13 +62,14 @@ import {
   hybridSearch,
   insertRecord,
   iterateRecords,
+  patchRecordsByIds,
   queryRecords,
   resetCollection,
   updateRecord
 } from '../src/lib/lancedb.js'
 import { markDeprecated } from '../src/lib/maintenance/operations.js'
 import { ensureClient } from '../src/lib/lancedb-client.js'
-import { mergeNearMisses } from '../src/lib/diagnostics.js'
+import { mergeNearMisses } from '@claude-memory/core'
 import { retrieveContext } from '../src/lib/retrieval.js'
 import { getTokenUsageActivity } from '../src/lib/token-usage-events.js'
 import { reviewInjection, reviewInjectionStreaming } from '../src/lib/injection-review.js'
@@ -90,7 +91,7 @@ import {
   runMaintenanceOperation
 } from '../src/lib/maintenance-api.js'
 import { executeChatTool } from '../dashboard/server/lib/chat-tools.js'
-import type { ExtractionRun } from '../shared/types.js'
+import type { ExtractionRun } from '@claude-memory/core'
 
 vi.mock('../src/lib/settings.js', () => ({
   getDefaultMaintenanceSettings: vi.fn(),
@@ -140,6 +141,7 @@ vi.mock('../src/lib/lancedb.js', () => ({
   getRecordStats: vi.fn(),
   hybridSearch: vi.fn(),
   iterateRecords: vi.fn(),
+  patchRecordsByIds: vi.fn(),
   queryRecords: vi.fn(),
   resetCollection: vi.fn(),
   buildKeywordFilter: vi.fn(),
@@ -154,9 +156,13 @@ vi.mock('../src/lib/lancedb-client.js', () => ({
   ensureClient: vi.fn()
 }))
 
-vi.mock('../src/lib/diagnostics.js', () => ({
-  mergeNearMisses: vi.fn()
-}))
+vi.mock('@claude-memory/core', async () => {
+  const actual = await vi.importActual<typeof import('@claude-memory/core')>('@claude-memory/core')
+  return {
+    ...actual,
+    mergeNearMisses: vi.fn()
+  }
+})
 
 vi.mock('../src/lib/retrieval.js', () => ({
   retrieveContext: vi.fn()
@@ -247,6 +253,7 @@ const mockedHybridSearch = vi.mocked(hybridSearch)
 const mockedEnsureClient = vi.mocked(ensureClient)
 const mockedInsertRecord = vi.mocked(insertRecord)
 const mockedUpdateRecord = vi.mocked(updateRecord)
+const mockedPatchRecordsByIds = vi.mocked(patchRecordsByIds)
 const mockedMarkDeprecated = vi.mocked(markDeprecated)
 const mockedIterateRecords = vi.mocked(iterateRecords)
 const mockedBuildKeywordFilter = vi.mocked(buildKeywordFilter)
@@ -400,6 +407,7 @@ beforeEach(() => {
   mockedEnsureClient.mockResolvedValue({} as any)
   mockedInsertRecord.mockResolvedValue(undefined)
   mockedUpdateRecord.mockResolvedValue(true)
+  mockedPatchRecordsByIds.mockResolvedValue(1)
   mockedMarkDeprecated.mockResolvedValue(true)
   mockedIterateRecords.mockReturnValue(makeAsyncIterable([]))
   mockedBuildKeywordFilter.mockImplementation((_query, baseFilter) => baseFilter)
@@ -986,8 +994,8 @@ describe('memory routes', () => {
 })
 
 describe('dashboard chat tools', () => {
-  it('routes deprecated=true updates through markDeprecated', async () => {
-    mockedGetRecord.mockResolvedValueOnce({ id: 'mem-1', type: 'command', deprecated: true })
+  it('routes deprecated=true updates through atomic patchMany deprecation', async () => {
+    mockedGetRecord.mockResolvedValue({ id: 'mem-1', type: 'command', deprecated: true })
 
     const result = await executeChatTool(
       'update_memory',
@@ -995,9 +1003,17 @@ describe('dashboard chat tools', () => {
       { config: DEFAULT_CONFIG }
     )
 
-    expect(result.isError).toBe(false)
+    expect(result.isError).toBeFalsy()
     expect(mockedUpdateRecord).not.toHaveBeenCalled()
-    expect(mockedMarkDeprecated).toHaveBeenCalledWith('mem-1', DEFAULT_CONFIG, { reason: 'manual:dashboard' })
+    expect(mockedPatchRecordsByIds).toHaveBeenCalledWith(
+      ['mem-1'],
+      expect.objectContaining({
+        deprecated: true,
+        deprecatedAt: expect.any(Number),
+        deprecatedReason: 'manual:dashboard'
+      }),
+      DEFAULT_CONFIG
+    )
   })
 })
 
@@ -1862,11 +1878,20 @@ describe('maintenance routes', () => {
         confidence: 'verified',
         deprecated: false
       } as never)
-    mockedUpdateRecord.mockResolvedValueOnce(true)
+    mockedPatchRecordsByIds.mockResolvedValueOnce(1)
 
     const res = await request(app).post('/api/memories/dep-1/restore')
     expect(res.status).toBe(200)
-    expect(mockedUpdateRecord).toHaveBeenCalledWith('dep-1', { deprecated: false }, expect.anything())
+    expect(mockedPatchRecordsByIds).toHaveBeenCalledWith(
+      ['dep-1'],
+      {
+        deprecated: false,
+        deprecatedAt: null,
+        deprecatedReason: null,
+        supersedingRecordId: null
+      },
+      expect.anything()
+    )
     expect(res.body.success).toBe(true)
     expect(res.body.record.deprecated).toBe(false)
   })

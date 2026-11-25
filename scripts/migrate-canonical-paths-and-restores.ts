@@ -22,7 +22,7 @@ import {
   iterateRecords
 } from '../src/lib/lancedb.js'
 import { compactTableSafely } from '../src/lib/maintenance-api.js'
-import { isProcessEntrypoint } from '../src/lib/shared.js'
+import { isProcessEntrypoint } from '../src/lib/node-runtime.js'
 import type { MemoryRecord } from '../src/lib/types.js'
 
 const BATCH_SIZE = 200

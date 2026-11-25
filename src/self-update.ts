@@ -13,8 +13,8 @@ import {
   type SelfUpdateOptions,
   type SelfUpdateResult
 } from './lib/self-update.js'
-import { isProcessEntrypoint } from './lib/shared.js'
-import { toErrorMessage } from './lib/maintenance/runners/shared.js'
+import { toErrorMessage } from '@claude-memory/core'
+import { isProcessEntrypoint } from './lib/node-runtime.js'
 
 const USAGE = `Usage: pnpm run self-update [options]
 

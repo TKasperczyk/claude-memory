@@ -1,0 +1,235 @@
+import os from 'node:os'
+import path from 'node:path'
+import { DEFAULT_DB_IDLE_TTL_MS, DEFAULT_MAX_OPEN_DBS } from './db.js'
+import { DEFAULT_LLM_TIMEOUT_MS } from './llm-transport.js'
+import {
+  DEFAULT_MAINTENANCE_INITIAL_DELAY_MS,
+  DEFAULT_MAINTENANCE_INTERVAL_MS
+} from './maintenance-scheduler.js'
+import {
+  DEFAULT_OPENROUTER_BASE_URL,
+  DEFAULT_OPENROUTER_TIMEOUT_MS
+} from './openrouter-embed.js'
+import {
+  DEFAULT_IDLE_SWEEP_INTERVAL_MS,
+  DEFAULT_SESSION_IDLE_MS
+} from './session-observer.js'
+import {
+  DEFAULT_VECTOR_IDLE_TTL_MS,
+  DEFAULT_VECTOR_MAX_BYTES
+} from './vector-index.js'
+
+export const DEFAULT_MEMORY_HOST = '127.0.0.1'
+export const DEFAULT_MEMORY_PORT = 8090
+export const DEFAULT_MEMORY_SOCKET_MODE = 0o660
+
+export class ProxyConfigError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ProxyConfigError'
+  }
+}
+
+export interface ProxyServerConfig {
+  dataDir: string
+  socketPath?: string
+  socketMode: number
+  host: string
+  port: number
+  internalSecret?: string
+  openRouterApiKey?: string
+  openRouterBaseUrl: string
+  aiProxyInternalUrl: string
+  memoryProxyApiKey: string
+  sessionIdleMs: number
+  idleSweepIntervalMs: number
+  maintenanceInitialDelayMs: number
+  maintenanceIntervalMs: number
+  hasExplicitMaintenanceIntervalOverride: boolean
+  vectorMaxBytes: number
+  vectorIdleTtlMs: number
+  maxOpenDbs: number
+  dbIdleTtlMs: number
+  openRouterTimeoutMs: number
+  llmTimeoutMs: number
+}
+
+function parseStrictInt(
+  name: string,
+  raw: string | undefined,
+  defaultValue: number,
+  bounds: { min: number; max?: number }
+): number {
+  if (raw === undefined) return defaultValue
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return defaultValue
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new ProxyConfigError(`Invalid ${name}: "${raw}" must be an integer`)
+  }
+  const parsed = Number(trimmed)
+  if (!Number.isSafeInteger(parsed)) {
+    throw new ProxyConfigError(`Invalid ${name}: "${raw}" is out of safe integer range`)
+  }
+  if (parsed < bounds.min) {
+    throw new ProxyConfigError(`Invalid ${name}: ${parsed} must be >= ${bounds.min}`)
+  }
+  if (bounds.max !== undefined && parsed > bounds.max) {
+    throw new ProxyConfigError(`Invalid ${name}: ${parsed} must be <= ${bounds.max}`)
+  }
+  return parsed
+}
+
+function parseSocketMode(raw: string | undefined): number {
+  if (raw === undefined) return DEFAULT_MEMORY_SOCKET_MODE
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return DEFAULT_MEMORY_SOCKET_MODE
+  if (!/^(?:0o)?[0-7]{1,4}$/i.test(trimmed)) {
+    throw new ProxyConfigError(
+      `Invalid MEMORY_SOCKET_MODE: "${raw}" must be an octal permission mode (e.g. 0660 or 0o660)`
+    )
+  }
+  const normalized = trimmed.replace(/^0o/i, '')
+  const parsed = Number.parseInt(normalized, 8)
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 0o777) {
+    throw new ProxyConfigError(`Invalid MEMORY_SOCKET_MODE: "${raw}" must be within 0000..0777`)
+  }
+  return parsed
+}
+
+function validateHttpUrl(name: string, raw: string): string {
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new ProxyConfigError(`Invalid ${name}: "${raw}" is not a valid URL`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new ProxyConfigError(`Invalid ${name}: "${raw}" must use http or https protocol`)
+  }
+  return raw.replace(/\/+$/, '')
+}
+
+export function loadProxyServerConfig(
+  env: Record<string, string | undefined> = process.env
+): ProxyServerConfig {
+  const rawDataDir = env.MEMORY_DATA_DIR
+  if (rawDataDir !== undefined && rawDataDir.includes('\0')) {
+    throw new ProxyConfigError('Invalid MEMORY_DATA_DIR: null byte is not allowed')
+  }
+  const trimmedDataDir = rawDataDir?.trim()
+  const homeFallback = env.HOME?.trim() || os.homedir() || '.'
+  const dataDir = trimmedDataDir && trimmedDataDir.length > 0
+    ? trimmedDataDir
+    : path.join(homeFallback, '.claude-memory', 'proxy-data')
+
+  const rawSocketPath = env.MEMORY_SOCKET_PATH
+  if (rawSocketPath !== undefined && rawSocketPath.includes('\0')) {
+    throw new ProxyConfigError('Invalid MEMORY_SOCKET_PATH: null byte is not allowed')
+  }
+  const socketPath = rawSocketPath?.trim() || undefined
+  const socketMode = parseSocketMode(env.MEMORY_SOCKET_MODE)
+
+  const host = env.MEMORY_HOST?.trim() || DEFAULT_MEMORY_HOST
+  const port = parseStrictInt('MEMORY_PORT', env.MEMORY_PORT, DEFAULT_MEMORY_PORT, {
+    min: 1,
+    max: 65535
+  })
+
+  const internalSecret = env.MEMORY_INTERNAL_SECRET?.trim() || undefined
+  const openRouterApiKey = env.OPENROUTER_API_KEY?.trim() || undefined
+
+  const rawOpenRouterBaseUrl = env.OPENROUTER_BASE_URL?.trim() || DEFAULT_OPENROUTER_BASE_URL
+  const openRouterBaseUrl = validateHttpUrl('OPENROUTER_BASE_URL', rawOpenRouterBaseUrl)
+
+  const rawAiProxyInternalUrl = env.AI_PROXY_INTERNAL_URL?.trim() || ''
+  const aiProxyInternalUrl = rawAiProxyInternalUrl.length > 0
+    ? validateHttpUrl('AI_PROXY_INTERNAL_URL', rawAiProxyInternalUrl)
+    : ''
+
+  const memoryProxyApiKey = env.MEMORY_PROXY_API_KEY?.trim() || ''
+
+  const sessionIdleMs = parseStrictInt(
+    'MEMORY_SESSION_IDLE_MS',
+    env.MEMORY_SESSION_IDLE_MS,
+    DEFAULT_SESSION_IDLE_MS,
+    { min: 1 }
+  )
+  const idleSweepIntervalMs = parseStrictInt(
+    'MEMORY_IDLE_SWEEP_INTERVAL_MS',
+    env.MEMORY_IDLE_SWEEP_INTERVAL_MS,
+    DEFAULT_IDLE_SWEEP_INTERVAL_MS,
+    { min: 10 }
+  )
+  const maintenanceInitialDelayMs = parseStrictInt(
+    'MEMORY_MAINTENANCE_INITIAL_DELAY_MS',
+    env.MEMORY_MAINTENANCE_INITIAL_DELAY_MS,
+    DEFAULT_MAINTENANCE_INITIAL_DELAY_MS,
+    { min: 0 }
+  )
+  const hasExplicitMaintenanceIntervalOverride = Boolean(env.MEMORY_MAINTENANCE_INTERVAL_MS?.trim())
+  const maintenanceIntervalMs = parseStrictInt(
+    'MEMORY_MAINTENANCE_INTERVAL_MS',
+    env.MEMORY_MAINTENANCE_INTERVAL_MS,
+    DEFAULT_MAINTENANCE_INTERVAL_MS,
+    { min: 10 }
+  )
+
+  const vectorMaxBytes = parseStrictInt(
+    'MEMORY_VECTOR_CACHE_MAX_BYTES',
+    env.MEMORY_VECTOR_CACHE_MAX_BYTES,
+    DEFAULT_VECTOR_MAX_BYTES,
+    { min: 0 }
+  )
+  const vectorIdleTtlMs = parseStrictInt(
+    'MEMORY_VECTOR_CACHE_IDLE_TTL_MS',
+    env.MEMORY_VECTOR_CACHE_IDLE_TTL_MS,
+    DEFAULT_VECTOR_IDLE_TTL_MS,
+    { min: 0 }
+  )
+  const maxOpenDbs = parseStrictInt(
+    'MEMORY_DB_MAX_OPEN',
+    env.MEMORY_DB_MAX_OPEN,
+    DEFAULT_MAX_OPEN_DBS,
+    { min: 1 }
+  )
+  const dbIdleTtlMs = parseStrictInt(
+    'MEMORY_DB_IDLE_TTL_MS',
+    env.MEMORY_DB_IDLE_TTL_MS,
+    DEFAULT_DB_IDLE_TTL_MS,
+    { min: 0 }
+  )
+
+  return {
+    dataDir,
+    ...(socketPath ? { socketPath } : {}),
+    socketMode,
+    host,
+    port,
+    ...(internalSecret ? { internalSecret } : {}),
+    ...(openRouterApiKey ? { openRouterApiKey } : {}),
+    openRouterBaseUrl,
+    aiProxyInternalUrl,
+    memoryProxyApiKey,
+    sessionIdleMs,
+    idleSweepIntervalMs,
+    maintenanceInitialDelayMs,
+    maintenanceIntervalMs,
+    hasExplicitMaintenanceIntervalOverride,
+    vectorMaxBytes,
+    vectorIdleTtlMs,
+    maxOpenDbs,
+    dbIdleTtlMs,
+    openRouterTimeoutMs: DEFAULT_OPENROUTER_TIMEOUT_MS,
+    llmTimeoutMs: DEFAULT_LLM_TIMEOUT_MS
+  }
+}
+
+export function assertMandatoryInternalSecret(config: ProxyServerConfig): string {
+  const secret = config.internalSecret?.trim()
+  if (!secret) {
+    throw new ProxyConfigError(
+      'MEMORY_INTERNAL_SECRET is required and must be non-empty before starting proxy-server'
+    )
+  }
+  return secret
+}

@@ -1,10 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadConfig } from '../src/lib/config.js'
 import { embed } from '../src/lib/embed.js'
-import { getRecord, hybridSearch, initLanceDB, resolveMemoryRecord, updateRecord } from '../src/lib/lancedb.js'
-import { markDeprecated } from '../src/lib/maintenance/operations.js'
+import { getRecord, hybridSearch, initLanceDB, patchRecordsByIds, resolveMemoryRecord, updateRecord } from '../src/lib/lancedb.js'
 import { loadSettings } from '../src/lib/settings.js'
-import { DEFAULT_SETTINGS } from '../src/lib/settings-schema.js'
+import { DEFAULT_SETTINGS } from '@claude-memory/core'
 import { DEFAULT_CONFIG } from '../src/lib/types.js'
 import type { HybridSearchResult, MemoryRecord } from '../src/lib/types.js'
 import { runDeprecateMemoryTool, runSearchMemoriesTool, runUpdateMemoryTool } from '../src/mcp-server.js'
@@ -22,14 +21,11 @@ vi.mock('../src/lib/lancedb.js', () => ({
   closeLanceDB: vi.fn(),
   hybridSearch: vi.fn(),
   computeUsageRatio: vi.fn(() => 0),
-    fetchRecordsByIds: vi.fn(),
-    getRecord: vi.fn(),
-    resolveMemoryRecord: vi.fn(),
-    updateRecord: vi.fn()
-}))
-
-vi.mock('../src/lib/maintenance/operations.js', () => ({
-  markDeprecated: vi.fn()
+  fetchRecordsByIds: vi.fn(),
+  getRecord: vi.fn(),
+  patchRecordsByIds: vi.fn(),
+  resolveMemoryRecord: vi.fn(),
+  updateRecord: vi.fn()
 }))
 
 vi.mock('../src/lib/settings.js', () => ({
@@ -42,9 +38,9 @@ const mockedHybridSearch = vi.mocked(hybridSearch)
 const mockedInitLanceDB = vi.mocked(initLanceDB)
 const mockedLoadSettings = vi.mocked(loadSettings)
 const mockedGetRecord = vi.mocked(getRecord)
+const mockedPatchRecordsByIds = vi.mocked(patchRecordsByIds)
 const mockedResolveMemoryRecord = vi.mocked(resolveMemoryRecord)
 const mockedUpdateRecord = vi.mocked(updateRecord)
-const mockedMarkDeprecated = vi.mocked(markDeprecated)
 
 const LIVE_ID = '12345678-1234-4123-8123-123456789abc'
 
@@ -186,8 +182,8 @@ describe('MCP update_memory', () => {
     const result = await runUpdateMemoryTool({ id: '12345678', what: 'corrected claim' })
 
     expect(result.isError).toBeUndefined()
-    expect(mockedUpdateRecord).toHaveBeenCalledWith(LIVE_ID, { what: 'corrected claim' }, expect.anything())
-    expect(mockedGetRecord).toHaveBeenCalledWith(LIVE_ID, expect.anything())
+    expect(mockedUpdateRecord).toHaveBeenCalledWith(LIVE_ID, { what: 'corrected claim' }, expect.anything(), expect.anything())
+    expect(mockedGetRecord).toHaveBeenCalledWith(LIVE_ID, expect.anything(), { includeEmbedding: false })
     expect(JSON.parse(result.content[0].text).record.id).toBe(LIVE_ID)
   })
 
@@ -261,7 +257,7 @@ describe('MCP update_memory', () => {
     mockedUpdateRecord.mockResolvedValue(true)
     const valid = await runUpdateMemoryTool({ id: LIVE_ID, evidence: 'Measured directly' })
     expect(valid.isError).toBeUndefined()
-    expect(mockedUpdateRecord).toHaveBeenCalledWith(LIVE_ID, { evidence: 'Measured directly' }, expect.anything())
+    expect(mockedUpdateRecord).toHaveBeenCalledWith(LIVE_ID, { evidence: 'Measured directly' }, expect.anything(), expect.anything())
     expect(JSON.parse(valid.content[0].text).record.evidence).toBe('Measured directly')
   })
 })
@@ -273,15 +269,19 @@ describe('MCP deprecate_memory', () => {
       record: { ...LIVE_DISCOVERY },
       matchedBy: 'prefix'
     })
-    mockedMarkDeprecated.mockResolvedValue(true)
+    mockedPatchRecordsByIds.mockResolvedValue(1)
 
     const result = await runDeprecateMemoryTool({ id: '12345678', reason: 'falsified by direct measurement' })
 
     expect(result.isError).toBeUndefined()
-    expect(mockedMarkDeprecated).toHaveBeenCalledWith(
-      LIVE_ID,
-      expect.anything(),
-      { reason: 'manual:mcp: falsified by direct measurement' }
+    expect(mockedPatchRecordsByIds).toHaveBeenCalledWith(
+      [LIVE_ID],
+      expect.objectContaining({
+        deprecated: true,
+        deprecatedAt: expect.any(Number),
+        deprecatedReason: 'manual:mcp: falsified by direct measurement'
+      }),
+      expect.anything()
     )
     expect(JSON.parse(result.content[0].text).deprecated).toBe(LIVE_ID)
   })
@@ -297,6 +297,6 @@ describe('MCP deprecate_memory', () => {
 
     expect(result.isError).toBe(true)
     expect(result.content[0].text).toContain(LIVE_ID)
-    expect(mockedMarkDeprecated).not.toHaveBeenCalled()
+    expect(mockedPatchRecordsByIds).not.toHaveBeenCalled()
   })
 })

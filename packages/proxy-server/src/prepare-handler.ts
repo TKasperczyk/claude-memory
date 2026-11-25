@@ -1,0 +1,527 @@
+import {
+  formatRecordSnippet,
+  isPlainObject,
+  type Clock,
+  type EmbeddingClient,
+  type LlmTransport,
+  type MemoryRecord
+} from '@claude-memory/core'
+import type { NamespaceDbPool } from './db.js'
+import { runFailedBashLookup } from './failure-lookup.js'
+import { BodyTooLargeError, errorJson, readUtf8WithLimit } from './http-utils.js'
+import { recordCommittedRetrievalEvents, runPromptRetrieval } from './retrieval-service.js'
+import type { SessionObserver } from './session-observer.js'
+import {
+  SqliteSessionObserverStore,
+  createNamespaceAdapters,
+  type PersistedNamespaceSettings
+} from './store-adapter.js'
+import type { PrepareContext, PrepareResult, SessionInjectionStore } from './turn-injector.js'
+import type { VectorIndexCache } from './vector-index.js'
+import type { PrepareMode, WireProvider } from './wire-types.js'
+import {
+  ALL_COMPACTION_HEADER_NAMES,
+  extractCompactObserveSnapshot,
+  normalizeHeaders
+} from './wire-utils.js'
+
+export const PREPARE_MAX_BODY_BYTES = 32 * 1024 * 1024
+
+const NOOP_PREPARE_RESULT: PrepareResult = Object.freeze({
+  modified: false,
+  injectedCount: 0,
+  injectedIds: [],
+  kind: 'noop'
+})
+
+export interface HandlePrepareRouteContext {
+  req: Request
+  namespace: string
+  /** Authenticated proxy user ID (`X-Memory-User-Id`) for shared-namespace key scoping. */
+  userId?: string
+  /** Pre-resolved call-time OpenRouter API key supplied by the dispatcher. */
+  openRouterApiKey?: string
+  /** User-owned personal OpenRouter API key (if any) for compaction flush. */
+  userOpenRouterApiKey?: string
+  /** Explicit presence signal for user personal OpenRouter key (`false` evicts). */
+  hasOpenRouterKey?: boolean
+  dbPool: NamespaceDbPool
+  vectorCache: VectorIndexCache
+  baseEmbedder: EmbeddingClient
+  llm: LlmTransport
+  injectionStore: SessionInjectionStore
+  observer: SessionObserver
+  clock: Clock
+}
+
+export function normalizeHeaderRecord(
+  rawHeaders: unknown,
+  outerHeaders: Headers
+): Record<string, string> {
+  const out = isPlainObject(rawHeaders)
+    ? normalizeHeaders(rawHeaders as Record<string, string>)
+    : {}
+  for (const h of ALL_COMPACTION_HEADER_NAMES) {
+    if (out[h] === undefined) {
+      const outerVal = outerHeaders.get(h)
+      if (outerVal !== null) {
+        out[h] = outerVal
+      }
+    }
+  }
+  return out
+}
+
+export function resolveWireProvider(
+  bodyProvider: unknown,
+  headerProvider: string | null
+): WireProvider | null {
+  const candidate =
+    typeof bodyProvider === 'string' ? bodyProvider.trim() : headerProvider?.trim()
+  if (candidate === 'anthropic' || candidate === 'openai') {
+    return candidate
+  }
+  return null
+}
+
+function parsePrepareModeHeader(raw: string | null): PrepareMode | null {
+  if (raw === null) return 'full'
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed.length === 0) return 'full'
+  if (trimmed === 'full' || trimmed === 'replay_only' || trimmed === 'compaction') {
+    return trimmed
+  }
+  return null
+}
+
+function parsePositiveIntHeader(raw: string | null): number | undefined {
+  if (raw === null) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed) || parsed <= 0) return undefined
+  return Math.trunc(parsed)
+}
+
+function parseNonNegativeIntHeader(raw: string | null): number | undefined {
+  if (raw === null) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed)) return undefined
+  if (parsed <= 0) return 0
+  return Math.trunc(parsed)
+}
+
+function formatRawPrepareResponse(result: PrepareResult, snapshotId?: string): Response {
+  const hasModifiedBody = result.modified && typeof result.body === 'string'
+  const rawHeaders: Record<string, string> = {
+    'Cache-Control': 'no-store',
+    'X-Memory-Wire-Format': 'raw',
+    'X-Memory-Modified': hasModifiedBody ? '1' : '0',
+    'X-Memory-Kind': result.kind,
+    'X-Memory-Injected-Count': String(result.injectedCount),
+    'X-Memory-Injected-Ids': JSON.stringify(result.injectedIds)
+  }
+  if (snapshotId) {
+    rawHeaders['X-Memory-Snapshot-Id'] = snapshotId
+  }
+  if (!hasModifiedBody) {
+    return new Response(null, { status: 204, headers: rawHeaders })
+  }
+  return new Response(result.body, {
+    status: 200,
+    headers: {
+      ...rawHeaders,
+      'content-type': 'application/json'
+    }
+  })
+}
+
+function resolveEffectiveProjectContext(params: {
+  namespace: string
+  provider: WireProvider
+  sessionId: string
+  cwd: string | undefined
+  portableProject: { scope: 'project' | 'environment'; project: string }
+  dbPool: NamespaceDbPool
+  clock: Clock
+}): {
+  effectiveCwd: string | undefined
+  effectiveProject: string | undefined
+  onlySharedScopes: boolean
+} {
+  let effectiveCwd = params.cwd
+  let effectiveProject = params.portableProject.project || undefined
+  let onlySharedScopes = params.portableProject.scope === 'environment'
+
+  if (!effectiveProject && !effectiveCwd && params.sessionId) {
+    const sessionObserver = new SqliteSessionObserverStore({
+      namespace: params.namespace,
+      dbPool: params.dbPool,
+      clock: params.clock
+    })
+    const sessionMeta = sessionObserver.getActiveSessionProject(
+      params.sessionId,
+      params.provider
+    )
+    if (sessionMeta?.project) {
+      effectiveProject = sessionMeta.project
+      onlySharedScopes = false
+    }
+    if (!effectiveCwd && sessionMeta?.cwd) {
+      effectiveCwd = sessionMeta.cwd
+    }
+  }
+
+  return { effectiveCwd, effectiveProject, onlySharedScopes }
+}
+
+function commitFreshInjectionAndFormat(params: {
+  ctx: PrepareContext
+  kind: 'prompt' | 'failure'
+  injectedText: string
+  memoryIds: string[]
+  records: MemoryRecord[]
+  settings?: PersistedNamespaceSettings
+  expectedRetrievalStateVersion?: number
+  promptText?: string
+  namespace: string
+  dbPool: NamespaceDbPool
+  vectorCache: VectorIndexCache
+  injectionStore: SessionInjectionStore
+  clock: Clock
+  signal: AbortSignal
+  snapshotId?: string
+}): Response {
+  const {
+    ctx,
+    kind,
+    injectedText,
+    memoryIds,
+    records,
+    settings,
+    expectedRetrievalStateVersion,
+    promptText,
+    namespace,
+    dbPool,
+    vectorCache,
+    injectionStore,
+    clock,
+    signal,
+    snapshotId
+  } = params
+
+  const injectedMemories = records.map(r => ({
+    id: r.id,
+    type: r.type,
+    snippet: formatRecordSnippet(r) ?? r.id,
+    injectedAt: ctx.nowMs,
+    ...(promptText !== undefined ? { prompt: promptText } : {})
+  }))
+
+  const suppression = settings
+    ? {
+        enabled: settings.settings.enableTopicSuppression,
+        windowSize: settings.settings.recentlyInjectedWindow,
+        ...(expectedRetrievalStateVersion !== undefined
+          ? { expectedRetrievalStateVersion }
+          : {})
+      }
+    : undefined
+
+  const commitRes = injectionStore.commitInjection({
+    db: dbPool.getDb(namespace),
+    ctx,
+    injectedText,
+    memoryIds,
+    kind,
+    ...(injectedMemories.length > 0 ? { injectedMemories } : {}),
+    ...(suppression ? { suppression } : {}),
+    signal
+  })
+
+  if (kind === 'prompt' && commitRes.injectedCount > 0 && !signal.aborted) {
+    try {
+      recordCommittedRetrievalEvents({
+        namespace,
+        dbPool,
+        vectorCache,
+        records,
+        clock
+      })
+    } catch {
+      // Non-fatal co-injection event writeback failure
+    }
+  }
+
+  return formatRawPrepareResponse(commitRes, snapshotId)
+}
+
+export async function handlePrepareRoute(
+  routeCtx: HandlePrepareRouteContext
+): Promise<Response> {
+  const {
+    req,
+    namespace,
+    userId,
+    openRouterApiKey,
+    userOpenRouterApiKey,
+    hasOpenRouterKey,
+    dbPool,
+    vectorCache,
+    baseEmbedder,
+    llm,
+    injectionStore,
+    observer,
+    clock
+  } = routeCtx
+
+  if (req.method !== 'POST') {
+    return errorJson(405, 'Method not allowed', { Allow: 'POST' })
+  }
+
+  if (req.headers.get('x-memory-wire-format')?.trim().toLowerCase() !== 'raw') {
+    return errorJson(400, 'X-Memory-Wire-Format: raw is required')
+  }
+
+  const provider = resolveWireProvider(undefined, req.headers.get('x-memory-provider'))
+  if (!provider) {
+    return errorJson(400, 'Invalid or missing X-Memory-Provider')
+  }
+
+  const mode = parsePrepareModeHeader(req.headers.get('x-memory-mode'))
+  if (!mode) {
+    return errorJson(400, 'Invalid X-Memory-Mode')
+  }
+
+  const rawPathHeader = req.headers.get('x-memory-path')?.trim()
+  const reqPath =
+    rawPathHeader && rawPathHeader.length > 0
+      ? rawPathHeader
+      : provider === 'anthropic'
+        ? '/v1/messages'
+        : '/codex/responses'
+
+  let parsedWireHeaders: unknown
+  const rawWireHeadersHeader = req.headers.get('x-memory-headers')
+  if (rawWireHeadersHeader !== null && rawWireHeadersHeader.trim().length > 0) {
+    try {
+      parsedWireHeaders = JSON.parse(rawWireHeadersHeader)
+    } catch {
+      return errorJson(400, 'Invalid X-Memory-Headers JSON')
+    }
+    if (!isPlainObject(parsedWireHeaders)) {
+      return errorJson(400, 'X-Memory-Headers must be a JSON object')
+    }
+  }
+  const headers = normalizeHeaderRecord(parsedWireHeaders, req.headers)
+
+  const headerSessionId = req.headers.get('x-memory-session-id')?.trim()
+  const sessionId = headerSessionId && headerSessionId.length > 0 ? headerSessionId : undefined
+
+  const requestStartMs = parsePositiveIntHeader(req.headers.get('x-memory-request-start-ms'))
+  const retrievalBudgetMs = parseNonNegativeIntHeader(
+    req.headers.get('x-memory-retrieval-budget-ms')
+  )
+
+  let rawBody: string
+  try {
+    rawBody = await readUtf8WithLimit(req, PREPARE_MAX_BODY_BYTES)
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      return errorJson(413, error.message)
+    }
+    return errorJson(400, 'Failed to read request body')
+  }
+
+  if (req.signal.aborted) {
+    return formatRawPrepareResponse(NOOP_PREPARE_RESULT)
+  }
+
+  const ctx = await injectionStore.prepareTurn({
+    db: dbPool.getDb(namespace),
+    provider,
+    path: reqPath,
+    headers,
+    sessionId,
+    rawBody,
+    mode
+  })
+
+  if (ctx.compactionEvent) {
+    const compactionSessionId = ctx.compactionEvent.sessionId
+    void observer
+      .flushSession(namespace, compactionSessionId, 'compaction', {
+        ...(userOpenRouterApiKey ? { openRouterApiKey: userOpenRouterApiKey } : {}),
+        ...(hasOpenRouterKey === false ? { hasOpenRouterKey: false } : {}),
+        ...(userId ? { userId } : {}),
+        provider: ctx.compactionEvent.provider
+      })
+      .catch(error => {
+        console.error(
+          `[proxy-server:prepare] Compaction flush failed for ${namespace}/${compactionSessionId}: ${error instanceof Error ? error.message : String(error)}`
+        )
+      })
+  }
+
+  let snapshotId: string | undefined
+  if (mode === 'full' && ctx.mode === 'full' && !ctx.invalidJson && ctx.wire) {
+    const snapshot = extractCompactObserveSnapshot(ctx.wire, ctx.parsedBody, reqPath)
+    if (snapshot) {
+      const cachedId = observer.putPreparedSnapshot(namespace, snapshot)
+      if (cachedId) {
+        snapshotId = cachedId
+      }
+    }
+  }
+
+  if (ctx.invalidJson || req.signal.aborted) {
+    return formatRawPrepareResponse(NOOP_PREPARE_RESULT, snapshotId)
+  }
+
+  const respondNoopOrReplay = (): Response =>
+    formatRawPrepareResponse(
+      injectionStore.recordNoopOrReplay({
+        db: dbPool.getDb(namespace),
+        ctx
+      }),
+      snapshotId
+    )
+
+  if (
+    !ctx.eligible
+    || ctx.kind === 'noop'
+    || ctx.kind === 'compaction'
+    || ctx.kind === 'replay'
+  ) {
+    return respondNoopOrReplay()
+  }
+
+  if (ctx.kind === 'failure' && ctx.failure) {
+    const adapters = createNamespaceAdapters({
+      namespace,
+      dbPool,
+      vectorCache,
+      provider,
+      embeddingDim: baseEmbedder.dimensions,
+      clock
+    })
+
+    const { effectiveCwd, effectiveProject } = resolveEffectiveProjectContext({
+      namespace,
+      provider,
+      sessionId: ctx.sessionId,
+      cwd: ctx.cwd,
+      portableProject: ctx.portableProject,
+      dbPool,
+      clock
+    })
+
+    const failRes = await runFailedBashLookup({
+      store: adapters.store,
+      settingsStore: adapters.settingsStore,
+      toolName: ctx.failure.toolName,
+      command: ctx.failure.command,
+      errorText: ctx.failure.errorText,
+      cwd: effectiveCwd,
+      project: effectiveProject,
+      sessionId: ctx.sessionId,
+      provider,
+      sessionStore: adapters.sessionStore,
+      signal: req.signal,
+      ...(requestStartMs !== undefined ? { requestStartMs } : {}),
+      ...(retrievalBudgetMs !== undefined ? { retrievalBudgetMs } : {}),
+      clock
+    })
+
+    if (req.signal.aborted) {
+      return formatRawPrepareResponse(NOOP_PREPARE_RESULT, snapshotId)
+    }
+
+    if (!failRes.aborted && failRes.context && failRes.matchedIds.length > 0) {
+      return commitFreshInjectionAndFormat({
+        ctx,
+        kind: 'failure',
+        injectedText: failRes.context,
+        memoryIds: failRes.matchedIds,
+        records: failRes.records,
+        settings: failRes.settings,
+        namespace,
+        dbPool,
+        vectorCache,
+        injectionStore,
+        clock,
+        signal: req.signal,
+        snapshotId
+      })
+    }
+
+    // Bug #1 replay-first guarantee: even on budget exhaustion or empty failure lookup,
+    // preserve and return any already-replayed historical anchors while the socket is open.
+    return respondNoopOrReplay()
+  }
+
+  if (ctx.kind === 'prompt' && ctx.prompt) {
+    const { effectiveCwd, effectiveProject, onlySharedScopes } =
+      resolveEffectiveProjectContext({
+        namespace,
+        provider,
+        sessionId: ctx.sessionId,
+        cwd: ctx.cwd,
+        portableProject: ctx.portableProject,
+        dbPool,
+        clock
+      })
+
+    const ret = await runPromptRetrieval({
+      namespace,
+      dbPool,
+      vectorCache,
+      baseEmbedder,
+      openRouterApiKey,
+      llm,
+      sessionId: ctx.sessionId,
+      provider,
+      prompt: ctx.prompt.cleanText,
+      turns: ctx.prompt.turns,
+      cwd: effectiveCwd,
+      project: effectiveProject,
+      onlySharedScopes,
+      signal: req.signal,
+      ...(requestStartMs !== undefined ? { requestStartMs } : {}),
+      ...(retrievalBudgetMs !== undefined ? { retrievalBudgetMs } : {}),
+      clock
+    })
+
+    if (req.signal.aborted) {
+      return formatRawPrepareResponse(NOOP_PREPARE_RESULT, snapshotId)
+    }
+
+    if (ret.status === 'injected' && ret.context && ret.injectedIds.length > 0) {
+      return commitFreshInjectionAndFormat({
+        ctx,
+        kind: 'prompt',
+        injectedText: ret.context,
+        memoryIds: ret.injectedIds,
+        records: ret.injectedRecords,
+        settings: ret.settings,
+        expectedRetrievalStateVersion: ret.suppressionWritebackVersion,
+        promptText: ctx.prompt.cleanText,
+        namespace,
+        dbPool,
+        vectorCache,
+        injectionStore,
+        clock,
+        signal: req.signal,
+        snapshotId
+      })
+    }
+
+    // Bug #1 replay-first guarantee: even if arrival retrieval budget expired (`status: 'aborted'`),
+    // preserve and return any replayed historical anchors while the socket is open.
+    return respondNoopOrReplay()
+  }
+
+  return respondNoopOrReplay()
+}

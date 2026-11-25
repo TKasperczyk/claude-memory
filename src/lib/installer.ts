@@ -1,8 +1,8 @@
 import fs from 'fs'
 import path from 'path'
 import { SKIP_MARKER, SKIP_EXTRACTION_MARKER, REMEMBER_MARKER, getCommandFilePath } from './claude-commands.js'
-import { readFileIfExists } from './shared.js'
-import { isPlainObject } from './parsing.js'
+import { readFileIfExists } from './node-runtime.js'
+import { isPlainObject } from '@claude-memory/core'
 import { canonicalizePath } from './paths.js'
 import {
   getDistArtifactRelativePath,
@@ -12,9 +12,21 @@ import {
   HOOK_MATCHERS,
   HOOK_SCRIPTS
 } from './runtime-artifacts.js'
-import type { CommandStatus, HookEvent, HookStatus, InstallationStatus, McpStatus } from '../../shared/types.js'
+import type {
+  CommandStatus,
+  HookEvent,
+  HookStatus,
+  InstallationStatus,
+  McpStatus
+} from './types.js'
 
-export type { CommandStatus, HookEvent, HookStatus, InstallationStatus, McpStatus } from '../../shared/types.js'
+export type {
+  CommandStatus,
+  HookEvent,
+  HookStatus,
+  InstallationStatus,
+  McpStatus
+} from './types.js'
 
 type HookDefinition = {
   script: string

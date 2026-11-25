@@ -2,9 +2,9 @@
 
 import fs from 'fs'
 import { appendMemoryWriteHint, createMemoryWriteHint } from '../lib/memory-write-hints.js'
-import { isPlainObject } from '../lib/parsing.js'
+import { isPlainObject } from '@claude-memory/core'
 import { loadSettings } from '../lib/settings.js'
-import { isProcessEntrypoint } from '../lib/shared.js'
+import { isProcessEntrypoint } from '../lib/node-runtime.js'
 
 export const MEMORY_WRITE_STDIN_MAX_BYTES = 10 * 1024 * 1024
 

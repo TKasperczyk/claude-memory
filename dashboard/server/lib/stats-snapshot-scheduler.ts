@@ -1,6 +1,9 @@
 import { buildMemoryStats } from '../../../src/lib/memory-stats.js'
 import { saveStatsSnapshotIfNeeded } from '../../../src/lib/stats-snapshots.js'
-import { DAY_MS, startOfDayUtc } from '../../../src/lib/time-buckets.js'
+import {
+  DAY_MS,
+  startOfDayUtc
+} from '@claude-memory/core'
 import type { Config } from '../../../src/lib/types.js'
 import { createLogger } from './logger.js'
 

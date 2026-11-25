@@ -9,7 +9,7 @@ import { loadConfig } from '../src/lib/config.js'
 import { batchUpdateRecords, closeLanceDB, escapeFilterValue, initLanceDB, iterateRecords } from '../src/lib/lancedb.js'
 import { ensureClient } from '../src/lib/lancedb-client.js'
 import { MIGRATION_COLUMNS } from '../src/lib/lancedb-schema.js'
-import { isProcessEntrypoint } from '../src/lib/shared.js'
+import { isProcessEntrypoint } from '../src/lib/node-runtime.js'
 import type { Config, MemoryRecord } from '../src/lib/types.js'
 
 const REPAIR_COLUMN_NAMES = ['deprecated_at', 'deprecated_reason', 'superseding_record_id'] as const

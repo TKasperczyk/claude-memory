@@ -1,4 +1,8 @@
-import { asInteger, asNumber, isPlainObject } from './parsing.js'
+import {
+  asInteger,
+  asNumber,
+  isPlainObject
+} from '@claude-memory/core'
 import { JsonStore } from './file-store.js'
 import {
   buildTimeBuckets,
@@ -7,11 +11,11 @@ import {
   toDateKeyUtc,
   DAY_MS,
   type TimeBucketPeriod
-} from './time-buckets.js'
+} from '@claude-memory/core'
 import type {
   MemoryStatsSummary,
   StatsSnapshot
-} from '../../shared/types.js'
+} from '@claude-memory/core'
 
 const SNAPSHOT_SUFFIX = '.json'
 const SNAPSHOT_RETENTION_DAYS = 180

@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
-import { BaseLogger, type LogLineFormatter } from '../src/lib/logger-base.js'
+import {
+  BaseLogger,
+  type LogLineFormatter
+} from '@claude-memory/core'
 
 class TestLogger extends BaseLogger {
   constructor(formatter: LogLineFormatter) {

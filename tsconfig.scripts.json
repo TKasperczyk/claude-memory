@@ -5,6 +5,6 @@
     "noEmit": true,
     "declaration": false
   },
-  "include": ["scripts/**/*", "src/**/*", "shared/**/*"],
+  "include": ["scripts/**/*", "src/**/*"],
   "exclude": ["node_modules", "dist"]
 }

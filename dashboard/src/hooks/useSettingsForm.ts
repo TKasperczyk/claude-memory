@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { validateFieldValue, type RetrievalSettingsFormState, type SettingsField } from '@/components/SettingsPanel'
-import { MAINTENANCE_GROUPS, MODEL_FIELDS, RETRIEVAL_FIELDS } from '../../../src/lib/settings-schema.js'
+import {
+  MAINTENANCE_GROUPS,
+  MODEL_FIELDS,
+  RETRIEVAL_FIELDS
+} from '@claude-memory/core'
 import { useSettings, useSettingsDefaults } from '@/hooks/queries'
 import { resetSettings, updateSettings, type Settings } from '@/lib/api'
 

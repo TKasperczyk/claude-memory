@@ -1,8 +1,11 @@
 import path from 'path'
 import { DEFAULT_CONFIG, createConfig, type Config } from './types.js'
 import { readJsonFileSafe } from './json.js'
-import { asStringArray, isPlainObject } from './parsing.js'
-import { isValidTableName } from './shared.js'
+import {
+  asStringArray,
+  isPlainObject
+} from '@claude-memory/core'
+import { isValidTableName } from '@claude-memory/core'
 import { loadSettings } from './settings.js'
 import { canonicalizePath, CLAUDE_MEMORY_ROOT } from './paths.js'
 

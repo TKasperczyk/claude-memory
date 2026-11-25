@@ -1,9 +1,6 @@
 import type {
-  CommandStatus,
   ExtractionReview,
   ExtractionRun,
-  HookEvent,
-  HookStatus,
   InjectionPromptEntry,
   InjectionReview,
   InjectionSessionRecord,
@@ -11,7 +8,6 @@ import type {
   MaintenanceRun,
   MaintenanceReview,
   MaintenanceSettings,
-  McpStatus,
   MemoryRecord,
   MemoryStatsSummary,
   NearMissRecord,
@@ -26,9 +22,32 @@ import type {
   StatsSnapshot,
   TokenUsageActivity,
   TokenUsageSource
-} from '../../../shared/types.js'
-export type { MaintenanceRunSummary, MaintenanceTrigger } from '../../../shared/types.js'
+} from '@claude-memory/core'
+export type {
+  MaintenanceRunSummary,
+  MaintenanceTrigger
+} from '@claude-memory/core'
 import { readSseStream } from './sse'
+
+export type HookEvent = 'UserPromptSubmit' | 'SessionEnd' | 'PreCompact' | 'PostToolUse' | 'PostToolUseFailure'
+
+export interface HookStatusEntry {
+  installed: boolean
+  configured: string | null
+  expected: string
+}
+
+export interface CommandStatusEntry {
+  installed: boolean
+  modified: boolean
+  path: string
+}
+
+export interface McpStatus {
+  installed: boolean
+  configured: string | null
+  expected: string
+}
 
 export type {
   BaseRecord,
@@ -40,7 +59,6 @@ export type {
   ExtractionReview,
   ExtractionReviewIssue,
   ExtractionRun,
-  HookEvent,
   InjectedMemoryEntry,
   InjectedMemoryVerdict,
   InjectionReview,
@@ -79,10 +97,8 @@ export type {
   TokenUsageSource,
   WarningRecord,
   WarningSeverity
-} from '../../../shared/types.js'
+} from '@claude-memory/core'
 
-export type HookStatusEntry = HookStatus
-export type CommandStatusEntry = CommandStatus
 export type SessionPromptEntry = InjectionPromptEntry
 export type SessionRecord = InjectionSessionRecord
 

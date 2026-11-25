@@ -1,5 +1,5 @@
 import { SettingsPanel } from '@/components/SettingsPanel'
-import { MODEL_FIELDS } from '../../../../src/lib/settings-schema.js'
+import { MODEL_FIELDS } from '@claude-memory/core'
 import type { Settings } from '@/lib/api'
 
 export default function ModelSettingsSection({

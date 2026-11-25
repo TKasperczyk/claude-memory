@@ -1,0 +1,257 @@
+import { getRecordExactTextParts, getRecordFtsTextParts } from './record-fields.js'
+import { getRecordSummary, type RecordSummarySource } from './record-summary.js'
+import { type HybridSearchResult, type MemoryRecord, type RecordType } from './types.js'
+
+export function looksLikeCommand(line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed) return false
+
+  if (trimmed.startsWith('./') || trimmed.startsWith('/') || trimmed.startsWith('~/')) {
+    return true
+  }
+
+  const first = trimmed.split(/\s+/)[0]
+  if (!first) return false
+
+  if (/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(first)) {
+    return true
+  }
+
+  return false
+}
+
+export function normalizeStep(step: string): string {
+  return step
+    .replace(/^\s*[-*]\s+/, '')
+    .replace(/^\s*\d+\.\s+/, '')
+    .replace(/^\s*\d+\)\s+/, '')
+    .replace(/^\s*[$>#]\s+/, '')
+    .trim()
+}
+
+export function buildExactText(record: MemoryRecord): string {
+  return getRecordExactTextParts(record).filter(Boolean).join('\n')
+}
+
+export function buildSearchText(record: MemoryRecord): string {
+  return getRecordFtsTextParts(record)
+    .map(part => (typeof part === 'string' ? part.trim() : ''))
+    .filter(Boolean)
+    .join('\n')
+}
+
+export function normalizeExactText(value: string): string {
+  return value.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
+}
+
+export const LANCEDB_TABLE_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
+
+export function isValidTableName(name: string): boolean {
+  return LANCEDB_TABLE_NAME_PATTERN.test(name)
+}
+
+function sanitizePathSegment(value: string, fallback: string = '_'): string {
+  const sanitized = value
+    .replace(/[\0\\/]/g, '_')
+    .replace(/\.\./g, '_')
+    .replace(/^\.+/, dots => '_'.repeat(dots.length))
+  return sanitized.length > 0 ? sanitized : fallback
+}
+
+export function sanitizeRunId(runId: string): string {
+  return sanitizePathSegment(runId)
+}
+
+export function sanitizeSessionId(sessionId: string): string {
+  return sanitizePathSegment(sessionId)
+}
+
+export function escapeFilterValue(value: string): string {
+  return value.replace(/'/g, "''")
+}
+
+export const MEMORY_ID_PREFIX_LENGTH = 8
+
+export function getMemoryIdPrefix(id: string): string {
+  return id.slice(0, MEMORY_ID_PREFIX_LENGTH)
+}
+
+export function stripRecordEmbedding<T extends MemoryRecord>(record: T): T {
+  const { embedding: _embedding, ...rest } = record
+  return rest as T
+}
+
+export function stripSearchResultEmbedding<T extends HybridSearchResult>(result: T): T {
+  return {
+    ...result,
+    record: stripRecordEmbedding(result.record)
+  }
+}
+
+const UNKNOWN_RECORD_SUMMARY: Record<RecordType, string> = {
+  command: 'unknown command',
+  error: 'unknown error',
+  discovery: 'unknown discovery',
+  procedure: 'unknown procedure',
+  warning: 'unknown warning'
+}
+
+export function buildRecordSnippet(record: {
+  type: string
+  command?: string
+  errorText?: string
+  what?: string
+  name?: string
+  avoid?: string
+  useInstead?: string
+}): string {
+  const summary = getRecordSummary(record as RecordSummarySource)
+  if (summary !== undefined) return summary
+  const fallback = UNKNOWN_RECORD_SUMMARY[record.type as RecordType]
+  if (fallback) return fallback
+  return `${record.type} record`
+}
+
+export function truncateSnippet(value: string, maxLength: number = 120): string {
+  const cleaned = value.replace(/\s+/g, ' ').trim()
+  if (!Number.isFinite(maxLength) || maxLength <= 0) return ''
+  const limit = Math.floor(maxLength)
+  if (limit <= 0) return ''
+  if (cleaned.length <= limit) return cleaned
+  if (limit <= 3) return cleaned.slice(0, limit)
+  return `${cleaned.slice(0, limit - 3)}...`
+}
+
+export function truncateText(value: string, maxLength: number): string {
+  if (!Number.isFinite(maxLength) || maxLength <= 0) return ''
+  const limit = Math.floor(maxLength)
+  if (limit <= 0) return ''
+  if (value.length <= limit) return value
+  if (limit <= 3) return value.slice(0, limit)
+  return value.slice(0, limit - 3) + '...'
+}
+
+export function truncateTextWithMarker(
+  value: string | undefined,
+  maxLength: number,
+  options: { tailLength?: number; marker?: string } = {}
+): string {
+  if (!value) return ''
+  if (!Number.isFinite(maxLength) || maxLength <= 0) return ''
+  const limit = Math.floor(maxLength)
+  if (limit <= 0) return ''
+  if (value.length <= limit) return value
+  const rawTail = options.tailLength ?? 500
+  const tailLength = Number.isFinite(rawTail) && rawTail > 0 ? Math.min(Math.floor(rawTail), limit) : 0
+  const marker = options.marker ?? '\n...[truncated]...\n'
+  if (tailLength === 0) {
+    return `${value.slice(0, limit)}${marker}`
+  }
+  const head = value.slice(0, Math.max(0, limit - tailLength))
+  const tail = value.slice(-tailLength)
+  return `${head}${marker}${tail}`
+}
+
+export function buildCandidateRecord(
+  record: MemoryRecord,
+  reason: string,
+  details?: Record<string, number | string | boolean>
+) {
+  const candidate = {
+    id: record.id,
+    type: record.type,
+    snippet: truncateSnippet(buildRecordSnippet(record)),
+    reason
+  }
+  if (details) {
+    return { ...candidate, details }
+  }
+  return candidate
+}
+
+export function truncateWithTail(value: string, maxLength: number, tailLength: number = 300): string {
+  if (!Number.isFinite(maxLength) || maxLength <= 0) return ''
+  const limit = Math.floor(maxLength)
+  if (limit <= 0) return ''
+  if (value.length <= limit) return value
+  if (limit <= 3) return value.slice(0, limit)
+  const safeTail = Number.isFinite(tailLength) && tailLength > 0 ? Math.min(Math.floor(tailLength), limit) : 0
+  if (safeTail === 0) return `${value.slice(0, Math.max(0, limit - 3))}...`
+  const head = value.slice(0, Math.max(0, limit - safeTail))
+  const tail = value.slice(-safeTail)
+  return `${head}\n...\n${tail}`
+}
+
+export type TimeoutResult<T> =
+  | { completed: true; timedOut: false; value: T }
+  | { completed: false; timedOut: boolean }
+
+export async function withTimeout<T>(
+  task: (signal: AbortSignal) => Promise<T>,
+  options: { timeoutMs?: number; signal?: AbortSignal; onTimeout?: () => void } = {}
+): Promise<TimeoutResult<T>> {
+  const { timeoutMs, signal: externalSignal, onTimeout } = options
+
+  if (externalSignal?.aborted) {
+    return { completed: false, timedOut: false }
+  }
+
+  const controller = new AbortController()
+  let timeoutId: ReturnType<typeof setTimeout> | null = null
+  let timedOut = false
+
+  const abort = (): void => {
+    if (!controller.signal.aborted) {
+      controller.abort()
+    }
+  }
+
+  const onExternalAbort = (): void => {
+    abort()
+  }
+
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+
+  if (timeoutMs && timeoutMs > 0) {
+    timeoutId = setTimeout(() => {
+      timedOut = true
+      abort()
+      if (onTimeout) {
+        try {
+          onTimeout()
+        } catch (error) {
+          console.error('[claude-memory] Timeout cleanup failed:', error)
+        }
+      }
+    }, timeoutMs)
+  }
+
+  let onAbort: (() => void) | null = null
+  const abortPromise = new Promise<{ completed: false; timedOut: boolean }>(resolve => {
+    if (controller.signal.aborted) {
+      resolve({ completed: false, timedOut })
+      return
+    }
+    onAbort = () => resolve({ completed: false, timedOut })
+    controller.signal.addEventListener('abort', onAbort, { once: true })
+  })
+
+  const taskPromise = task(controller.signal)
+    .then(value => ({ completed: true as const, timedOut: false as const, value }))
+    .catch(error => {
+      if (controller.signal.aborted) {
+        return { completed: false as const, timedOut }
+      }
+      throw error
+    })
+
+  try {
+    return await Promise.race([taskPromise, abortPromise])
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId)
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
+    if (onAbort) controller.signal.removeEventListener('abort', onAbort)
+  }
+}

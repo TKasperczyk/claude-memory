@@ -7,10 +7,13 @@
     "claude-memory-mcp": "./dist/mcp-server.js"
   },
   "scripts": {
+    "prepare": "node -e \"const fs=require('node:fs'),cp=require('node:child_process');if(fs.existsSync('packages/core/src')&&!fs.existsSync('packages/core/dist/index.js')){cp.execSync('pnpm run build:core',{stdio:'inherit'})}\"",
     "prebuild": "tsx -e \"import fs from 'node:fs'; import { getBuildStampPath } from './src/lib/runtime-artifacts.ts'; fs.rmSync(getBuildStampPath(process.cwd()), { force: true })\"",
-    "build": "tsc && pnpm run -C dashboard build",
+    "build:core": "tsc -p packages/core/tsconfig.json",
+    "typecheck:core": "tsc --noEmit -p packages/core/tsconfig.json",
+    "build": "pnpm run build:core && tsc && pnpm run -C dashboard build",
     "postbuild": "tsx -e \"import { writeBuildStamp } from './src/lib/self-update.ts'; writeBuildStamp(process.cwd(), 'cli')\"",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.scripts.json --noEmit",
+    "typecheck": "pnpm run typecheck:core && tsc --noEmit && tsc -p tsconfig.scripts.json --noEmit && pnpm -C dashboard exec tsc -p tsconfig.node.json --noEmit",
     "dev": "tsx watch src/",
     "dashboard": "pnpm run -C dashboard start",
     "dashboard:build": "pnpm run -C dashboard build",
@@ -18,7 +21,7 @@
     "dashboard:prod": "NODE_ENV=production pnpm run -C dashboard server",
     "wizard": "tsx src/setup.ts",
     "maintenance": "tsx src/maintenance.ts",
-    "self-update": "tsx src/self-update.ts",
+    "self-update": "node -e \"const fs=require('node:fs'),cp=require('node:child_process');if(fs.existsSync('packages/core/src')&&!fs.existsSync('packages/core/dist/index.js')){cp.execSync('pnpm run build:core',{stdio:'inherit'})}\" && tsx src/self-update.ts",
     "audit": "tsx scripts/gemini-audit.ts",
     "audit:auto": "tsx scripts/gemini-audit.ts --auto",
     "apply-audit": "tsx scripts/apply-audit.ts",
@@ -30,6 +33,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.52.0",
+    "@claude-memory/core": "workspace:*",
     "@lancedb/lancedb": "^0.26.2",
     "@modelcontextprotocol/sdk": "^1.27.0",
     "apache-arrow": "^21.1.0",

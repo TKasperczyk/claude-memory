@@ -8,20 +8,20 @@ import {
   getRecord,
   insertRecord,
   queryRecords,
-  resetCollection,
-  updateRecord
+  resetCollection
 } from '../../../src/lib/lancedb.js'
+import { createLanceDbMemoryStore } from '../../../src/lib/core-adapters.js'
 import { embed } from '../../../src/lib/embed.js'
 import { markDeprecated } from '../../../src/lib/maintenance/operations.js'
 import { buildMemoryStats } from '../../../src/lib/memory-stats.js'
 import { getRetrievalActivity } from '../../../src/lib/retrieval-events.js'
 import { getTokenUsageActivity, backfillFromExtractionRuns } from '../../../src/lib/token-usage-events.js'
 import { getStatsHistory } from '../../../src/lib/stats-snapshots.js'
-import type { TimeBucketPeriod } from '../../../src/lib/time-buckets.js'
+import { restoreMemoryCore, type TimeBucketPeriod } from '@claude-memory/core'
 import { searchRankedCandidates } from '../../../src/lib/ranked-search.js'
 import { loadSettings } from '../../../src/lib/settings.js'
 import { canonicalizePath } from '../../../src/lib/paths.js'
-import { stripRecordEmbedding } from '../../../src/lib/shared.js'
+import { stripRecordEmbedding } from '@claude-memory/core'
 import { EMBEDDING_DIM } from '../../../src/lib/types.js'
 import {
   asBoolean,
@@ -32,8 +32,12 @@ import {
   asSeverity,
   asStringArray,
   asTrimmedString
-} from '../../../src/lib/parsing.js'
-import type { MemoryRecord, RecordType, TokenUsageSource } from '../../../shared/types.js'
+} from '@claude-memory/core'
+import type {
+  MemoryRecord,
+  RecordType,
+  TokenUsageSource
+} from '@claude-memory/core'
 import type { ServerContext } from '../context.js'
 import { createLogger } from '../lib/logger.js'
 import {
@@ -187,13 +191,17 @@ export function createMemoryRouter(context: ServerContext): express.Router {
   router.post('/api/memories/:id/restore', async (req, res) => {
     try {
       const config = await ensureConfigInitialized(req, getBaseConfig())
-      const record = await getRecord(req.params.id, config)
-      if (!record) {
-        return res.status(404).json({ error: 'Memory not found' })
+      const result = await restoreMemoryCore(
+        { id: req.params.id },
+        { store: createLanceDbMemoryStore(config) }
+      )
+      if (!result.ok) {
+        if (result.code === 'not_found' || result.code === 'invalid_id') {
+          return res.status(404).json({ error: 'Memory not found' })
+        }
+        throw result.cause ?? new Error(result.message)
       }
-      await updateRecord(req.params.id, { deprecated: false }, config)
-      const restored = await getRecord(req.params.id, config)
-      res.json({ success: true, record: restored })
+      res.json({ success: true, record: result.record })
     } catch (error) {
       logger.error('Failed to restore memory', error)
       res.status(500).json({ error: 'Failed to restore memory' })
@@ -259,9 +267,10 @@ export function createMemoryRouter(context: ServerContext): express.Router {
       if (hasEmbedding && !embedding) {
         return res.status(400).json({ error: 'embedding must be an array of numbers' })
       }
-      if (embedding && embedding.length !== EMBEDDING_DIM) {
+      const expectedDim = config.embeddings.dimensions ?? EMBEDDING_DIM
+      if (embedding && embedding.length !== expectedDim) {
         return res.status(400).json({
-          error: `embedding must be length ${EMBEDDING_DIM}`
+          error: `embedding must be length ${expectedDim}`
         })
       }
 

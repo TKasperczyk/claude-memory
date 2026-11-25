@@ -1,5 +1,5 @@
 import type { MemoryRecord } from '@/lib/api'
-import { getRecordSummary } from '../../../src/lib/record-summary.js'
+import { getRecordSummary } from '@claude-memory/core'
 
 export const TYPE_COLORS: Record<MemoryRecord['type'], string> = {
   command: 'hsl(var(--type-command))',

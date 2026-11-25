@@ -1,4 +1,7 @@
-export type { MaintenanceCandidateGroup, MaintenanceCandidateRecord } from '../../../shared/types.js'
+export type {
+  MaintenanceCandidateGroup,
+  MaintenanceCandidateRecord
+} from '@claude-memory/core'
 
 export { GLOBAL_PROMOTION_MIN_CONFIDENCE } from './operations.js'
 
@@ -13,10 +16,8 @@ export {
 
 export {
   markDeprecated,
-  promoteToGlobal,
   checkGlobalPromotion,
-  isConfidenceSufficient,
-  runWarningSynthesis
+  isConfidenceSufficient
 } from './operations.js'
 
 export {
@@ -25,9 +26,7 @@ export {
   consolidateCluster,
   resolveMergeGroups,
   pickConsolidationFallback,
-  pickCrossTypeFallback,
-  llmVerifyConsolidation,
-  selectCrossTypeRepresentative
+  llmVerifyConsolidation
 } from './consolidation.js'
 
 export {

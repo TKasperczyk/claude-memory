@@ -13,7 +13,7 @@ import {
 import { DEFAULT_CONFIG, EMBEDDING_DIM, type Config, type DiscoveryRecord, type ErrorRecord, type CommandRecord } from '../src/lib/types.js'
 import { expandViaRelations } from '../src/lib/retrieval.js'
 import { readPrePromptTelemetry, recordPrePromptTelemetry, resetPrePromptTelemetryStores } from '../src/lib/pre-prompt-telemetry.js'
-import { buildSearchText } from '../src/lib/shared.js'
+import { buildSearchText } from '@claude-memory/core'
 
 function unitVector(axis: number): number[] {
   const v = new Array(EMBEDDING_DIM).fill(0)

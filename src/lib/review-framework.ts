@@ -1,14 +1,21 @@
 import type Anthropic from '@anthropic-ai/sdk'
-import { CLAUDE_CODE_SYSTEM_PROMPT, createAnthropicClient } from './anthropic.js'
-import { buildCacheControl } from './prompt-cache.js'
-import { applyToolUseDelta, finalizeToolUses, type ToolUseAccumulator } from './anthropic-stream.js'
+import { CLAUDE_CODE_SYSTEM_PROMPT, buildCacheControl, createAnthropicClient } from './anthropic.js'
+import {
+  applyToolUseDelta,
+  finalizeToolUses,
+  type ToolUseAccumulator
+} from '@claude-memory/core'
 import {
   buildToolCallParams,
   clampModelMaxTokens,
   computeMaxTokensWithThinkingHeadroom,
   getModelCapabilities
-} from './model-capabilities.js'
-import { isToolUseBlock, unwrapSingleKeyPayload, type ToolUseBlock } from './parsing.js'
+} from '@claude-memory/core'
+import {
+  isToolUseBlock,
+  unwrapSingleKeyPayload,
+  type ToolUseBlock
+} from '@claude-memory/core'
 import { recordTokenUsageEventsAsync, recordTokenUsageFromResponse } from './token-usage-events.js'
 import { type Config } from './types.js'
 

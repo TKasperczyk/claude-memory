@@ -14,7 +14,7 @@ import { canonicalizePath } from './paths.js'
 import { handlePrePrompt } from './retrieval.js'
 import { markInjectedForSuppression } from './session-tracking.js'
 import { loadSettings, type RetrievalSettings } from './settings.js'
-import { stripRecordEmbedding } from './shared.js'
+import { stripRecordEmbedding } from '@claude-memory/core'
 import type { Config, MemoryRecord, PostToolUseFailureInput, PrePromptInput } from './types.js'
 
 export { DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_DAEMON_PID_PATH, getDaemonSocketPath, queryDaemon }

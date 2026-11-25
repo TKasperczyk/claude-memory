@@ -3,11 +3,13 @@
  */
 
 import https from 'https'
+import { ensureEmbeddingDim, withTimeout } from '@claude-memory/core'
 import { DEFAULT_CONFIG, EMBEDDING_DIM, type Config } from './types.js'
-import { withTimeout } from './shared.js'
 import { createLogger } from './logger.js'
 const logger = createLogger('embed')
 const DEFAULT_TIMEOUT_MS = 30000
+
+export { ensureEmbeddingDim }
 
 const config: Config = DEFAULT_CONFIG
 let insecureHttpsAgent: https.Agent | null = null
@@ -110,10 +112,10 @@ export async function embed(
 export async function embedBatch(
   texts: string[],
   cfg: Config = config,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<number[][]> {
   if (texts.length === 0) return []
-  return requestEmbeddings(texts, cfg, options?.signal)
+  return requestEmbeddings(texts, cfg, options?.signal, options?.timeoutMs)
 }
 
 async function requestEmbeddings(
@@ -122,6 +124,7 @@ async function requestEmbeddings(
   signal?: AbortSignal,
   timeoutMs: number = DEFAULT_TIMEOUT_MS
 ): Promise<number[][]> {
+  const expectedDim = cfg.embeddings.dimensions ?? EMBEDDING_DIM
   logger.debug(`Embedding request → ${cfg.embeddings.baseUrl} model=${cfg.embeddings.model}`)
 
   const result = await withTimeout(async (timeoutSignal) => {
@@ -133,6 +136,7 @@ async function requestEmbeddings(
     const payload = JSON.stringify({
       input,
       model: cfg.embeddings.model,
+      ...(cfg.embeddings.dimensions !== undefined ? { dimensions: cfg.embeddings.dimensions } : {}),
       ...(cfg.embeddings.provider ? { provider: cfg.embeddings.provider } : {})
     })
     const response = cfg.embeddings.insecure && /^https:\/\//i.test(endpoint)
@@ -157,7 +161,7 @@ async function requestEmbeddings(
       if (!item.embedding || !Array.isArray(item.embedding)) {
         throw new Error(`Embedding response missing vector at index ${index}`)
       }
-      ensureEmbeddingDim(item.embedding)
+      ensureEmbeddingDim(item.embedding, expectedDim)
       return item.embedding
     })
 
@@ -176,10 +180,4 @@ async function requestEmbeddings(
   }
 
   return result.value
-}
-
-export function ensureEmbeddingDim(embedding: number[]): void {
-  if (embedding.length !== EMBEDDING_DIM) {
-    throw new Error(`Embedding dimension mismatch: expected ${EMBEDDING_DIM}, got ${embedding.length}`)
-  }
 }

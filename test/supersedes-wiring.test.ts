@@ -2,8 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { EMBEDDING_DIM, type CommandRecord, type TokenUsage } from '../src/lib/types.js'
 import { handlePostSession, buildUpdates } from '../src/hooks/post-session.js'
 import { coerceExtractionResult, extractRecords } from '../src/lib/extract.js'
-import { findSimilar, insertRecord, updateRecord } from '../src/lib/lancedb.js'
-import { markDeprecated } from '../src/lib/maintenance/operations.js'
+import { findSimilar, getRecord, insertRecord, patchRecordsByIds, updateRecord } from '../src/lib/lancedb.js'
 import { DEFAULT_CONFIG } from '../src/lib/types.js'
 import { TEST_PROJECT } from './config.js'
 import { cleanupTempFiles, createMockCommandRecord, createMockTranscript } from './helpers.js'
@@ -22,19 +21,18 @@ vi.mock('../src/lib/lancedb.js', () => ({
   buildEmbeddingInput: vi.fn(() => ''),
   escapeFilterValue: vi.fn((value: string) => value.replace(/'/g, "''")),
   findSimilar: vi.fn(),
+  getRecord: vi.fn(),
   insertRecord: vi.fn(),
+  patchRecordsByIds: vi.fn(),
   updateRecord: vi.fn()
-}))
-
-vi.mock('../src/lib/maintenance/operations.js', () => ({
-  markDeprecated: vi.fn()
 }))
 
 const mockedExtractRecords = vi.mocked(extractRecords)
 const mockedFindSimilar = vi.mocked(findSimilar)
+const mockedGetRecord = vi.mocked(getRecord)
 const mockedInsertRecord = vi.mocked(insertRecord)
+const mockedPatchRecordsByIds = vi.mocked(patchRecordsByIds)
 const mockedUpdateRecord = vi.mocked(updateRecord)
-const mockedMarkDeprecated = vi.mocked(markDeprecated)
 
 function makeEmbedding(index: number): number[] {
   const embedding = new Array<number>(EMBEDDING_DIM).fill(0)
@@ -55,13 +53,15 @@ describe('supersedes wiring', () => {
   beforeEach(() => {
     mockedExtractRecords.mockReset()
     mockedFindSimilar.mockReset()
+    mockedGetRecord.mockReset()
     mockedInsertRecord.mockReset()
+    mockedPatchRecordsByIds.mockReset()
     mockedUpdateRecord.mockReset()
-    mockedMarkDeprecated.mockReset()
     mockedFindSimilar.mockResolvedValue([])
+    mockedGetRecord.mockImplementation(async (id: string) => createMockCommandRecord({ id }))
     mockedInsertRecord.mockResolvedValue(undefined)
+    mockedPatchRecordsByIds.mockResolvedValue(1)
     mockedUpdateRecord.mockResolvedValue(true)
-    mockedMarkDeprecated.mockResolvedValue(true)
   })
 
   it('preserves incoming supersedes on dedup updates', () => {
@@ -143,10 +143,16 @@ describe('supersedes wiring', () => {
       DEFAULT_CONFIG,
       expect.anything()
     )
-    expect(mockedMarkDeprecated).toHaveBeenCalledWith(oldRecord.id, DEFAULT_CONFIG, {
-      supersedingRecordId: replacement.id,
-      reason: `extraction:superseded-by:${replacement.id}`
-    })
+    expect(mockedPatchRecordsByIds).toHaveBeenCalledWith(
+      [oldRecord.id],
+      expect.objectContaining({
+        deprecated: true,
+        deprecatedAt: expect.any(Number),
+        supersedingRecordId: replacement.id,
+        deprecatedReason: `extraction:superseded-by:${replacement.id}`
+      }),
+      DEFAULT_CONFIG
+    )
   })
 })
 

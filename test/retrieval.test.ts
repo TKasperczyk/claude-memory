@@ -6,41 +6,17 @@ import { DEFAULT_CONFIG, type HybridSearchResult, type InjectionSessionRecord, t
 import { buildKeywordQueries, expandViaRelations, extractFallbackKeywords, retrieveContext } from '../src/lib/retrieval.js'
 import { createMockCommandRecord } from './helpers.js'
 import { loadSettings } from '../src/lib/settings.js'
-import { DEFAULT_SETTINGS } from '../src/lib/settings-schema.js'
+import { DEFAULT_SETTINGS } from '@claude-memory/core'
 import { closeLanceDB, fetchRecordsByIds, hybridSearch, initLanceDB } from '../src/lib/lancedb.js'
-import { embed } from '../src/lib/embed.js'
-import { generateRetrievalQueryPlan } from '../src/lib/retrieval-query-generator.js'
+import { embed, embedBatch } from '../src/lib/embed.js'
+import { createAnthropicClient } from '../src/lib/anthropic.js'
 import { recordTokenUsageEventsAsync } from '../src/lib/token-usage-events.js'
-import { withTimeout } from '../src/lib/shared.js'
 import {
   appendRecentlyInjectedIds,
   loadSessionTracking,
   updateSessionPromptStateIfVersion,
   updateSessionRetrievalState
 } from '../src/lib/session-tracking.js'
-
-type BuildContextOptions = { diagnostic?: boolean; mmrExclusions?: unknown[] }
-
-function buildContextMock(records: unknown, _config: unknown, options?: BuildContextOptions) {
-  const scored = Array.isArray(records) ? records : []
-  if (options?.diagnostic) {
-    return {
-      context: 'mock-context',
-      injectedRecords: scored,
-      exclusions: options?.mmrExclusions ?? []
-    }
-  }
-  const normalized = scored.map((entry: any) => (entry && typeof entry === 'object' && 'record' in entry ? entry.record : entry))
-  return { context: 'mock-context', records: normalized }
-}
-
-vi.mock('../src/lib/shared.js', async () => {
-  const actual = await vi.importActual<typeof import('../src/lib/shared.js')>('../src/lib/shared.js')
-  return {
-    ...actual,
-    withTimeout: vi.fn(actual.withTimeout)
-  }
-})
 
 vi.mock('../src/lib/lancedb.js', async () => {
   const actual = await vi.importActual<typeof import('../src/lib/lancedb.js')>('../src/lib/lancedb.js')
@@ -54,11 +30,13 @@ vi.mock('../src/lib/lancedb.js', async () => {
 })
 
 vi.mock('../src/lib/embed.js', () => ({
-  embed: vi.fn()
+  embed: vi.fn(),
+  embedBatch: vi.fn()
 }))
 
-vi.mock('../src/lib/retrieval-query-generator.js', () => ({
-  generateRetrievalQueryPlan: vi.fn()
+vi.mock('../src/lib/anthropic.js', () => ({
+  CLAUDE_CODE_SYSTEM_PROMPT: 'Claude Code system prompt',
+  createAnthropicClient: vi.fn()
 }))
 
 vi.mock('../src/lib/token-usage-events.js', () => ({
@@ -76,14 +54,6 @@ vi.mock('../src/lib/session-tracking.js', async () => {
     loadSessionTracking: vi.fn(),
     updateSessionPromptStateIfVersion: vi.fn(),
     updateSessionRetrievalState: vi.fn()
-  }
-})
-
-vi.mock('../src/lib/context.js', async () => {
-  const actual = await vi.importActual<typeof import('../src/lib/context.js')>('../src/lib/context.js')
-  return {
-    ...actual,
-    buildContext: vi.fn(buildContextMock)
   }
 })
 
@@ -127,14 +97,33 @@ const mockedLoadSettings = vi.mocked(loadSettings)
 const mockedHybridSearch = vi.mocked(hybridSearch)
 const mockedFetchRecordsByIds = vi.mocked(fetchRecordsByIds)
 const mockedEmbed = vi.mocked(embed)
-const mockedGenerateRetrievalQueryPlan = vi.mocked(generateRetrievalQueryPlan)
+const mockedEmbedBatch = vi.mocked(embedBatch)
+const mockedCreateAnthropicClient = vi.mocked(createAnthropicClient)
+const mockedMessagesCreate = vi.fn()
 const mockedRecordTokenUsageEventsAsync = vi.mocked(recordTokenUsageEventsAsync)
 const mockedInitLanceDB = vi.mocked(initLanceDB)
 const mockedCloseLanceDB = vi.mocked(closeLanceDB)
-const mockedWithTimeout = vi.mocked(withTimeout)
 const mockedLoadSessionTracking = vi.mocked(loadSessionTracking)
 const mockedUpdateSessionPromptStateIfVersion = vi.mocked(updateSessionPromptStateIfVersion)
 const mockedUpdateSessionRetrievalState = vi.mocked(updateSessionRetrievalState)
+
+function mockQueryPlan(
+  plan: { resolvedQuery: string; keywordQueries: string[]; semanticQueries: string[] },
+  usage?: { input_tokens?: number; output_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number } | null
+) {
+  mockedCreateAnthropicClient.mockResolvedValue({
+    messages: { create: mockedMessagesCreate, stream: vi.fn() }
+  } as any)
+  mockedMessagesCreate.mockResolvedValue({
+    content: [{
+      type: 'tool_use',
+      id: 'toolu_query_plan',
+      name: 'emit_query_plan',
+      input: plan
+    }],
+    ...(usage === null ? {} : { usage: usage ?? { input_tokens: 10, output_tokens: 5 } })
+  })
+}
 
 const makeSettings = (overrides: Partial<RetrievalSettings> = {}): RetrievalSettings => ({
   ...BASE_SETTINGS,
@@ -178,17 +167,19 @@ const makeSession = (overrides: Partial<InjectionSessionRecord> = {}): Injection
   ...overrides
 })
 
-beforeEach(async () => {
+beforeEach(() => {
   vi.clearAllMocks()
-  const actualShared = await vi.importActual<typeof import('../src/lib/shared.js')>('../src/lib/shared.js')
   mockedLoadSettings.mockReturnValue(makeSettings())
   mockedEmbed.mockResolvedValue([0.95, 0.05])
-  mockedGenerateRetrievalQueryPlan.mockResolvedValue(null)
+  mockedEmbedBatch.mockImplementation((texts, cfg, opts) =>
+    Promise.all(texts.map(text => mockedEmbed(text, cfg, opts)))
+  )
+  mockedMessagesCreate.mockReset()
+  mockedCreateAnthropicClient.mockResolvedValue(null)
   mockedHybridSearch.mockResolvedValue([])
   mockedFetchRecordsByIds.mockResolvedValue([])
   mockedInitLanceDB.mockResolvedValue(undefined)
   mockedCloseLanceDB.mockResolvedValue(undefined)
-  mockedWithTimeout.mockImplementation(actualShared.withTimeout)
   mockedLoadSessionTracking.mockReturnValue(null)
   mockedUpdateSessionPromptStateIfVersion.mockReturnValue(makeSession({ retrievalStateVersion: 1 }))
   mockedUpdateSessionRetrievalState.mockReturnValue(null)
@@ -755,19 +746,10 @@ describe('MMR re-ranking', () => {
 
 describe('Haiku query planning', () => {
   it('uses Haiku query plan to shape keyword search', async () => {
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'How do I build the Docker image?',
-        keywordQueries: ['docker build'],
-        semanticQueries: ['Build a Docker image for this project.']
-      },
-      tokenUsage: {
-        inputTokens: 10,
-        outputTokens: 5,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: 0
-      },
-      model: 'claude-haiku-5-5'
+    mockQueryPlan({
+      resolvedQuery: 'How do I build the Docker image?',
+      keywordQueries: ['docker build'],
+      semanticQueries: ['Build a Docker image for this project.']
     })
 
     mockedHybridSearch.mockResolvedValue([])
@@ -778,11 +760,8 @@ describe('Haiku query planning', () => {
       { projectRoot: PROJECT_ROOT, settingsOverride: { enableHaikuRetrieval: true, haikuExpansionCount: 1 } }
     )
 
-    expect(mockedGenerateRetrievalQueryPlan).toHaveBeenCalledWith(
-      'How do I build it?',
-      '/tmp/fake-transcript.jsonl',
-      expect.objectContaining({ expansionCount: 1 })
-    )
+    expect(mockedMessagesCreate).toHaveBeenCalledTimes(1)
+    expect(mockedMessagesCreate.mock.calls[0]![0].messages[0].content).toContain('How do I build it?')
     expect(mockedEmbed.mock.calls.map(([query]) => query)).toEqual([
       'How do I build it?',
       'Build a Docker image for this project.'
@@ -807,19 +786,10 @@ describe('Haiku query planning', () => {
       'UniFi gateway controller container configuration',
       'docker exec MongoDB queries for UniFi gateway setup'
     ]
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'Do you remember our ubiquiti gateway docker setup?',
-        keywordQueries: ['ubiquiti', 'UniFi', 'docker', 'docker exec'],
-        semanticQueries
-      },
-      tokenUsage: {
-        inputTokens: 10,
-        outputTokens: 5,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: 0
-      },
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: 'Do you remember our ubiquiti gateway docker setup?',
+      keywordQueries: ['ubiquiti', 'UniFi', 'docker', 'docker exec'],
+      semanticQueries
     })
     mockedHybridSearch.mockResolvedValue([])
 
@@ -829,11 +799,7 @@ describe('Haiku query planning', () => {
       { projectRoot: PROJECT_ROOT, settingsOverride: { enableHaikuRetrieval: true, haikuExpansionCount: 3 } }
     )
 
-    expect(mockedGenerateRetrievalQueryPlan).toHaveBeenCalledWith(
-      'Do you remember our ubiquiti gateway docker setup?',
-      undefined,
-      expect.objectContaining({ expansionCount: 3 })
-    )
+    expect(mockedMessagesCreate).toHaveBeenCalledTimes(1)
     expect(mockedEmbed.mock.calls.map(([query]) => query)).toEqual([
       'Do you remember our ubiquiti gateway docker setup?',
       ...semanticQueries
@@ -844,23 +810,14 @@ describe('Haiku query planning', () => {
   })
 
   it('dedupes semantic expansion candidates by id and keeps max similarity', async () => {
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'Do you remember our ubiquiti gateway docker setup?',
-        keywordQueries: ['ubiquiti', 'docker'],
-        semanticQueries: [
-          'ubiquiti gateway docker setup',
-          'UniFi gateway controller container setup',
-          'docker exec MongoDB query for UniFi controller'
-        ]
-      },
-      tokenUsage: {
-        inputTokens: 10,
-        outputTokens: 5,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: 0
-      },
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: 'Do you remember our ubiquiti gateway docker setup?',
+      keywordQueries: ['ubiquiti', 'docker'],
+      semanticQueries: [
+        'ubiquiti gateway docker setup',
+        'UniFi gateway controller container setup',
+        'docker exec MongoDB query for UniFi controller'
+      ]
     })
     mockedEmbed.mockImplementation(async query => {
       if (query === 'ubiquiti gateway docker setup') return [1, 0]
@@ -902,19 +859,10 @@ describe('Haiku query planning', () => {
 
   it('keeps the full multi-variant pool only in diagnostics and globally caps actual results', async () => {
     const semanticQueries = ['variant one', 'variant two', 'variant three']
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'cap retrieval candidates',
-        keywordQueries: [],
-        semanticQueries
-      },
-      tokenUsage: {
-        inputTokens: 10,
-        outputTokens: 5,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: 0
-      },
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: 'cap retrieval candidates',
+      keywordQueries: [],
+      semanticQueries
     })
     mockedEmbed.mockImplementation(async query => {
       if (query === semanticQueries[0]) return [1, 0]
@@ -955,7 +903,7 @@ describe('Haiku query planning', () => {
   })
 
   it('falls back to prompt-based queries when Haiku is unavailable', async () => {
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue(null)
+    mockedCreateAnthropicClient.mockResolvedValue(null)
 
     const prompt = 'Need advice on deployment'
 
@@ -972,19 +920,10 @@ describe('Haiku query planning', () => {
 
   it('uses discrete fallback keywords when Haiku emits no keyword queries', async () => {
     const prompt = 'Does the skill tell you how our miconet network is set up, e.g. the two mikrotiks (arda and arda2), where the firewall is'
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: prompt,
-        keywordQueries: [],
-        semanticQueries: ['miconet network setup']
-      },
-      tokenUsage: {
-        inputTokens: 10,
-        outputTokens: 5,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: 0
-      },
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: prompt,
+      keywordQueries: [],
+      semanticQueries: ['miconet network setup']
     })
 
     await retrieveContext(
@@ -1000,14 +939,14 @@ describe('Haiku query planning', () => {
   })
 
   it('skips token usage recording when query plan omits token usage', async () => {
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
+    mockQueryPlan(
+      {
         resolvedQuery: 'How do I deploy?',
         keywordQueries: ['deploy'],
         semanticQueries: ['Deployment workflow']
       },
-      model: 'claude-haiku-4-5-20251001'
-    } as any)
+      null
+    )
 
     mockedHybridSearch.mockResolvedValue([])
 
@@ -1258,19 +1197,10 @@ describe('Semantic anchor gate', () => {
   it('does not let a topicalized Haiku query open the raw-prompt anchor gate', async () => {
     const plannedOnly = makeResult('planned-only', [1, 0], 0.82, 0.82, true)
     plannedOnly.record.project = PROJECT_ROOT
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'Continue discussing the retrieval pipeline',
-        keywordQueries: ['retrieval pipeline'],
-        semanticQueries: ['Technical details of the retrieval pipeline']
-      },
-      tokenUsage: {
-        inputTokens: 10,
-        outputTokens: 5,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: 0
-      },
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: 'Continue discussing the retrieval pipeline',
+      keywordQueries: ['retrieval pipeline'],
+      semanticQueries: ['Technical details of the retrieval pipeline']
     })
     mockedEmbed.mockImplementation(async query => query === 'u there?' ? [0, 1] : [1, 0])
     mockedHybridSearch.mockImplementation(async params => {
@@ -1299,19 +1229,10 @@ describe('Semantic anchor gate', () => {
   it('preserves a raw-needle match with low Haiku similarity and gates it on raw cosine', async () => {
     const rawKeyword = makeResult('raw-keyword', [0, 1], 1, 0, true)
     rawKeyword.record.project = PROJECT_ROOT
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'General firewall implementation details',
-        keywordQueries: ['implementation details'],
-        semanticQueries: ['General firewall implementation details']
-      },
-      tokenUsage: {
-        inputTokens: 10,
-        outputTokens: 5,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: 0
-      },
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: 'General firewall implementation details',
+      keywordQueries: ['implementation details'],
+      semanticQueries: ['General firewall implementation details']
     })
     mockedEmbed.mockImplementation(async query => query === 'miconet firewall' ? [0, 1] : [1, 0])
     mockedHybridSearch.mockImplementation(async params => {
@@ -1341,19 +1262,10 @@ describe('Semantic anchor gate', () => {
     rawKeyword.record.project = PROJECT_ROOT
     const plannedKeyword = makeResult('planned-keyword', [1, 0], 0.8, 0.8, true)
     plannedKeyword.record.project = PROJECT_ROOT
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'Miconet firewall implementation details',
-        keywordQueries: ['implementation details'],
-        semanticQueries: ['Miconet firewall implementation details']
-      },
-      tokenUsage: {
-        inputTokens: 10,
-        outputTokens: 5,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: 0
-      },
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: 'Miconet firewall implementation details',
+      keywordQueries: ['implementation details'],
+      semanticQueries: ['Miconet firewall implementation details']
     })
     mockedEmbed.mockImplementation(async query => query === 'miconet firewall' ? [0, 1] : [1, 0])
     mockedHybridSearch.mockImplementation(async params => {
@@ -1390,19 +1302,10 @@ describe('Semantic anchor gate', () => {
     unrelatedRawKeyword.record.project = PROJECT_ROOT
     const plannedKeyword = makeResult('planned-keyword', [1, 0], 0.8, 0.8, true)
     plannedKeyword.record.project = PROJECT_ROOT
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'Miconet firewall implementation details',
-        keywordQueries: ['implementation details'],
-        semanticQueries: ['Miconet firewall implementation details']
-      },
-      tokenUsage: {
-        inputTokens: 10,
-        outputTokens: 5,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: 0
-      },
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: 'Miconet firewall implementation details',
+      keywordQueries: ['implementation details'],
+      semanticQueries: ['Miconet firewall implementation details']
     })
     mockedEmbed.mockImplementation(async query => {
       if (query === 'miconet firewall') throw new Error('raw embedding failed')
@@ -1436,20 +1339,11 @@ describe('Semantic anchor gate', () => {
 })
 
 describe('Keyword query normalization', () => {
-  const HAIKU_TOKEN_USAGE = {
-    inputTokens: 10, outputTokens: 5,
-    cacheCreationInputTokens: 0, cacheReadInputTokens: 0
-  }
-
   it('passes all keyword queries through without substring dedup', async () => {
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'p4 brain configuration',
-        keywordQueries: ['p4 brain', 'p4', 'brain'],
-        semanticQueries: ['p4 brain configuration']
-      },
-      tokenUsage: HAIKU_TOKEN_USAGE,
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: 'p4 brain configuration',
+      keywordQueries: ['p4 brain', 'p4', 'brain'],
+      semanticQueries: ['p4 brain configuration']
     })
     mockedHybridSearch.mockResolvedValue([])
 
@@ -1470,14 +1364,10 @@ describe('Keyword query normalization', () => {
   })
 
   it('extracts proper nouns from multi-word keywords', async () => {
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'Find my Jira issue about Grafana statistics',
-        keywordQueries: ['jira issue', 'grafana statistics'],
-        semanticQueries: ['Find a Jira issue about Grafana statistics']
-      },
-      tokenUsage: HAIKU_TOKEN_USAGE,
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: 'Find my Jira issue about Grafana statistics',
+      keywordQueries: ['jira issue', 'grafana statistics'],
+      semanticQueries: ['Find a Jira issue about Grafana statistics']
     })
     mockedHybridSearch.mockResolvedValue([])
 
@@ -1498,14 +1388,10 @@ describe('Keyword query normalization', () => {
   })
 
   it('does not duplicate when proper noun already present as keyword', async () => {
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'Configure Redis cluster settings',
-        keywordQueries: ['Redis cluster', 'redis', 'cluster settings'],
-        semanticQueries: ['Configure Redis cluster settings']
-      },
-      tokenUsage: HAIKU_TOKEN_USAGE,
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: 'Configure Redis cluster settings',
+      keywordQueries: ['Redis cluster', 'redis', 'cluster settings'],
+      semanticQueries: ['Configure Redis cluster settings']
     })
     mockedHybridSearch.mockResolvedValue([])
 
@@ -1524,14 +1410,10 @@ describe('Keyword query normalization', () => {
   })
 
   it('handles all-caps proper nouns like AWS and S3', async () => {
-    mockedGenerateRetrievalQueryPlan.mockResolvedValue({
-      plan: {
-        resolvedQuery: 'Configure AWS S3 bucket policy',
-        keywordQueries: ['AWS S3 bucket', 'bucket policy'],
-        semanticQueries: ['Configure AWS S3 bucket policy']
-      },
-      tokenUsage: HAIKU_TOKEN_USAGE,
-      model: 'claude-haiku-4-5-20251001'
+    mockQueryPlan({
+      resolvedQuery: 'Configure AWS S3 bucket policy',
+      keywordQueries: ['AWS S3 bucket', 'bucket policy'],
+      semanticQueries: ['Configure AWS S3 bucket policy']
     })
     mockedHybridSearch.mockResolvedValue([])
 
@@ -1559,12 +1441,16 @@ describe('Keyword query normalization', () => {
           reject(new Error('Embedding aborted'))
         }, { once: true })
       }))
-      mockedGenerateRetrievalQueryPlan.mockImplementationOnce(async (_prompt, _path, options) => {
-        // Stay pending slightly past abort so rawEmbedPromise settles first
-        await new Promise(resolve => setTimeout(resolve, 60))
-        if (options?.signal?.aborted) return null
-        return null
-      })
+      mockedCreateAnthropicClient.mockResolvedValueOnce({
+        messages: {
+          create: vi.fn(async (_params, options?: { signal?: AbortSignal }) => {
+            await new Promise(resolve => setTimeout(resolve, 60))
+            if (options?.signal?.aborted) throw new Error('aborted')
+            return { content: [] }
+          }),
+          stream: vi.fn()
+        }
+      } as any)
 
       const result = await retrieveContext(
         { prompt: 'trigger timeout abort race', cwd: PROJECT_ROOT },

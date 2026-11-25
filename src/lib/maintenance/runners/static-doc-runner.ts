@@ -1,16 +1,24 @@
 import fs from 'fs'
 import path from 'path'
-import { DEFAULT_CONFIG, type Config, type MemoryRecord } from '../../types.js'
+import {
+  applyActionWithDryRun,
+  buildActionFromRecord,
+  buildCandidateRecord,
+  buildErrorResult,
+  buildResult,
+  buildSearchText,
+  type MaintenanceAction,
+  type MaintenanceCandidateGroup,
+  type MaintenanceRunResult,
+  type MemoryRecord
+} from '@claude-memory/core'
+import { DEFAULT_CONFIG, type Config } from '../../types.js'
 import { findGitRoot } from '../../context.js'
 import { batchUpdateRecords, fetchRecordsByIds } from '../../lancedb.js'
 import { isCatchAllDirectory, isStrictCatchAllRoot } from '../../scope-attribution.js'
-import { buildCandidateRecord, buildSearchText } from '../../shared.js'
 import { findStaticDocOverlap, loadStaticProjectDocs } from '../../static-docs.js'
 import { markDeprecated } from '../operations.js'
 import { fetchRecords } from '../scans.js'
-import type { MaintenanceAction, MaintenanceCandidateGroup } from '../../../../shared/types.js'
-import { applyActionWithDryRun, buildActionFromRecord, buildErrorResult, buildResult } from './shared.js'
-import type { MaintenanceRunResult } from './types.js'
 
 const GRADUATION_MIN_USAGE_COUNT = 3
 

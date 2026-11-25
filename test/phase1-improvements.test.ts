@@ -3,10 +3,10 @@ import os from 'os'
 import path from 'path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AUTO_MAINTENANCE_OPERATIONS } from '../src/lib/maintenance-api.js'
-import { buildCacheControl } from '../src/lib/prompt-cache.js'
+import { buildCacheControl } from '../src/lib/anthropic.js'
 import { buildContext, extractSignals } from '../src/lib/context.js'
 import { isTrivialPrompt } from '../src/hooks/pre-prompt.js'
-import { computeSmoothedUsageRatio } from '../src/lib/lancedb-search.js'
+import { computeSmoothedUtility } from '@claude-memory/core'
 import { computeUnifiedScore } from '../src/lib/ranked-search.js'
 import { getDefaultSettings } from '../src/lib/settings.js'
 import {
@@ -74,10 +74,10 @@ describe('Phase 1 architectural improvements', () => {
 
   it('computes Empirical-Bayes smoothed utility and decouples relevance gating from usage/project nudges', () => {
     const base = { id: 'r', type: 'discovery' as const, what: 'x', where: 'y', evidence: 'z', confidence: 'verified' as const }
-    const unseen = computeSmoothedUsageRatio({ ...base, retrievalCount: 0, usageCount: 0 })
-    const lucky = computeSmoothedUsageRatio({ ...base, retrievalCount: 1, usageCount: 1 })
-    const proven = computeSmoothedUsageRatio({ ...base, retrievalCount: 10, usageCount: 8 })
-    const useless = computeSmoothedUsageRatio({ ...base, retrievalCount: 10, usageCount: 0 })
+    const unseen = computeSmoothedUtility({ ...base, retrievalCount: 0, usageCount: 0 })
+    const lucky = computeSmoothedUtility({ ...base, retrievalCount: 1, usageCount: 1 })
+    const proven = computeSmoothedUtility({ ...base, retrievalCount: 10, usageCount: 8 })
+    const useless = computeSmoothedUtility({ ...base, retrievalCount: 10, usageCount: 0 })
 
     expect(unseen).toBeCloseTo(0.1, 4)
     expect(lucky).toBeCloseTo(0.25, 4) // No longer rockets to 1.0!

@@ -6,7 +6,7 @@ import path from 'path'
 import readline from 'readline'
 import { readJsonFileSafe, writeJsonFile } from './lib/json.js'
 import { loadSettings, saveSettings } from './lib/settings.js'
-import { MODEL_OPTIONS } from './lib/settings-schema.js'
+import { MODEL_OPTIONS } from '@claude-memory/core'
 import { installAll } from './lib/installer.js'
 import {
   getDistArtifactRelativePath,
@@ -210,10 +210,11 @@ async function stepEmbeddings(state: WizardState): Promise<void> {
   else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTls
 
   if (result.ok) {
+    const expectedDim = DEFAULT_CONFIG.embeddings.dimensions ?? EMBEDDING_DIM
     console.log(`  ${green('OK')} -- embedding dimension: ${result.dimension}`)
-    if (result.dimension !== EMBEDDING_DIM) {
-      console.log(`  ${yellow('WARN')} -- expected dimension ${EMBEDDING_DIM}, got ${result.dimension}`)
-      console.log(`  ${dim('claude-memory requires embeddings of dimension ' + EMBEDDING_DIM + '.')}`)
+    if (result.dimension !== expectedDim) {
+      console.log(`  ${yellow('WARN')} -- expected dimension ${expectedDim}, got ${result.dimension}`)
+      console.log(`  ${dim('claude-memory requires embeddings of dimension ' + expectedDim + '.')}`)
     }
   } else {
     console.log(`  ${yellow('WARN')} -- ${result.error}`)

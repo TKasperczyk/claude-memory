@@ -5,7 +5,7 @@ import {
   clampModelMaxTokens,
   getModelCapabilities,
   getModelMaxOutputTokens
-} from '../src/lib/model-capabilities.js'
+} from '@claude-memory/core'
 
 describe('model capabilities', () => {
   it('returns current lineup capabilities', () => {

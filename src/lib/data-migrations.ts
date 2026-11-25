@@ -1,5 +1,6 @@
 import fs from 'fs'
 import path from 'path'
+import { toErrorMessage } from '@claude-memory/core'
 import {
   backfillSearchText,
   batchUpdateRecords,
@@ -11,7 +12,6 @@ import {
 } from './lancedb.js'
 import { acquireFileLock } from './lock.js'
 import { migrateCatchAllScopeRecords } from './maintenance/runners/static-doc-runner.js'
-import { toErrorMessage } from './maintenance/runners/shared.js'
 import {
   clearCollectionMigrationState,
   getMigrationCollectionKey,

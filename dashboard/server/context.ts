@@ -9,7 +9,7 @@ import {
   PROJECT_ROOT
 } from '../../src/lib/paths.js'
 import type { Config } from '../../src/lib/types.js'
-import type { RecordType } from '../../shared/types.js'
+import type { RecordType } from '@claude-memory/core'
 
 export type ServerContext = {
   configRoot: string

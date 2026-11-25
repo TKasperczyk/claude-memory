@@ -15,7 +15,7 @@ import {
   toFormState,
   type RetrievalSettingsFormState
 } from '@/components/SettingsPanel'
-import { RETRIEVAL_FIELDS } from '../../../src/lib/settings-schema.js'
+import { RETRIEVAL_FIELDS } from '@claude-memory/core'
 import {
   previewContext,
   updateSettings,

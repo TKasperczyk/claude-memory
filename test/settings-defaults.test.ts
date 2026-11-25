@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_MAINTENANCE_SETTINGS, DEFAULT_RETRIEVAL_SETTINGS, RETRIEVAL_FIELDS } from '../src/lib/settings-schema.js'
+import {
+  DEFAULT_MAINTENANCE_SETTINGS,
+  DEFAULT_RETRIEVAL_SETTINGS,
+  RETRIEVAL_FIELDS
+} from '@claude-memory/core'
 import { validateSettingValue } from '../src/lib/settings.js'
 
 describe('retrieval and maintenance setting defaults', () => {

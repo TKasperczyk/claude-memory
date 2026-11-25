@@ -1,28 +1,32 @@
+import {
+  buildEmbeddingInput,
+  escapeFilterValue,
+  fuseHybridSearchCandidates,
+  normalizeMemoryFilter,
+  parseRecordFromRow,
+  resolveHybridSearchConfig,
+  resolveProject,
+  type HybridKeywordCandidate,
+  type HybridVectorCandidate,
+  type UnifiedMemoryFilterInput
+} from '@claude-memory/core'
 import { embed, ensureEmbeddingDim } from './embed.js'
-import { buildExclusionReason } from './diagnostics.js'
 import { createLogger } from './logger.js'
-import { escapeFilterValue } from './shared.js'
 import {
   DEFAULT_CONFIG,
+  EMBEDDING_DIM,
   SIMILARITY_THRESHOLDS,
   type Config,
   type DiagnosticSearchResults,
-  type ExclusionReason,
   type HybridSearchParams,
   type HybridSearchParamsWithDiagnostic,
   type HybridSearchParamsWithoutDiagnostic,
   type HybridSearchResult,
-  type NearMissRecord,
   type MemoryRecord,
   type RecordType
 } from './types.js'
 import { OUTPUT_FIELDS } from './lancedb-schema.js'
 import { ensureClient, FTS_INDEX_COLUMN } from './lancedb-client.js'
-import {
-  buildEmbeddingInput,
-  parseRecordFromRow,
-  resolveProject
-} from './lancedb-records.js'
 
 const logger = createLogger('lancedb-search')
 
@@ -50,20 +54,7 @@ export async function hybridSearch(
       throw new Error('Search aborted')
     }
 
-    const diagnostic = Boolean(params.diagnostic)
-    const trimmedQuery = params.query.trim()
-    const limit = params.limit ?? 10
-    const vectorWeight = params.vectorWeight ?? 0.7
-    const keywordWeight = params.keywordWeight ?? 0.3
-    const minSimilarity = params.minSimilarity ?? 0
-    const minScore = params.minScore ?? 0.45
-    const usageRatioWeight = params.usageRatioWeight ?? 0.2
-    const diagnosticLimit = diagnostic ? Math.max(limit * 3, limit + 20) : limit
-    const vectorLimitBase = params.vectorLimit ?? limit
-    const keywordLimitBase = params.keywordLimit ?? limit
-    const vectorLimit = diagnostic ? Math.max(vectorLimitBase, diagnosticLimit) : vectorLimitBase
-    const keywordLimit = diagnostic ? Math.max(keywordLimitBase, diagnosticLimit) : keywordLimitBase
-    const shouldApplyMinScore = vectorWeight > 0
+    const searchCfg = resolveHybridSearchConfig(params)
 
     const baseFilter = buildFilter({
       project: params.project,
@@ -80,40 +71,8 @@ export async function hybridSearch(
       ? [...OUTPUT_FIELDS, 'embedding']
       : OUTPUT_FIELDS
 
-    const combined = new Map<string, { record: MemoryRecord; similarity: number; keywordMatch: boolean; bm25Score?: number }>()
-    const nearMisses = diagnostic ? new Map<string, NearMissRecord>() : null
-
-    const buildScoredRecord = (
-      entry: { record: MemoryRecord; similarity: number; keywordMatch: boolean; bm25Score?: number }
-    ): { scored: HybridSearchResult; relevance: number } => {
-      const baseScore = (entry.keywordMatch ? keywordWeight : 0) + (entry.similarity * vectorWeight)
-      const usageRatio = computeSmoothedUsageRatio(entry.record)
-      const score = baseScore + (usageRatio * usageRatioWeight)
-      return {
-        relevance: baseScore,
-        scored: {
-          record: entry.record,
-          similarity: entry.similarity,
-          keywordMatch: entry.keywordMatch,
-          ...(entry.bm25Score !== undefined ? { bm25Score: entry.bm25Score } : {}),
-          score
-        }
-      }
-    }
-
-    const addNearMiss = (record: HybridSearchResult, reason: ExclusionReason): void => {
-      if (!nearMisses) return
-      const existing = nearMisses.get(record.record.id)
-      if (existing) {
-        existing.exclusionReasons.push(reason)
-        return
-      }
-      nearMisses.set(record.record.id, { record, exclusionReasons: [reason] })
-    }
-
-    const effectiveKeywordQueries = (params.keywordQueries ?? (trimmedQuery.length > 0 ? [trimmedQuery] : []))
-      .filter(q => q.trim().length > 0)
-    if (effectiveKeywordQueries.length > 0 && keywordWeight > 0) {
+    const keywordBatches: HybridKeywordCandidate[][] = []
+    if (searchCfg.effectiveKeywordQueries.length > 0 && searchCfg.keywordWeight > 0) {
       if (abortSignal?.aborted) {
         throw new Error('Search aborted')
       }
@@ -122,44 +81,18 @@ export async function hybridSearch(
         return typeof rawScore === 'number' && Number.isFinite(rawScore) ? rawScore : undefined
       }
 
-      const addKeywordRecord = (record: MemoryRecord, bm25Score?: number): boolean => {
-        const existing = combined.get(record.id)
-        if (existing) {
-          if (bm25Score !== undefined) {
-            existing.bm25Score = Math.max(existing.bm25Score ?? 0, bm25Score)
-          }
-          return false
-        }
-        combined.set(record.id, {
-          record,
-          similarity: 0,
-          keywordMatch: true,
-          ...(bm25Score !== undefined ? { bm25Score } : {})
-        })
-        return true
-      }
-
-      const addKeywordRows = (rows: unknown[] | undefined): void => {
+      const parseKeywordBatch = (rows: unknown[] | undefined): HybridKeywordCandidate[] => {
+        const parsed: HybridKeywordCandidate[] = []
         for (const row of rows ?? []) {
           const record = parseRecordFromRow(row as Record<string, unknown>)
           if (!record) continue
-          addKeywordRecord(record, extractBm25Score(row))
+          const bm25Score = extractBm25Score(row)
+          parsed.push({
+            record,
+            ...(bm25Score !== undefined ? { bm25Score } : {})
+          })
         }
-      }
-
-      const addInterleavedKeywordRows = (rowBatches: unknown[][], aggregateLimit: number): void => {
-        let added = 0
-        const maxBatchLength = Math.max(...rowBatches.map(rows => rows.length), 0)
-        for (let rowIndex = 0; rowIndex < maxBatchLength && added < aggregateLimit; rowIndex++) {
-          for (const rows of rowBatches) {
-            if (added >= aggregateLimit) return
-            const row = rows[rowIndex]
-            if (!row) continue
-            const record = parseRecordFromRow(row as Record<string, unknown>)
-            if (!record) continue
-            if (addKeywordRecord(record, extractBm25Score(row))) added++
-          }
-        }
+        return parsed
       }
 
       const runKeywordQuery = async (needle: string, rowLimit: number): Promise<unknown[]> => {
@@ -197,109 +130,67 @@ export async function hybridSearch(
         return keywordRows ?? []
       }
 
-      if (effectiveKeywordQueries.length === 1) {
-        const keywordRows = await runKeywordQuery(effectiveKeywordQueries[0], keywordLimit)
-        addKeywordRows(keywordRows)
+      if (searchCfg.effectiveKeywordQueries.length === 1) {
+        const keywordRows = await runKeywordQuery(searchCfg.effectiveKeywordQueries[0], searchCfg.keywordLimit)
+        keywordBatches.push(parseKeywordBatch(keywordRows))
       } else {
-        const keywordRowBatches: unknown[][] = []
         // Fetch a per-needle window, then spend the aggregate keywordLimit by
         // interleaving unique rows so broad needles cannot starve rare ones.
-        const perNeedleLimit = Math.max(1, Math.ceil(keywordLimit / effectiveKeywordQueries.length))
-        for (const keywordQuery of effectiveKeywordQueries) {
+        for (const keywordQuery of searchCfg.effectiveKeywordQueries) {
           if (abortSignal?.aborted) {
             throw new Error('Search aborted')
           }
-          const keywordRows = await runKeywordQuery(keywordQuery, perNeedleLimit)
-          keywordRowBatches.push(keywordRows)
+          const keywordRows = await runKeywordQuery(keywordQuery, searchCfg.perNeedleLimit)
+          keywordBatches.push(parseKeywordBatch(keywordRows))
         }
-        addInterleavedKeywordRows(keywordRowBatches, keywordLimit)
       }
     }
 
-    if (vectorWeight > 0 && (params.embedding || trimmedQuery.length > 0)) {
+    const vectorCandidates: HybridVectorCandidate[] = []
+    if (searchCfg.vectorWeight > 0 && (params.embedding || searchCfg.trimmedQuery.length > 0)) {
       if (abortSignal?.aborted) {
         throw new Error('Search aborted')
       }
-      const vector = params.embedding ?? await embed(trimmedQuery, config, { signal: abortSignal })
-      ensureEmbeddingDim(vector)
+      const rawVector = params.embedding ?? await embed(searchCfg.trimmedQuery, config, { signal: abortSignal })
+      const vector = Array.isArray(rawVector) ? rawVector : Array.from(rawVector)
+      ensureEmbeddingDim(vector, config.embeddings.dimensions ?? EMBEDDING_DIM)
 
       const vq = table
         .vectorSearch(vector)
         .distanceType('cosine')
       if (baseFilter) vq.where(baseFilter)
       vq.select([...outputFields, '_distance'])
-	      vq.limit(vectorLimit)
-	      const vectorRows = await vq.toArray()
+      vq.limit(searchCfg.vectorLimit)
+      const vectorRows = await vq.toArray()
 
-	      for (const row of vectorRows ?? []) {
-	        const rawDistance = (row as any)._distance
-	        if (typeof rawDistance !== 'number' || !Number.isFinite(rawDistance)) {
-	          logger.debug(`Skipping vector search row with missing/invalid _distance: ${String(rawDistance)}`)
-	          continue
-	        }
-	        const similarity = 1 - rawDistance
-
-	        if (similarity < minSimilarity) {
-	          if (diagnostic) {
-	            const record = parseRecordFromRow(row as Record<string, unknown>)
-	            if (!record) continue
-            if (!combined.has(record.id)) {
-              const { scored } = buildScoredRecord({ record, similarity, keywordMatch: false })
-              addNearMiss(
-                scored,
-                buildExclusionReason('similarity_below_threshold', minSimilarity, similarity)
-              )
-            }
-          }
+      for (const row of vectorRows ?? []) {
+        const rawDistance = (row as { _distance?: unknown })._distance
+        if (typeof rawDistance !== 'number' || !Number.isFinite(rawDistance)) {
+          logger.debug(`Skipping vector search row with missing/invalid _distance: ${String(rawDistance)}`)
           continue
         }
-
+        const similarity = 1 - rawDistance
+        if (!searchCfg.diagnostic && similarity < searchCfg.minSimilarity) {
+          continue
+        }
         const record = parseRecordFromRow(row as Record<string, unknown>)
         if (!record) continue
-        const existing = combined.get(record.id)
-        if (existing) {
-          existing.similarity = Math.max(existing.similarity, similarity)
-        } else {
-          combined.set(record.id, { record, similarity, keywordMatch: false })
-        }
+        vectorCandidates.push({ record, similarity })
       }
     }
 
-    const scoredEntries = Array.from(combined.values()).map(buildScoredRecord)
-
-    scoredEntries.sort((a, b) => {
-      if (b.scored.score !== a.scored.score) return b.scored.score - a.scored.score
-      return b.scored.similarity - a.scored.similarity
+    return fuseHybridSearchCandidates({
+      keywordBatches,
+      keywordLimit: searchCfg.keywordLimit,
+      vectorCandidates,
+      limit: searchCfg.limit,
+      vectorWeight: searchCfg.vectorWeight,
+      keywordWeight: searchCfg.keywordWeight,
+      minSimilarity: searchCfg.minSimilarity,
+      minScore: searchCfg.minScore,
+      usageRatioWeight: searchCfg.usageRatioWeight,
+      diagnostic: searchCfg.diagnostic
     })
-
-    if (diagnostic && shouldApplyMinScore) {
-      for (const entry of scoredEntries) {
-        if (entry.relevance < minScore) {
-          addNearMiss(
-            entry.scored,
-            buildExclusionReason('score_below_threshold', minScore, entry.relevance)
-          )
-        }
-      }
-    }
-
-    // Gate strictly on query-document relevance; smoothed utility only nudges ordering among survivors.
-    const qualified = scoredEntries
-      .filter(entry => !shouldApplyMinScore || entry.relevance >= minScore)
-      .slice(0, limit)
-      .map(entry => entry.scored)
-
-    if (diagnostic) {
-      for (const result of qualified) {
-        nearMisses?.delete(result.record.id)
-      }
-      return {
-        qualified,
-        nearMisses: Array.from(nearMisses?.values() ?? [])
-      }
-    }
-
-    return qualified
   } catch (error) {
     console.error('[claude-memory] hybridSearch failed:', error)
     throw error
@@ -318,7 +209,7 @@ export async function findSimilar(
     const { table } = await ensureClient(config)
 
     const vector = record.embedding ?? await embed(buildEmbeddingInput(record), config)
-    ensureEmbeddingDim(vector)
+    ensureEmbeddingDim(vector, config.embeddings.dimensions ?? EMBEDDING_DIM)
 
     const project = resolveProject(record)
     const baseFilter = buildFilter({
@@ -373,7 +264,7 @@ export async function vectorSearchSimilar(
 ): Promise<Array<{ record: MemoryRecord; similarity: number }>> {
   try {
     const { table } = await ensureClient(config)
-    ensureEmbeddingDim(embedding)
+    ensureEmbeddingDim(embedding, config.embeddings.dimensions ?? EMBEDDING_DIM)
 
     const limit = options.limit ?? 10
     const similarityThreshold = options.similarityThreshold ?? 0
@@ -505,65 +396,75 @@ export function escapeLikeValue(value: string): string {
   return escapeFilterValue(escapedWildcards)
 }
 
-export function buildFilter(filters: {
-  project?: string
-  ancestorProjects?: string[]
-  linkedWorkspaces?: string[]
-  includeGlobal?: boolean
-  includeEnvironment?: boolean
-  onlySharedScopes?: boolean
-  type?: RecordType
-  types?: RecordType[]
-  excludeId?: string
-  excludeDeprecated?: boolean
-  maxTimestamp?: number
-}): string | undefined {
+export function buildFilter(filters?: UnifiedMemoryFilterInput): string | undefined {
+  if (!filters) return undefined
+  const normalized = normalizeMemoryFilter(filters)
   const parts: string[] = []
-  const includeEnv = filters.includeEnvironment ?? filters.includeGlobal
 
-  if (filters.project) {
-    const allProjects = Array.from(new Set([
-      filters.project,
-      ...(filters.ancestorProjects ?? []),
-      ...(filters.linkedWorkspaces ?? [])
-    ].filter(Boolean)))
-    const projectClause = allProjects.length === 1
-      ? `project = '${escapeFilterValue(allProjects[0])}'`
-      : `project IN (${allProjects.map(p => `'${escapeFilterValue(p)}'`).join(', ')})`
-    if (filters.includeGlobal && includeEnv) {
+  if (normalized.allowedProjects.length > 0) {
+    const projectClause = normalized.allowedProjects.length === 1
+      ? `project = '${escapeFilterValue(normalized.allowedProjects[0])}'`
+      : `project IN (${normalized.allowedProjects.map(p => `'${escapeFilterValue(p)}'`).join(', ')})`
+    if (normalized.includeGlobal && normalized.includeEnvironment) {
       parts.push(`(${projectClause} OR scope = 'global' OR scope = 'environment')`)
-    } else if (filters.includeGlobal) {
+    } else if (normalized.includeGlobal) {
       parts.push(`(${projectClause} OR scope = 'global')`)
-    } else if (includeEnv) {
+    } else if (normalized.includeEnvironment) {
       parts.push(`(${projectClause} OR scope = 'environment')`)
     } else {
       parts.push(projectClause)
     }
-  } else if (filters.onlySharedScopes) {
-    parts.push(filters.includeEnvironment !== false ? `(scope = 'global' OR scope = 'environment')` : `scope = 'global'`)
+  } else if (normalized.onlySharedScopes) {
+    parts.push(normalized.includeEnvironment ? `(scope = 'global' OR scope = 'environment')` : `scope = 'global'`)
   }
 
-  if (filters.type) {
-    parts.push(`type = '${escapeFilterValue(filters.type)}'`)
-  } else if (filters.types && filters.types.length > 0) {
-    const uniqueTypes = Array.from(new Set(filters.types))
+  if (normalized.allowedTypes && normalized.allowedTypes.length > 0) {
     parts.push(
-      uniqueTypes.length === 1
-        ? `type = '${escapeFilterValue(uniqueTypes[0])}'`
-        : `type IN (${uniqueTypes.map(t => `'${escapeFilterValue(t)}'`).join(', ')})`
+      normalized.allowedTypes.length === 1
+        ? `type = '${escapeFilterValue(normalized.allowedTypes[0])}'`
+        : `type IN (${normalized.allowedTypes.map(t => `'${escapeFilterValue(t)}'`).join(', ')})`
     )
   }
 
-  if (filters.excludeId) {
-    parts.push(`id <> '${escapeFilterValue(filters.excludeId)}'`)
+  if (normalized.excludeType) {
+    parts.push(`type <> '${escapeFilterValue(normalized.excludeType)}'`)
   }
 
-  if (filters.excludeDeprecated) {
+  if (normalized.excludedIds.length === 1 && !filters.excludeIds?.length) {
+    parts.push(`id <> '${escapeFilterValue(normalized.excludedIds[0])}'`)
+  } else if (normalized.excludedIds.length > 0) {
+    const escaped = normalized.excludedIds.map(id => `'${escapeFilterValue(id)}'`).join(', ')
+    parts.push(`id NOT IN (${escaped})`)
+  }
+
+  if (normalized.excludeDeprecated) {
     parts.push('deprecated = false')
   }
 
-  if (typeof filters.maxTimestamp === 'number' && Number.isFinite(filters.maxTimestamp)) {
-    parts.push(`timestamp < ${Math.trunc(filters.maxTimestamp)}`)
+  if (normalized.maxTimestamp !== undefined) {
+    parts.push(`timestamp < ${normalized.maxTimestamp}`)
+  }
+
+  if (normalized.minFailureCount !== undefined) {
+    parts.push(`failure_count >= ${normalized.minFailureCount}`)
+  }
+
+  if (normalized.minRetrievalCount !== undefined) {
+    parts.push(`retrieval_count >= ${normalized.minRetrievalCount}`)
+  }
+
+  if (normalized.uncheckedField) {
+    const columnMap = {
+      lastConsolidationCheck: 'last_consolidation_check',
+      lastCrossTypeConsolidationCheck: 'last_cross_type_consolidation_check',
+      lastConflictCheck: 'last_conflict_check'
+    } as const
+    const col = columnMap[normalized.uncheckedField]
+    if (normalized.uncheckedBefore !== undefined) {
+      parts.push(`(${col} = 0 OR ${col} < ${normalized.uncheckedBefore})`)
+    } else {
+      parts.push(`${col} = 0`)
+    }
   }
 
   if (parts.length === 0) return undefined
@@ -586,26 +487,9 @@ export function buildKeywordFilter(query: string | string[], baseFilter?: string
   return `${baseFilter} AND ${keywordClause}`
 }
 
-const USAGE_BAYES_PRIOR_MEAN = 0.1
-const USAGE_BAYES_PRIOR_STRENGTH = 5
-
 export function computeUsageRatio(record: MemoryRecord): number {
   const retrievalCount = record.retrievalCount ?? 0
   const usageCount = record.usageCount ?? 0
   if (usageCount <= 0) return 0
   return Math.min(usageCount / Math.max(retrievalCount, 1), 1)
-}
-
-/**
- * Empirical-Bayes smoothed utility: (usage + m * p0) / (retrievals + m).
- * Prevents small-sample lucky records (1/1 -> 1.0) from dominating while
- * keeping unseen records (0/0 -> p0) neutral instead of penalized to 0.
- */
-export function computeSmoothedUsageRatio(record: MemoryRecord): number {
-  const retrievalCount = Math.max(0, record.retrievalCount ?? 0)
-  const usageCount = Math.max(0, record.usageCount ?? 0)
-  const effectiveRetrievals = Math.max(retrievalCount, usageCount)
-  const smoothed = (usageCount + USAGE_BAYES_PRIOR_STRENGTH * USAGE_BAYES_PRIOR_MEAN)
-    / (effectiveRetrievals + USAGE_BAYES_PRIOR_STRENGTH)
-  return Math.max(0, Math.min(smoothed, 1))
 }

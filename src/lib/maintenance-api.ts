@@ -1,8 +1,15 @@
+import {
+  buildRecordSnippet,
+  truncateSnippet,
+  type MaintenanceAction,
+  type MaintenanceOperationInfo,
+  type MaintenanceProgress,
+  type OperationResult
+} from '@claude-memory/core'
 import { DEFAULT_CONFIG, type Config } from './types.js'
 import { findGitRoot } from './context.js'
 import { canonicalizePath } from './paths.js'
 import { buildPromotionDiffs } from './promotions.js'
-import { buildRecordSnippet, truncateSnippet } from './shared.js'
 import { resolveMaintenanceSettings, type MaintenanceSettings } from './settings.js'
 import { runConflictResolution } from './maintenance.js'
 import { compactTable } from './lancedb.js'
@@ -22,12 +29,6 @@ import {
   runStaticDocReconciliation,
   type MaintenanceRunResult
 } from './maintenance/runners/index.js'
-import type {
-  MaintenanceAction,
-  MaintenanceOperationInfo,
-  MaintenanceProgress,
-  OperationResult
-} from '../../shared/types.js'
 
 export const MAINTENANCE_OPERATION_DEFINITIONS = [
   {
@@ -125,7 +126,7 @@ export const MAINTENANCE_OPERATION_DEFINITIONS = [
 export type MaintenanceOperation = typeof MAINTENANCE_OPERATION_DEFINITIONS[number]['key']
 export type MaintenanceOperationDefinition = typeof MAINTENANCE_OPERATION_DEFINITIONS[number]
 
-export type { OperationResult } from '../../shared/types.js'
+export type { OperationResult } from '@claude-memory/core'
 
 export const MAINTENANCE_OPERATIONS: MaintenanceOperation[] =
   MAINTENANCE_OPERATION_DEFINITIONS.map(definition => definition.key) as MaintenanceOperation[]

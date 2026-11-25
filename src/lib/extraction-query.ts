@@ -2,7 +2,10 @@ import { listExtractionRuns, getExtractionRun } from './extraction-log.js'
 import { getReview } from './review-storage.js'
 import { fetchRecordsByIds } from './lancedb.js'
 import type { Config, MemoryRecord } from './types.js'
-import type { ExtractionReview, ExtractionRun } from '../../shared/types.js'
+import type {
+  ExtractionReview,
+  ExtractionRun
+} from '@claude-memory/core'
 
 export interface PaginatedExtractionRuns {
   runs: ExtractionRun[]

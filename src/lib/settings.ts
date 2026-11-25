@@ -1,9 +1,5 @@
 import fs from 'fs'
 import path from 'path'
-import { isPlainObject } from './parsing.js'
-import { acquireFileLock } from './lock.js'
-import type { MaintenanceSettings, ModelSettings, RetrievalSettings, Settings } from '../../shared/types.js'
-import { CLAUDE_MEMORY_ROOT } from './paths.js'
 import {
   ALL_SETTINGS_FIELDS,
   CURRENT_SETTINGS_VERSION,
@@ -12,16 +8,39 @@ import {
   DEFAULT_RETRIEVAL_SETTINGS,
   DEFAULT_SETTINGS,
   HISTORICAL_DEFAULT_SETTINGS,
-  MAINTENANCE_FIELDS,
-  MODEL_FIELDS,
-  RETRIEVAL_FIELDS,
+  KNOWN_SETTING_KEYS,
+  SECTION_SETTING_KEYS,
   SETTING_RULES,
-  type NumericSettingRule,
+  buildSparseSettingsFile,
+  coerceSettings,
+  isPlainObject,
+  normalizeSettingValue,
+  toErrorMessage,
+  validateSettingValue,
+  type MaintenanceSettings,
+  type ModelSettings,
+  type PersistedSettingsFile,
+  type RetrievalSettings,
+  type Settings,
   type SettingsFieldDefinition
-} from './settings-schema.js'
+} from '@claude-memory/core'
+import { acquireFileLock } from './lock.js'
+import { CLAUDE_MEMORY_ROOT } from './paths.js'
 
-export type { MaintenanceSettings, ModelSettings, RetrievalSettings, Settings } from '../../shared/types.js'
-export { CURRENT_SETTINGS_VERSION, HISTORICAL_DEFAULT_SETTINGS } from './settings-schema.js'
+export type {
+  MaintenanceSettings,
+  ModelSettings,
+  PersistedSettingsFile,
+  RetrievalSettings,
+  Settings
+} from '@claude-memory/core'
+export {
+  CURRENT_SETTINGS_VERSION,
+  HISTORICAL_DEFAULT_SETTINGS,
+  buildSparseSettingsFile,
+  coerceRetrievalSettings,
+  validateSettingValue
+} from '@claude-memory/core'
 
 const SETTINGS_DIR = CLAUDE_MEMORY_ROOT
 const SETTINGS_PATH = path.join(SETTINGS_DIR, 'settings.json')
@@ -29,17 +48,6 @@ const SETTINGS_LOCK_PATH = path.join(SETTINGS_DIR, 'locks', 'settings.lock')
 const SETTINGS_LOCK_STALE_MS = 60_000
 const SETTINGS_LOCK_WAIT_MS = 2_000
 const MAX_SYMLINK_DEPTH = 16
-
-const KNOWN_SETTING_KEYS = new Set<string>(ALL_SETTINGS_FIELDS.map(field => field.key))
-const SECTION_SETTING_KEYS: Record<string, ReadonlySet<string>> = {
-  retrieval: new Set<string>(RETRIEVAL_FIELDS.map(field => field.key)),
-  maintenance: new Set<string>(MAINTENANCE_FIELDS.map(field => field.key)),
-  models: new Set<string>(MODEL_FIELDS.map(field => field.key))
-}
-
-export type PersistedSettingsFile = {
-  settingsVersion: number
-} & Partial<Settings>
 
 export interface SettingsFileOptions {
   settingsPath?: string
@@ -94,17 +102,6 @@ function resolveFileAndLockPaths(options?: SettingsFileOptions): { settingsPath:
       : SETTINGS_LOCK_PATH
   )
   return { settingsPath, lockPath }
-}
-
-function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-function normalizeSettingValue<T extends number | boolean | string>(value: T): T {
-  if (typeof value === 'number' && value === 0) {
-    return 0 as T
-  }
-  return value
 }
 
 export function getDefaultRetrievalSettings(): RetrievalSettings {
@@ -189,20 +186,6 @@ function extractV2Overrides(raw: Record<string, unknown>): Partial<Settings> {
   return overrides as Partial<Settings>
 }
 
-export function buildSparseSettingsFile(settings: Settings): PersistedSettingsFile {
-  const output: Record<string, number | boolean | string> = {
-    settingsVersion: CURRENT_SETTINGS_VERSION
-  }
-  for (const field of ALL_SETTINGS_FIELDS) {
-    const value = normalizeSettingValue(settings[field.key])
-    const defaultValue = normalizeSettingValue(DEFAULT_SETTINGS[field.key])
-    if (value !== defaultValue) {
-      output[field.key] = value
-    }
-  }
-  return output as PersistedSettingsFile
-}
-
 function planLegacyMigration(raw: Record<string, unknown>): LegacyMigrationPlan {
   const overrides: Record<string, number | boolean | string> = {}
   const droppedKeys: string[] = []
@@ -231,7 +214,9 @@ function planLegacyMigration(raw: Record<string, unknown>): LegacyMigrationPlan 
 
   for (const [key, value] of Object.entries(raw)) {
     if (key === 'settingsVersion' || KNOWN_SETTING_KEYS.has(key)) continue
-    const sectionKeys = SECTION_SETTING_KEYS[key]
+    const sectionKeys = Object.prototype.hasOwnProperty.call(SECTION_SETTING_KEYS, key)
+      ? SECTION_SETTING_KEYS[key as keyof typeof SECTION_SETTING_KEYS]
+      : undefined
     if (sectionKeys && isPlainObject(value)) {
       for (const nestedKey of Object.keys(value)) {
         if (!sectionKeys.has(nestedKey)) {
@@ -697,119 +682,4 @@ export function resetSettings(options?: SettingsFileOptions): void {
   } finally {
     lockHandle.release()
   }
-}
-
-function coerceSettings(value: unknown, fallback: Settings): Settings {
-  const raw = isPlainObject(value) ? value : {}
-  const retrievalSource = isPlainObject(raw.retrieval) ? raw.retrieval : raw
-  const maintenanceSource = isPlainObject(raw.maintenance) ? raw.maintenance : raw
-  const modelSource = isPlainObject(raw.models) ? raw.models : raw
-  return {
-    ...coerceRetrievalSettings(retrievalSource, fallback),
-    ...coerceMaintenanceSettings(maintenanceSource, fallback),
-    ...coerceModelSettings(modelSource, fallback)
-  }
-}
-
-type SettingValidationResult = { ok: true; normalized: number | boolean | string } | { ok: false; error: string }
-
-export function validateSettingValue(setting: keyof Settings, value: unknown): SettingValidationResult {
-  const rule = SETTING_RULES[setting]
-  if (rule.kind === 'text') {
-    const str = typeof value === 'string' ? value.trim() : ''
-    if (!str) return { ok: false, error: 'value must be a non-empty string' }
-    if (!rule.allowCustom && rule.options && !rule.options.includes(str)) {
-      return { ok: false, error: `value must be one of: ${rule.options.join(', ')}` }
-    }
-    return { ok: true, normalized: str }
-  }
-  if (rule.kind === 'bool') {
-    if (typeof value === 'boolean') return { ok: true, normalized: value }
-    if (value === 'true') return { ok: true, normalized: true }
-    if (value === 'false') return { ok: true, normalized: false }
-    return { ok: false, error: 'value must be a boolean' }
-  }
-  return validateNumericSetting(rule, value)
-}
-
-function coerceSettingsByFields<T extends Partial<Settings>>(
-  fields: SettingsFieldDefinition[],
-  value: Record<string, unknown>,
-  fallback: Settings
-): T {
-  const output: Record<string, number | boolean | string> = {}
-  for (const field of fields) {
-    const fallbackValue = fallback[field.key]
-    const rule = SETTING_RULES[field.key]
-    if (rule.kind === 'text') {
-      const raw = value[field.key]
-      const str = typeof raw === 'string' ? raw.trim() : ''
-      const validation = validateSettingValue(field.key, str)
-      output[field.key] = validation.ok ? validation.normalized as string : (fallbackValue as string)
-      continue
-    }
-    if (rule.kind === 'bool') {
-      output[field.key] = coerceBooleanValue(value[field.key], fallbackValue as boolean)
-      continue
-    }
-    output[field.key] = coerceSettingValue(rule, value[field.key], fallbackValue as number)
-  }
-  return output as T
-}
-
-export function coerceRetrievalSettings(value: Record<string, unknown>, fallback: RetrievalSettings): RetrievalSettings {
-  return coerceSettingsByFields<RetrievalSettings>(RETRIEVAL_FIELDS, value, fallback as Settings)
-}
-
-function coerceMaintenanceSettings(value: Record<string, unknown>, fallback: MaintenanceSettings): MaintenanceSettings {
-  return coerceSettingsByFields<MaintenanceSettings>(MAINTENANCE_FIELDS, value, fallback as Settings)
-}
-
-function coerceModelSettings(value: Record<string, unknown>, fallback: ModelSettings): ModelSettings {
-  return coerceSettingsByFields<ModelSettings>(MODEL_FIELDS, value, fallback as Settings)
-}
-
-function coerceSettingValue(rule: NumericSettingRule, value: unknown, fallback: number): number {
-  const validation = validateNumericSetting(rule, value)
-  return validation.ok ? normalizeSettingValue(validation.normalized as number) : fallback
-}
-
-function coerceBooleanValue(value: unknown, fallback: boolean): boolean {
-  if (typeof value === 'boolean') return value
-  if (value === 'true') return true
-  if (value === 'false') return false
-  return fallback
-}
-
-function validateNumericSetting(rule: NumericSettingRule, value: unknown): SettingValidationResult {
-  const parsed = parseNumber(value)
-  if (parsed === null) {
-    return { ok: false, error: 'value must be a number' }
-  }
-
-  if (rule.kind === 'int' && !Number.isInteger(parsed)) {
-    return { ok: false, error: 'value must be a whole number' }
-  }
-
-  if (rule.min !== undefined && rule.max !== undefined) {
-    if (parsed < rule.min || parsed > rule.max) {
-      return { ok: false, error: `value must be between ${rule.min} and ${rule.max}` }
-    }
-  } else if (rule.min !== undefined && parsed < rule.min) {
-    return { ok: false, error: `value must be >= ${rule.min}` }
-  } else if (rule.max !== undefined && parsed > rule.max) {
-    return { ok: false, error: `value must be <= ${rule.max}` }
-  }
-
-  const normalized = normalizeSettingValue(rule.kind === 'int' ? Math.trunc(parsed) : parsed)
-  return { ok: true, normalized }
-}
-
-function parseNumber(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value)
-    if (Number.isFinite(parsed)) return parsed
-  }
-  return null
 }

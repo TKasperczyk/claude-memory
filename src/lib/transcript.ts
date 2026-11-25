@@ -1,78 +1,23 @@
 import fs from 'fs'
 import readline from 'readline'
+import {
+  computeIncrementalStartIndex,
+  truncateTextWithMarker,
+  type CoreToolCall,
+  type CoreToolResult,
+  type CoreTranscript,
+  type CoreTranscriptEvent,
+  type CoreTranscriptMessage
+} from '@claude-memory/core'
 import { safeJsonStringify } from './json.js'
 import { REMEMBER_MARKER } from './claude-commands.js'
-import { truncateTextWithMarker } from './shared.js'
 
-export interface ToolCall {
-  id?: string
-  name: string
-  input?: unknown
-  timestampMs?: number
-  rawTimestamp?: string
-  cwd?: string
-}
-
-export interface ToolResult {
-  toolUseId?: string
-  name?: string
-  input?: unknown
-  outputText?: string
-  isError?: boolean
-  metadata?: unknown
-  timestampMs?: number
-  rawTimestamp?: string
-  cwd?: string
-}
-
-export interface TranscriptMessage {
-  role: 'user' | 'assistant'
-  text: string
-  timestampMs?: number
-  rawTimestamp?: string
-  cwd?: string
-  toolCalls?: ToolCall[]
-  toolResults?: ToolResult[]
-}
-
-export type TranscriptEvent =
-  | {
-      type: 'user' | 'assistant'
-      text: string
-      timestampMs?: number
-      rawTimestamp?: string
-      cwd?: string
-    }
-  | {
-      type: 'tool_call'
-      name: string
-      id?: string
-      input?: unknown
-      timestampMs?: number
-      rawTimestamp?: string
-      cwd?: string
-    }
-  | {
-      type: 'tool_result'
-      name?: string
-      toolUseId?: string
-      input?: unknown
-      outputText?: string
-      isError?: boolean
-      metadata?: unknown
-      timestampMs?: number
-      rawTimestamp?: string
-      cwd?: string
-    }
-
-export interface Transcript {
-  messages: TranscriptMessage[]
-  events: TranscriptEvent[]
-  toolCalls: ToolCall[]
-  toolResults: ToolResult[]
-  parseErrors: number
-  hasRememberMarker?: boolean
-}
+export { computeIncrementalStartIndex }
+export type ToolCall = CoreToolCall
+export type ToolResult = CoreToolResult
+export type TranscriptMessage = CoreTranscriptMessage
+export type TranscriptEvent = CoreTranscriptEvent
+export type Transcript = CoreTranscript
 
 export type CCContentBlock =
   | { type: 'text'; text?: string }
@@ -757,31 +702,6 @@ export function getFirstUserPrompt(transcript: Transcript): string | undefined {
     }
   }
   return undefined
-}
-
-/**
- * Compute the event index to start incremental extraction from.
- *
- * Walks backward from the prior extraction boundary, counting user messages
- * until `overlapTurns` are found. Returns the index of the oldest overlap event.
- */
-export function computeIncrementalStartIndex(
-  events: TranscriptEvent[],
-  priorEventCount: number,
-  overlapTurns: number
-): number {
-  const boundary = Math.min(priorEventCount, events.length)
-  if (boundary <= 0 || overlapTurns <= 0) return boundary
-
-  let turnsFound = 0
-  for (let i = boundary - 1; i >= 0; i--) {
-    if (events[i].type === 'user') {
-      turnsFound++
-      if (turnsFound >= overlapTurns) return i
-    }
-  }
-
-  return 0
 }
 
 /**

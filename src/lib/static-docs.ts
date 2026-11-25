@@ -1,7 +1,10 @@
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
-import { buildSearchText, truncateText } from './shared.js'
+import {
+  buildSearchText,
+  truncateText
+} from '@claude-memory/core'
 import type { MemoryRecord } from './types.js'
 
 export interface StaticDocEntry {

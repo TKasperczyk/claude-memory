@@ -10,6 +10,7 @@ import { createMockDiscoveryRecord } from './helpers.js'
 
 vi.mock('../src/lib/anthropic.js', () => ({
   CLAUDE_CODE_SYSTEM_PROMPT: 'Claude Code system prompt',
+  buildCacheControl: vi.fn((ttl: '5m' | '1h' = '1h') => (ttl === '1h' ? { type: 'ephemeral', ttl: '1h' } : { type: 'ephemeral' })),
   createAnthropicClient: vi.fn()
 }))
 

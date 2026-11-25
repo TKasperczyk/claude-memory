@@ -11,19 +11,25 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import { loadConfig } from './lib/config.js'
-import { initLanceDB, closeLanceDB, getRecord, resolveMemoryRecord, updateRecord } from './lib/lancedb.js'
+import { createLanceDbMemoryStore } from './lib/core-adapters.js'
+import { initLanceDB, closeLanceDB, resolveMemoryRecord } from './lib/lancedb.js'
 import { findAncestorProjects, formatRecordSnippet } from './lib/context.js'
 import { embed } from './lib/embed.js'
-import { markDeprecated } from './lib/maintenance/operations.js'
 import { canonicalizePath } from './lib/paths.js'
 import { isStrictCatchAllRoot, resolveRetrievalScope } from './lib/scope-attribution.js'
-import { sanitizeRecordUpdates } from './lib/record-updates.js'
+import {
+  applyMemoryUpdateCore,
+  deprecateMemoryCore,
+  formatRecordForTool,
+  formatSearchResultForTool,
+  systemClock,
+  type MemoryMutationFailure
+} from '@claude-memory/core'
 import { extractFallbackKeywords } from './lib/retrieval.js'
 import { searchRankedCandidates } from './lib/ranked-search.js'
 import { loadSettings } from './lib/settings.js'
-import { isProcessEntrypoint } from './lib/shared.js'
-import type { MemoryRecordResolution } from './lib/lancedb.js'
-import type { Config, HybridSearchResult, MemoryRecord, RecordType } from './lib/types.js'
+import { isProcessEntrypoint } from './lib/node-runtime.js'
+import type { Config, RecordType } from './lib/types.js'
 
 const RECORD_TYPES = ['command', 'error', 'discovery', 'procedure', 'warning'] as const
 
@@ -35,65 +41,6 @@ async function ensureInitialized(): Promise<void> {
   config = loadConfig(process.cwd())
   await initLanceDB(config)
   initialized = true
-}
-
-function formatRecordForTool(record: MemoryRecord): Record<string, unknown> {
-  const base: Record<string, unknown> = {
-    id: record.id,
-    type: record.type,
-    scope: record.scope ?? 'project',
-    project: record.project,
-    timestamp: record.timestamp ? new Date(record.timestamp).toISOString() : undefined,
-    deprecated: record.deprecated ?? false,
-    snippet: formatRecordSnippet(record)
-  }
-
-  switch (record.type) {
-    case 'command':
-      base.command = record.command
-      base.outcome = record.outcome
-      base.exitCode = record.exitCode
-      base.resolution = record.resolution
-      base.context = record.context
-      break
-    case 'error':
-      base.errorText = record.errorText
-      base.errorType = record.errorType
-      base.cause = record.cause
-      base.resolution = record.resolution
-      base.context = record.context
-      break
-    case 'discovery':
-      base.what = record.what
-      base.where = record.where
-      base.evidence = record.evidence
-      base.confidence = record.confidence
-      break
-    case 'procedure':
-      base.name = record.name
-      base.steps = record.steps
-      base.prerequisites = record.prerequisites
-      base.verification = record.verification
-      break
-    case 'warning':
-      base.avoid = record.avoid
-      base.useInstead = record.useInstead
-      base.reason = record.reason
-      base.severity = record.severity
-      break
-  }
-
-  // Strip undefined values
-  return Object.fromEntries(Object.entries(base).filter(([, v]) => v !== undefined))
-}
-
-function formatSearchResult(result: HybridSearchResult): Record<string, unknown> {
-  return {
-    ...formatRecordForTool(result.record),
-    similarity: Math.round(result.similarity * 1000) / 1000,
-    score: Math.round(result.score * 1000) / 1000,
-    keywordMatch: result.keywordMatch
-  }
 }
 
 type SearchMemoriesToolInput = {
@@ -153,7 +100,7 @@ export async function runSearchMemoriesTool({ query, project, type, limit }: Sea
     }
   }
 
-  const formatted = results.map(formatSearchResult)
+  const formatted = results.map(formatSearchResultForTool)
   return {
     content: [{ type: 'text', text: JSON.stringify(formatted, null, 2) }]
   }
@@ -197,14 +144,25 @@ function toolError(text: string): { content: Array<{ type: 'text'; text: string 
   return { content: [{ type: 'text', text }], isError: true }
 }
 
-function resolutionError(resolution: Exclude<MemoryRecordResolution, { status: 'resolved' }>): ReturnType<typeof toolError> {
-  switch (resolution.status) {
+function mapUpdateMutationError(failure: MemoryMutationFailure, fallbackId: string): ReturnType<typeof toolError> {
+  const targetId = failure.recordId ?? fallbackId
+  switch (failure.code) {
     case 'prefix_too_short':
-      return toolError(`Memory ID prefix "${resolution.identifier}" is too short. Use at least ${resolution.minimumLength} characters from the injected id field, or use the full ID.`)
-    case 'ambiguous':
-      return toolError(`Memory ID prefix "${resolution.identifier}" matches multiple records (${resolution.matchingIds.join(', ')}). Use a longer prefix or the full ID.`)
+    case 'ambiguous_prefix':
+    case 'invalid_fields':
+    case 'invalid_id':
+    case 'validation_failed':
+      return toolError(failure.message)
     case 'not_found':
-      return toolError(`No memory matches ID or prefix "${resolution.identifier}". Check the injected id field or use search_memories to obtain the full ID.`)
+      return failure.resolution ? toolError(failure.message) : toolError(`Update failed for ${targetId}.`)
+    case 'record_deprecated':
+      return toolError(`Memory ${targetId} is deprecated; corrections belong on the live record that superseded it.`)
+    case 'no_updates':
+      return toolError('No updates provided.')
+    case 'store_error':
+      return toolError(`Update failed for ${targetId}: ${failure.message}. Text changes need the embedding service; retry if it was a timeout.`)
+    default:
+      return toolError(failure.message)
   }
 }
 
@@ -214,31 +172,30 @@ export async function runUpdateMemoryTool({ id, ...fields }: UpdateMemoryToolInp
 }> {
   await ensureInitialized()
 
-  const resolution = await resolveMemoryRecord(id, config)
-  if (resolution.status !== 'resolved') return resolutionError(resolution)
-  const existing = resolution.record
-  const canonicalId = existing.id
-  if (existing.deprecated) return toolError(`Memory ${canonicalId} is deprecated; corrections belong on the live record that superseded it.`)
-
-  const { updates, rejectedFields } = sanitizeRecordUpdates(existing, fields as Record<string, unknown>)
-  if (rejectedFields.length > 0) {
-    return toolError(`Invalid field(s) for ${existing.type} record ${canonicalId}: ${rejectedFields.join(', ')}.`)
+  const result = await applyMemoryUpdateCore(
+    { id, fields: fields as Record<string, unknown> },
+    {
+      store: createLanceDbMemoryStore(config),
+      resolveRecord: identifier => resolveMemoryRecord(identifier, config),
+      clock: systemClock,
+      allowDeprecatedRecords: false,
+      allowDeprecatedField: false,
+      rejectInvalidFields: true,
+      sanitizeOptions: { canonicalizePath },
+      validateMergedRecord: false
+    }
+  )
+  if (!result.ok) {
+    return mapUpdateMutationError(result, id)
   }
-  if (Object.keys(updates).length === 0) return toolError('No updates provided.')
 
-  let success: boolean
-  try {
-    success = await updateRecord(canonicalId, updates, config)
-  } catch (error) {
-    return toolError(`Update failed for ${canonicalId}: ${error instanceof Error ? error.message : String(error)}. Text changes need the embedding service; retry if it was a timeout.`)
-  }
-  if (!success) return toolError(`Update failed for ${canonicalId}.`)
-
-  const updated = await getRecord(canonicalId, config)
   return {
     content: [{
       type: 'text',
-      text: JSON.stringify({ updated: Object.keys(updates), record: updated ? formatRecordForTool(updated) : null }, null, 2)
+      text: JSON.stringify({
+        updated: result.updatedFields,
+        record: result.record ? formatRecordForTool(result.record) : null
+      }, null, 2)
     }]
   }
 }
@@ -254,24 +211,35 @@ export async function runDeprecateMemoryTool({ id, reason }: DeprecateMemoryTool
 }> {
   await ensureInitialized()
 
-  const resolution = await resolveMemoryRecord(id, config)
-  if (resolution.status !== 'resolved') return resolutionError(resolution)
-  const existing = resolution.record
-  const canonicalId = existing.id
-  if (existing.deprecated) return toolError(`Memory ${canonicalId} is already deprecated.`)
-
-  let success: boolean
-  try {
-    success = await markDeprecated(canonicalId, config, { reason: `manual:mcp: ${reason.trim()}` })
-  } catch (error) {
-    return toolError(`Deprecation failed for ${canonicalId}: ${error instanceof Error ? error.message : String(error)}`)
+  const result = await deprecateMemoryCore(
+    { id, reason },
+    {
+      store: createLanceDbMemoryStore(config),
+      resolveRecord: identifier => resolveMemoryRecord(identifier, config),
+      clock: systemClock,
+      reasonPrefix: 'manual:mcp: ',
+      refetchRecord: false
+    }
+  )
+  if (!result.ok) {
+    const targetId = result.recordId ?? id
+    if (result.code === 'store_error') {
+      return toolError(`Deprecation failed for ${targetId}: ${result.message}`)
+    }
+    if (result.code === 'not_found' && !result.resolution) {
+      return toolError(`Deprecation failed for ${targetId}.`)
+    }
+    return toolError(result.message)
   }
-  if (!success) return toolError(`Deprecation failed for ${canonicalId}.`)
 
   return {
     content: [{
       type: 'text',
-      text: JSON.stringify({ deprecated: canonicalId, reason: reason.trim(), snippet: formatRecordSnippet(existing) }, null, 2)
+      text: JSON.stringify({
+        deprecated: result.id,
+        reason: result.reason,
+        snippet: formatRecordSnippet(result.existing)
+      }, null, 2)
     }]
   }
 }

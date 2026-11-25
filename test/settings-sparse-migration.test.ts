@@ -17,7 +17,7 @@ import {
   CURRENT_SETTINGS_VERSION,
   DEFAULT_SETTINGS,
   HISTORICAL_DEFAULT_SETTINGS
-} from '../src/lib/settings-schema.js'
+} from '@claude-memory/core'
 import {
   buildSparseSettingsFile,
   getSettingsPath,

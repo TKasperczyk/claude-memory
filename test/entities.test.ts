@@ -1,18 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import { randomUUID } from 'crypto'
 import {
+  buildEmbeddingInput,
+  buildExactText,
   computeEntityIdf,
   extractEntityNeedles,
-  normalizeEntities,
-  normalizeEntity
-} from '../src/lib/entities.js'
-import { normalizeRelations } from '../src/lib/relations.js'
-import { buildExactText } from '../src/lib/shared.js'
-import {
-  buildEmbeddingInput,
   needsEmbeddingRefresh,
+  normalizeEntities,
+  normalizeEntity,
+  normalizeRelations,
   parseRecordFromRow
-} from '../src/lib/lancedb-records.js'
+} from '@claude-memory/core'
 import { getDefaultRetrievalSettings } from '../src/lib/settings.js'
 import type { DiscoveryRecord } from '../src/lib/types.js'
 

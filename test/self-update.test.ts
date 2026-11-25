@@ -34,6 +34,7 @@ type GitFixture = {
 
 type RunnerOptions = {
   installFailures?: number
+  coreBuildFailure?: boolean
   buildFailure?: boolean
   fetchFailure?: boolean
   mergeFailure?: boolean
@@ -129,7 +130,13 @@ function createGitFixture(baseDirectory: string): GitFixture {
   writeFile(path.join(seed, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n")
   writeFile(path.join(seed, 'pnpm-workspace.yaml'), 'packages: []\n')
   writeFile(path.join(seed, 'src', 'index.ts'), 'export const version = 1\n')
-  writeFile(path.join(seed, 'shared', 'types.d.ts'), 'export type Fixture = string\n')
+  writeFile(path.join(seed, 'packages', 'core', 'src', 'index.ts'), 'export type Fixture = string\n')
+  writeFile(path.join(seed, 'packages', 'core', 'package.json'), JSON.stringify({
+    name: '@claude-memory/core',
+    private: true,
+    type: 'module'
+  }, null, 2))
+  writeFile(path.join(seed, 'packages', 'core', 'tsconfig.json'), '{}\n')
   writeFile(path.join(seed, '.gitignore'), [
     'dist/',
     'dist.next/',
@@ -144,6 +151,7 @@ function createGitFixture(baseDirectory: string): GitFixture {
   runProcess('git', ['config', 'user.name', 'Self Update Test'], root)
   runProcess('git', ['config', 'user.email', 'self-update@example.test'], root)
   writeRuntimeArtifacts(path.join(root, 'dist'), 'old build')
+  writeFile(path.join(root, 'packages', 'core', 'dist', 'index.js'), 'old core build\n')
   makeDistFresh(root)
 
   return {
@@ -171,7 +179,9 @@ function setTreeMtime(targetPath: string, timestamp: Date): void {
 function sourceInputPaths(root: string): string[] {
   return [
     path.join(root, 'src'),
-    path.join(root, 'shared'),
+    path.join(root, 'packages', 'core', 'src'),
+    path.join(root, 'packages', 'core', 'package.json'),
+    path.join(root, 'packages', 'core', 'tsconfig.json'),
     path.join(root, 'tsconfig.json'),
     path.join(root, 'package.json')
   ]
@@ -184,6 +194,7 @@ function makeDistFresh(root: string): void {
     setTreeMtime(sourcePath, sourceTime)
   }
   setTreeMtime(path.join(root, 'dist'), distTime)
+  setTreeMtime(path.join(root, 'packages', 'core', 'dist'), distTime)
 }
 
 function makeDistStale(root: string): void {
@@ -291,6 +302,26 @@ function createRunner(
         installFailuresRemaining -= 1
         return failureResult('simulated install failure')
       }
+      return successResult()
+    }
+
+    if (
+      command === 'pnpm'
+      && args[0] === 'exec'
+      && args[1] === 'tsc'
+      && args.includes('packages/core/tsconfig.json')
+    ) {
+      if (options.coreBuildFailure) return failureResult('simulated core build failure')
+      const outputIndex = args.indexOf('--outDir')
+      const outputDirectory = outputIndex >= 0 ? args[outputIndex + 1] : path.posix.join('packages', 'core', 'dist.next')
+      writeFile(
+        path.join(commandOptions.cwd, outputDirectory, 'index.js'),
+        'new core build\n'
+      )
+      writeFile(
+        path.join(commandOptions.cwd, outputDirectory, 'index.d.ts'),
+        'export type Fixture = string\n'
+      )
       return successResult()
     }
 
@@ -408,7 +439,7 @@ describe('self-update freshness and build swapping', () => {
     const selfUpdate = await loadSelfUpdate()
     expect(selfUpdate.inspectBuildState(fixture.root).stale).toBe(false)
 
-    fs.rmSync(path.join(fixture.root, 'shared'), { recursive: true })
+    fs.rmSync(path.join(fixture.root, 'packages', 'core', 'src'), { recursive: true })
 
     expect(selfUpdate.inspectBuildState(fixture.root).stale).toBe(true)
   })
@@ -626,7 +657,7 @@ describe('self-update pull behavior and guards', () => {
     expect(result.dependencies.status).toBe('up-to-date')
     expect(result.build.status).toBe('rebuilt')
     expect(markerExistedBeforeMerge).toBe(true)
-    expect(pnpmCalls(calls).filter(call => call.args[0] === 'exec')).toHaveLength(1)
+    expect(pnpmCalls(calls).filter(call => call.args[0] === 'exec')).toHaveLength(2)
   })
 
   it('installs and rebuilds after a lockfile-only pull', async () => {
@@ -647,7 +678,7 @@ describe('self-update pull behavior and guards', () => {
     expect(result.pull.status).toBe('pulled')
     expect(result.dependencies.status).toBe('success')
     expect(result.build.status).toBe('rebuilt')
-    expect(pnpmCalls(calls).map(call => call.args[0])).toEqual(['install', 'exec'])
+    expect(pnpmCalls(calls).map(call => call.args[0])).toEqual(['install', 'exec', 'exec'])
   })
 
   it('retries a failed install after a lockfile-only pull', async () => {
@@ -856,8 +887,11 @@ describe('self-update pull behavior and guards', () => {
     writeFile(path.join(nestedRoot, 'package.json'), JSON.stringify({ name: 'claude-memory' }))
     writeFile(path.join(nestedRoot, 'tsconfig.json'), '{}')
     writeFile(path.join(nestedRoot, 'src', 'index.ts'), 'export {}\n')
-    writeFile(path.join(nestedRoot, 'shared', 'types.d.ts'), 'export {}\n')
+    writeFile(path.join(nestedRoot, 'packages', 'core', 'src', 'index.ts'), 'export {}\n')
+    writeFile(path.join(nestedRoot, 'packages', 'core', 'package.json'), JSON.stringify({ name: '@claude-memory/core' }))
+    writeFile(path.join(nestedRoot, 'packages', 'core', 'tsconfig.json'), '{}')
     writeFile(path.join(nestedRoot, 'dist', 'index.js'), 'export {}\n')
+    writeFile(path.join(nestedRoot, 'packages', 'core', 'dist', 'index.js'), 'export {}\n')
     makeDistFresh(nestedRoot)
     const selfUpdate = await loadSelfUpdate()
     const { runner, calls } = createRunner(selfUpdate)
@@ -1321,6 +1355,7 @@ describe('self-update state, reconciliation, and explicit operations', () => {
     runProcess('git', ['config', 'user.name', 'Self Update Test'], secondRoot)
     runProcess('git', ['config', 'user.email', 'self-update@example.test'], secondRoot)
     writeRuntimeArtifacts(path.join(secondRoot, 'dist'), 'second build')
+    writeFile(path.join(secondRoot, 'packages', 'core', 'dist', 'index.js'), 'second core build\n')
     makeDistFresh(secondRoot)
     const selfUpdate = await loadSelfUpdate()
     initializeSuccessfulBaseline(selfUpdate, secondRoot)
@@ -1372,7 +1407,7 @@ describe('self-update state, reconciliation, and explicit operations', () => {
     ])
   })
 
-  it('passes CI=true when running pnpm install --frozen-lockfile', async () => {
+  it('passes CI=true and --ignore-scripts when running pnpm install --frozen-lockfile', async () => {
     const selfUpdate = await loadSelfUpdate()
     writeFile(path.join(fixture.root, 'pnpm-lock.yaml'), "lockfileVersion: '9.9'\n")
     const { runner, calls } = createRunner(selfUpdate)
@@ -1382,6 +1417,7 @@ describe('self-update state, reconciliation, and explicit operations', () => {
     expect(result.dependencies.status).toBe('success')
     const installCall = calls.find(call => call.command === 'pnpm' && call.args[0] === 'install')
     expect(installCall).toBeDefined()
+    expect(installCall?.args).toEqual(['install', '--frozen-lockfile', '--ignore-scripts'])
     expect(installCall?.env?.CI).toBe('true')
   })
 
@@ -1438,5 +1474,136 @@ describe('self-update state, reconciliation, and explicit operations', () => {
     })
     expect(result.build.status).toBe('up-to-date')
     expect(pnpmCalls(calls)).toHaveLength(0)
+  })
+
+  it('builds packages/core into dist.next without mutating live core dist, swaps both together, and rolls back in lockstep', async () => {
+    const selfUpdate = await loadSelfUpdate()
+    const coreDistIndex = path.join(fixture.root, 'packages', 'core', 'dist', 'index.js')
+    const coreStagingIndex = path.join(fixture.root, 'packages', 'core', 'dist.next', 'index.js')
+    const corePrevIndex = path.join(fixture.root, 'packages', 'core', 'dist.prev', 'index.js')
+
+    let liveCoreDuringRootTsc = ''
+    let stagedCoreDuringRootTsc = ''
+    let stagedTsconfigExistedDuringRootTsc = false
+
+    const { runner, calls } = createRunner(selfUpdate, {
+      onBuild: root => {
+        liveCoreDuringRootTsc = fs.readFileSync(coreDistIndex, 'utf-8')
+        stagedCoreDuringRootTsc = fs.readFileSync(coreStagingIndex, 'utf-8')
+        stagedTsconfigExistedDuringRootTsc = fs.existsSync(
+          path.join(root, 'dist.next', '.tsconfig.staged.json')
+        )
+      }
+    })
+
+    const rebuilt = selfUpdate.runSelfUpdate({
+      root: fixture.root,
+      runner,
+      forceRebuild: true
+    })
+
+    expect(rebuilt.build.status).toBe('rebuilt')
+    expect(liveCoreDuringRootTsc).toBe('old core build\n')
+    expect(stagedCoreDuringRootTsc).toBe('new core build\n')
+    expect(stagedTsconfigExistedDuringRootTsc).toBe(true)
+    expect(fs.existsSync(path.join(fixture.root, 'dist', '.tsconfig.staged.json'))).toBe(false)
+    expect(pnpmCalls(calls).map(call => call.args)).toEqual([
+      [
+        'exec',
+        'tsc',
+        '-p',
+        'packages/core/tsconfig.json',
+        '--outDir',
+        'packages/core/dist.next',
+        '--tsBuildInfoFile',
+        'packages/core/dist.next/tsconfig.tsbuildinfo'
+      ],
+      [
+        'exec',
+        'tsc',
+        '-p',
+        'dist.next/.tsconfig.staged.json',
+        '--outDir',
+        'dist.next'
+      ]
+    ])
+    expect(fs.readFileSync(coreDistIndex, 'utf-8')).toBe('new core build\n')
+    expect(fs.readFileSync(corePrevIndex, 'utf-8')).toBe('old core build\n')
+    expect(fs.existsSync(path.join(fixture.root, 'packages', 'core', 'dist.next'))).toBe(false)
+
+    const rolledBack = selfUpdate.runSelfUpdate({
+      root: fixture.root,
+      runner,
+      rollback: true
+    })
+    expect(rolledBack.rollback?.status).toBe('rolled-back')
+    expect(fs.readFileSync(coreDistIndex, 'utf-8')).toBe('old core build\n')
+    expect(fs.readFileSync(corePrevIndex, 'utf-8')).toBe('new core build\n')
+  })
+
+  it('rolls back packages/core/dist and its prior dist.prev when the root dist swap fails after core swap succeeds', async () => {
+    const selfUpdate = await loadSelfUpdate()
+    writeRuntimeArtifacts(path.join(fixture.root, 'dist.prev'), 'prior root rollback')
+    writeFile(path.join(fixture.root, 'packages', 'core', 'dist.prev', 'index.js'), 'prior core rollback\n')
+    const rootStagingPath = path.join(fixture.root, 'dist.next')
+    const rootDistPath = path.join(fixture.root, 'dist')
+    const coreDistIndex = path.join(fixture.root, 'packages', 'core', 'dist', 'index.js')
+    const corePrevIndex = path.join(fixture.root, 'packages', 'core', 'dist.prev', 'index.js')
+
+    const { runner } = createRunner(selfUpdate)
+    const originalRename = fs.renameSync.bind(fs)
+    vi.spyOn(fs, 'renameSync').mockImplementation(((oldPath, newPath) => {
+      if (String(oldPath) === rootStagingPath && String(newPath) === rootDistPath) {
+        throw new Error('simulated root swap failure after core swap')
+      }
+      return originalRename(oldPath, newPath)
+    }) as typeof fs.renameSync)
+
+    const result = selfUpdate.runSelfUpdate({
+      root: fixture.root,
+      runner,
+      forceRebuild: true
+    })
+
+    expect(result.build.status).toBe('failed')
+    expect(result.build.error).toContain('simulated root swap failure after core swap')
+    expect(readPrePrompt(fixture.root)).toBe(`old build: ${PRE_PROMPT_ARTIFACT}\n`)
+    expect(readPrePrompt(fixture.root, 'dist.prev')).toBe(`prior root rollback: ${PRE_PROMPT_ARTIFACT}\n`)
+    expect(fs.readFileSync(coreDistIndex, 'utf-8')).toBe('old core build\n')
+    expect(fs.readFileSync(corePrevIndex, 'utf-8')).toBe('prior core rollback\n')
+    expect(fs.existsSync(path.join(fixture.root, 'packages', 'core', 'dist.next'))).toBe(false)
+    expect(fs.existsSync(path.join(fixture.root, 'packages', 'core', 'dist.prev.saved'))).toBe(false)
+    expect(fs.existsSync(path.join(fixture.root, 'dist.next'))).toBe(false)
+    expect(fs.existsSync(path.join(fixture.root, 'dist.prev.saved'))).toBe(false)
+  })
+
+  it('leaves live packages/core/dist untouched when root tsc or staged core tsc fails and flags missing core dist as stale', async () => {
+    const selfUpdate = await loadSelfUpdate()
+    const coreDistIndex = path.join(fixture.root, 'packages', 'core', 'dist', 'index.js')
+
+    const tscFailedRunner = createRunner(selfUpdate, { buildFailure: true })
+    const tscFailed = selfUpdate.runSelfUpdate({
+      root: fixture.root,
+      runner: tscFailedRunner.runner,
+      forceRebuild: true
+    })
+    expect(tscFailed.build.status).toBe('failed')
+    expect(fs.readFileSync(coreDistIndex, 'utf-8')).toBe('old core build\n')
+    expect(fs.existsSync(path.join(fixture.root, 'packages', 'core', 'dist.next'))).toBe(false)
+
+    const coreFailedRunner = createRunner(selfUpdate, { coreBuildFailure: true })
+    const coreFailed = selfUpdate.runSelfUpdate({
+      root: fixture.root,
+      runner: coreFailedRunner.runner,
+      forceRebuild: true
+    })
+    expect(coreFailed.build.status).toBe('failed')
+    expect(coreFailed.build.error).toContain('simulated core build failure')
+    expect(pnpmCalls(coreFailedRunner.calls).filter(c => c.args[0] === 'exec')).toHaveLength(1)
+    expect(fs.readFileSync(coreDistIndex, 'utf-8')).toBe('old core build\n')
+    expect(fs.existsSync(path.join(fixture.root, 'packages', 'core', 'dist.next'))).toBe(false)
+
+    fs.rmSync(coreDistIndex)
+    expect(selfUpdate.inspectBuildState(fixture.root).stale).toBe(true)
   })
 })

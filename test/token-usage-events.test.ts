@@ -4,9 +4,15 @@ import os from 'os'
 import path from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getCollectionKey } from '../src/lib/file-store.js'
-import { DAY_MS, startOfWeekUtc } from '../src/lib/time-buckets.js'
+import {
+  DAY_MS,
+  startOfWeekUtc
+} from '@claude-memory/core'
 import { getTokenUsageActivity, recordTokenUsageEvents, recordTokenUsageFromResponse } from '../src/lib/token-usage-events.js'
-import type { TokenUsageActivity, TokenUsageBucket } from '../shared/types.js'
+import type {
+  TokenUsageActivity,
+  TokenUsageBucket
+} from '@claude-memory/core'
 
 function toDateKey(timestamp: number): string {
   return new Date(timestamp).toISOString().slice(0, 10)

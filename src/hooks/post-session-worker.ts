@@ -7,8 +7,9 @@
 import fs, { appendFileSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { basename, dirname, join } from 'path'
-import { isProcessEntrypoint, sanitizeSessionId } from '../lib/shared.js'
-import { batchUpdateRecords, closeLanceDB, fetchRecordsByIds, flushCollection, initLanceDB } from '../lib/lancedb.js'
+import { sanitizeSessionId } from '@claude-memory/core'
+import { isProcessEntrypoint } from '../lib/node-runtime.js'
+import { closeLanceDB, flushCollection, incrementRecordsCounters, initLanceDB } from '../lib/lancedb.js'
 import { rateInjectedMemories, sanitizeExtractionFailure } from '../lib/extract.js'
 import { fileContainsMarker, parseTranscript, type Transcript, type TranscriptEvent, getFirstUserPrompt } from '../lib/transcript.js'
 import {
@@ -30,15 +31,22 @@ import { loadSettings } from '../lib/settings.js'
 import { hasStatsSnapshot, saveStatsSnapshotIfNeeded } from '../lib/stats-snapshots.js'
 import { type Config, type ExtractionFailure, type ExtractionHookInput, type HookInput, type InjectedMemoryEntry, type MemoryRecord, type MemoryWriteHintEvent, type TokenUsage } from '../lib/types.js'
 import { safeJsonStringifyCompact } from '../lib/json.js'
-import { getRecordSearchableTextParts } from '../lib/record-fields.js'
+import { getRecordSearchableTextParts } from '@claude-memory/core'
 import { acquireFileLock } from '../lib/lock.js'
 import { handlePostSession } from './post-session.js'
 import { findGitRoot } from '../lib/context.js'
 import { SKIP_EXTRACTION_MARKER } from '../lib/claude-commands.js'
-import { addTokenUsage, emptyTokenUsage, hasTokenUsage } from '../lib/token-usage.js'
+import {
+  addTokenUsage,
+  emptyTokenUsage,
+  hasTokenUsage
+} from '@claude-memory/core'
 import { canonicalizePath, CLAUDE_MEMORY_ROOT, DEBUG_LOG_FILE, LOCKS_DIR } from '../lib/paths.js'
-import { formatExtractionFailureSummary, isExtractionRunFailure } from '../lib/extraction-status.js'
-import { formatStageTimings } from '../lib/extraction-timings.js'
+import {
+  formatExtractionFailureSummary,
+  isExtractionRunFailure
+} from '@claude-memory/core'
+import { formatStageTimings } from '@claude-memory/core'
 import { runSelfUpdate } from '../lib/self-update.js'
 import { runPendingMigrations } from '../lib/data-migrations.js'
 import {
@@ -640,7 +648,9 @@ async function processSingleSessionPayload(
   // Load session tracking to get injected memories for change detection + merged usefulness rating.
   // Snapshot the current length & version before async extraction so post-compaction prompts arriving
   // during PreCompact extraction are never swallowed or wiped from the new epoch's ledger.
-  const session = loadSessionTracking(payload.session_id, collection)
+  const session = loadSessionTracking(payload.session_id, collection, {
+    embeddingDim: config.embeddings.dimensions
+  })
   const snapshotMemoryCount = session?.memories.length ?? 0
   const snapshotRetrievalStateVersion = session?.retrievalStateVersion ?? 0
   const injectedMemories = session ? selectUnratedMemories(session, snapshotMemoryCount) : []
@@ -881,10 +891,11 @@ export async function processUsefulnessRating(
 
   const isPreCompact = payload.hook_event_name === 'PreCompact'
   const collection = config.lancedb.table
-  const session = loadSessionTracking(payload.session_id, collection)
+  const embeddingDim = config.embeddings.dimensions
+  const session = loadSessionTracking(payload.session_id, collection, { embeddingDim })
   const resetOptions = options.snapshotRetrievalStateVersion !== undefined
-    ? { expectedVersion: options.snapshotRetrievalStateVersion }
-    : undefined
+    ? { expectedVersion: options.snapshotRetrievalStateVersion, embeddingDim }
+    : { embeddingDim }
 
   if (!session || session.memories.length === 0) {
     if (isPreCompact) {
@@ -929,7 +940,7 @@ export async function processUsefulnessRating(
         const incremented = await batchIncrementRecordCounters(retrievalDeltas, 'retrievalCount', config)
         updated = incremented || updated
         if (incremented && typeof markSessionRetrievalCounted === 'function') {
-          markSessionRetrievalCounted(payload.session_id, collection, memories.length)
+          markSessionRetrievalCounted(payload.session_id, collection, memories.length, { embeddingDim })
         }
       }
     } catch (error) {
@@ -991,7 +1002,7 @@ export async function processUsefulnessRating(
           payload.session_id,
           deduped.map(entry => entry.id),
           collection,
-          { countedMemoryCount: memories.length, ratedMemoryCount: memories.length }
+          { countedMemoryCount: memories.length, ratedMemoryCount: memories.length, embeddingDim }
         )
       }
       if (typeof resetSessionInjectionLedger === 'function') {
@@ -1019,30 +1030,18 @@ async function batchIncrementRecordCounters(
   counter: 'retrievalCount' | 'usageCount',
   config: Config
 ): Promise<boolean> {
-  const records = await fetchRecordsByIds(Array.from(deltas.keys()), config, { includeEmbeddings: true })
-  if (records.length === 0) return false
-
   const now = Date.now()
-  const updatedRecords = records.map(record => ({
-    ...record,
-    [counter]: (record[counter] ?? 0) + (deltas.get(record.id) ?? 0),
-    // Separate lastRetrievedAt from lastUsed: only verified usefulness bumps lastUsed.
-    ...(counter === 'retrievalCount' ? { lastRetrievedAt: now } : { lastUsed: now })
-  }))
-  const result = await batchUpdateRecords(updatedRecords, {}, config, { continueOnBatchError: true })
-  if (result.failed > 0) {
-    const failures = result.failures ?? []
-    const details = failures.map(failure => {
-      const ids = failure.recordIds.join(',')
-      return `${failure.stage} [${ids}]: ${sanitizeErrorMessage(failure.error)}`
-    })
-    const suffix = details.length > 0 ? `: ${details.join('; ')}` : ''
-    throw new AggregateError(
-      failures.map(failure => failure.error),
-      `Failed ${result.failed} ${counter} counter update(s)${suffix}`
-    )
-  }
-  return result.updated > 0
+  // Separate lastRetrievedAt from lastUsed: only verified usefulness bumps lastUsed.
+  const entries = Array.from(deltas.entries())
+    .filter(([, delta]) => delta > 0)
+    .map(([id, delta]) => (
+      counter === 'retrievalCount'
+        ? { id, retrievalDelta: delta, lastRetrievedAt: now }
+        : { id, usageDelta: delta, lastUsed: now }
+    ))
+  if (entries.length === 0) return false
+  const updated = await incrementRecordsCounters(entries, config)
+  return updated > 0
 }
 
 const SEGMENT_MAX_CHARS = 8000

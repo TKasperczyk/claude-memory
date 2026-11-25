@@ -1,5 +1,8 @@
 import type { MemoryRecord } from './types.js'
-import { buildRecordSnippet, truncateSnippet } from './shared.js'
+import {
+  buildRecordSnippet,
+  truncateSnippet
+} from '@claude-memory/core'
 
 export function formatSimilarRecord(record: MemoryRecord, similarity: number): Record<string, unknown> {
   const summary = truncateSnippet(buildRecordSnippet(record), 160)

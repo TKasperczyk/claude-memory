@@ -1,9 +1,12 @@
 import express from 'express'
-import { mergeNearMisses } from '../../../src/lib/diagnostics.js'
+import { mergeNearMisses } from '@claude-memory/core'
 import { retrieveContext } from '../../../src/lib/retrieval.js'
 import { coerceRetrievalSettings, loadSettings } from '../../../src/lib/settings.js'
-import { stripRecordEmbedding, stripSearchResultEmbedding } from '../../../src/lib/shared.js'
-import type { NearMissRecord } from '../../../shared/types.js'
+import {
+  stripRecordEmbedding,
+  stripSearchResultEmbedding
+} from '@claude-memory/core'
+import type { NearMissRecord } from '@claude-memory/core'
 import type { ServerContext } from '../context.js'
 import { createLogger } from '../lib/logger.js'
 import { resolveBaseConfig, validateCollectionHeaderMiddleware } from '../utils/config.js'

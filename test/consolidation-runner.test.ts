@@ -1,52 +1,65 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { DEFAULT_CONFIG, type MemoryRecord } from '../src/lib/types.js'
-import { DEFAULT_MAINTENANCE_SETTINGS } from '../src/lib/settings-schema.js'
+import {
+  CONSOLIDATION_VERIFICATION_TOOL_NAME,
+  DEFAULT_MAINTENANCE_SETTINGS
+} from '@claude-memory/core'
+import { DEFAULT_CONFIG, type Config, type MemoryRecord } from '../src/lib/types.js'
 import { runConsolidation, runCrossTypeConsolidation } from '../src/lib/maintenance/runners/consolidation-runners.js'
-import { batchUpdateRecords, fetchRecordsByIds } from '../src/lib/lancedb.js'
-import { consolidateCluster, findSimilarClusters, llmVerifyConsolidation, pickConsolidationFallback, resolveMergeGroups } from '../src/lib/maintenance/consolidation.js'
+import {
+  batchUpdateRecords,
+  incrementRecordsCounters,
+  patchRecordsByIds,
+  queryRecords,
+  updateRecord,
+  vectorSearchSimilar
+} from '../src/lib/lancedb.js'
 import {
   cleanupConsolidationNoMergeVerdicts,
   loadConsolidationNoMergeVerdict,
   saveConsolidationNoMergeVerdict
 } from '../src/lib/maintenance/consolidation-verdicts.js'
+import { getAnthropicClient } from '../src/lib/maintenance/prompts.js'
 import { createMockDiscoveryRecord } from './helpers.js'
 
-const mockState = vi.hoisted(() => ({
-  clusters: [] as any[],
-  dbRecords: null as MemoryRecord[] | null,
-  singletons: [] as MemoryRecord[],
-  cachedVerdict: null as any,
-  verification: {
-    shouldMerge: false,
-    reason: 'The records are related but preserve distinct durable facts.'
+const TEST_CONFIG: Config = {
+  ...DEFAULT_CONFIG,
+  embeddings: {
+    ...DEFAULT_CONFIG.embeddings,
+    dimensions: 3
   }
+}
+
+const mockState = vi.hoisted(() => ({
+  records: [] as MemoryRecord[],
+  matchesBySeed: new Map<string, Array<{ record: MemoryRecord; similarity: number }>>(),
+  cachedVerdict: null as any,
+  llmCreate: vi.fn()
 }))
 
 vi.mock('../src/lib/lancedb.js', () => ({
   batchUpdateRecords: vi.fn(async (records: MemoryRecord[]) => ({ updated: records.length, failed: 0 })),
   fetchRecordsByIds: vi.fn(async (ids: string[]) => {
-    const source = mockState.dbRecords
-      ?? mockState.clusters.flatMap(cluster => cluster.members.map((member: any) => member.record))
     const idSet = new Set(ids)
-    return source.filter(record => idSet.has(record.id))
+    return mockState.records.filter(record => idSet.has(record.id))
   }),
-  queryRecords: vi.fn(async () => mockState.clusters.flatMap(cluster => cluster.members.map((member: any) => member.record))),
-  updateRecord: vi.fn(async () => true)
+  getRecord: vi.fn(async (id: string) => mockState.records.find(record => record.id === id) ?? null),
+  incrementRecordsCounters: vi.fn(async (deltas: Array<{ id: string }>) => deltas.length),
+  patchRecordsByIds: vi.fn(async (ids: string[]) => ids.length),
+  queryRecords: vi.fn(async (opts?: { offset?: number }) => ((opts?.offset ?? 0) === 0 ? mockState.records : [])),
+  updateRecord: vi.fn(async () => true),
+  vectorSearchSimilar: vi.fn(async (embedding: number[]) => {
+    const seed = mockState.records.find(record => record.embedding === embedding)
+    if (!seed) return []
+    return mockState.matchesBySeed.get(seed.id) ?? []
+  })
 }))
 
-vi.mock('../src/lib/maintenance/consolidation.js', () => ({
-  consolidateCluster: vi.fn(async () => null),
-  findCrossTypeClusters: vi.fn(async (_threshold, _config, _settings, options) => {
-    options?.onScannedSingletons?.(mockState.singletons)
-    return mockState.clusters
-  }),
-  findSimilarClusters: vi.fn(async (_threshold, _config, _settings, options) => {
-    options?.onScannedSingletons?.(mockState.singletons)
-    return mockState.clusters
-  }),
-  llmVerifyConsolidation: vi.fn(async () => mockState.verification),
-  pickConsolidationFallback: vi.fn(() => ({ shouldMerge: true, keptId: 'a', reason: 'fallback' })),
-  resolveMergeGroups: vi.fn(() => [])
+vi.mock('../src/lib/maintenance/prompts.js', () => ({
+  getAnthropicClient: vi.fn(async () => ({
+    messages: {
+      create: mockState.llmCreate
+    }
+  }))
 }))
 
 vi.mock('../src/lib/maintenance/consolidation-verdicts.js', () => ({
@@ -63,15 +76,33 @@ vi.mock('../src/lib/maintenance/consolidation-verdicts.js', () => ({
   }))
 }))
 
-function buildCluster(): any {
-  const records = [
-    createMockDiscoveryRecord({ id: 'a', what: 'First durable fact.' }),
-    createMockDiscoveryRecord({ id: 'b', what: 'Second durable fact.' })
-  ]
-  const cluster = [...records] as any
-  cluster.seedId = records[0].id
-  cluster.members = records.map((record, index) => ({ record, similarity: index === 0 ? 1 : 0.8 }))
-  return cluster
+function makePairRecords(): [MemoryRecord, MemoryRecord] {
+  const a = createMockDiscoveryRecord({
+    id: 'a',
+    what: 'First durable fact.',
+    embedding: [1, 0, 0]
+  })
+  const b = createMockDiscoveryRecord({
+    id: 'b',
+    what: 'Second durable fact.',
+    embedding: [0.95, 0.05, 0]
+  })
+  return [a, b]
+}
+
+function mockVerificationResponse(input: {
+  mergeGroups: Array<{ keptId: string; mergedIds: string[]; reason: string; synthesizedFields?: Record<string, string> }>
+  reason: string
+}) {
+  mockState.llmCreate.mockResolvedValueOnce({
+    content: [{
+      type: 'tool_use',
+      id: 'toolu_consolidate',
+      name: CONSOLIDATION_VERIFICATION_TOOL_NAME,
+      input
+    }],
+    usage: { input_tokens: 100, output_tokens: 40 }
+  })
 }
 
 const settings = {
@@ -80,31 +111,34 @@ const settings = {
   consolidationNoMergeBackoffDays: 90
 }
 
-describe('consolidation runner no-merge verdict cache', () => {
+describe('consolidation runner no-merge verdict cache and atomic patches', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    mockState.clusters = [buildCluster()]
-    mockState.dbRecords = null
-    mockState.singletons = []
+    const [a, b] = makePairRecords()
+    mockState.records = [a, b]
+    mockState.matchesBySeed = new Map([
+      [a.id, [{ record: b, similarity: 0.9 }]]
+    ])
     mockState.cachedVerdict = null
-    mockState.verification = {
-      shouldMerge: false,
+    mockState.llmCreate.mockReset()
+    mockVerificationResponse({
+      mergeGroups: [],
       reason: 'The records are related but preserve distinct durable facts.'
-    }
+    })
   })
 
-  it('skips LLM verification for a cached rejection and refreshes check markers', async () => {
+  it('skips LLM verification for a cached rejection and refreshes check markers via patchMany', async () => {
     mockState.cachedVerdict = {
       reason: 'Cached no-merge verdict.',
       checkedAt: Date.now()
     }
 
-    const result = await runConsolidation(false, DEFAULT_CONFIG, settings)
+    const result = await runConsolidation(false, TEST_CONFIG, settings)
 
-    expect(llmVerifyConsolidation).not.toHaveBeenCalled()
+    expect(mockState.llmCreate).not.toHaveBeenCalled()
     expect(saveConsolidationNoMergeVerdict).not.toHaveBeenCalled()
     expect(cleanupConsolidationNoMergeVerdicts).toHaveBeenCalledWith({
-      collection: DEFAULT_CONFIG.lancedb.table,
+      collection: TEST_CONFIG.lancedb.table,
       backoffDays: 90
     })
     expect(result.summary).toMatchObject({
@@ -112,25 +146,24 @@ describe('consolidation runner no-merge verdict cache', () => {
       clustersRejectedFromCache: 1,
       errors: 0
     })
-    expect(batchUpdateRecords).toHaveBeenCalledWith(
-      expect.arrayContaining([
-        expect.objectContaining({ id: 'a' }),
-        expect.objectContaining({ id: 'b' })
-      ]),
+    expect(patchRecordsByIds).toHaveBeenCalledWith(
+      expect.arrayContaining(['a', 'b']),
       { lastConsolidationCheck: expect.any(Number) },
-      DEFAULT_CONFIG
+      TEST_CONFIG
     )
+    expect(batchUpdateRecords).not.toHaveBeenCalled()
   })
 
   it('persists an explicit non-dry-run LLM rejection', async () => {
-    const result = await runConsolidation(false, DEFAULT_CONFIG, settings)
+    const result = await runConsolidation(false, TEST_CONFIG, settings)
 
-    expect(llmVerifyConsolidation).toHaveBeenCalledTimes(1)
+    expect(mockState.llmCreate).toHaveBeenCalledTimes(1)
+    expect(getAnthropicClient).toHaveBeenCalled()
     expect(loadConsolidationNoMergeVerdict).toHaveBeenCalledWith(
       'same-type',
       expect.any(Array),
       expect.objectContaining({
-        collection: DEFAULT_CONFIG.lancedb.table,
+        collection: TEST_CONFIG.lancedb.table,
         backoffDays: 90,
         deleteInvalid: true
       })
@@ -138,40 +171,60 @@ describe('consolidation runner no-merge verdict cache', () => {
     expect(saveConsolidationNoMergeVerdict).toHaveBeenCalledWith(
       'same-type',
       expect.any(Array),
-      mockState.verification.reason,
-      DEFAULT_CONFIG.extraction.model,
-      expect.objectContaining({ collection: DEFAULT_CONFIG.lancedb.table, now: expect.any(Number) })
+      'The records are related but preserve distinct durable facts.',
+      TEST_CONFIG.extraction.model,
+      expect.objectContaining({ collection: TEST_CONFIG.lancedb.table, now: expect.any(Number) })
     )
     expect(result.summary).toMatchObject({ rejected: 1, clustersRejectedFromCache: 0 })
+    expect(patchRecordsByIds).toHaveBeenCalledWith(
+      expect.arrayContaining(['a', 'b']),
+      { lastConsolidationCheck: expect.any(Number) },
+      TEST_CONFIG
+    )
   })
 
   it('uses a distinct cross-type cache mode', async () => {
+    const [a] = makePairRecords()
+    const b: MemoryRecord = {
+      id: 'b',
+      type: 'warning',
+      avoid: 'Old flag',
+      useInstead: 'New flag',
+      reason: 'Deprecated',
+      severity: 'warning',
+      scope: 'project',
+      project: a.project,
+      timestamp: Date.now(),
+      embedding: [0.95, 0.05, 0]
+    }
+    mockState.records = [a, b]
+    mockState.matchesBySeed = new Map([
+      [a.id, [{ record: b, similarity: 0.9 }]]
+    ])
     mockState.cachedVerdict = {
       reason: 'Cached cross-type no-merge verdict.',
       checkedAt: Date.now()
     }
 
-    const result = await runCrossTypeConsolidation(false, DEFAULT_CONFIG, settings)
+    const result = await runCrossTypeConsolidation(false, TEST_CONFIG, settings)
 
     expect(loadConsolidationNoMergeVerdict).toHaveBeenCalledWith(
       'cross-type',
       expect.any(Array),
       expect.objectContaining({ backoffDays: 90 })
     )
-    expect(llmVerifyConsolidation).not.toHaveBeenCalled()
+    expect(mockState.llmCreate).not.toHaveBeenCalled()
     expect(result.summary).toMatchObject({ rejected: 1, clustersRejectedFromCache: 1 })
-    expect(batchUpdateRecords).toHaveBeenCalledWith(
-      expect.arrayContaining([
-        expect.objectContaining({ id: 'a' }),
-        expect.objectContaining({ id: 'b' })
-      ]),
+    expect(patchRecordsByIds).toHaveBeenCalledWith(
+      expect.arrayContaining(['a', 'b']),
       { lastCrossTypeConsolidationCheck: expect.any(Number) },
-      DEFAULT_CONFIG
+      TEST_CONFIG
     )
+    expect(batchUpdateRecords).not.toHaveBeenCalled()
   })
 
   it('does not persist or refresh markers during a dry-run rejection', async () => {
-    const result = await runConsolidation(true, DEFAULT_CONFIG, settings)
+    const result = await runConsolidation(true, TEST_CONFIG, settings)
 
     expect(result.summary).toMatchObject({ rejected: 1, clustersRejectedFromCache: 0 })
     expect(loadConsolidationNoMergeVerdict).toHaveBeenCalledWith(
@@ -181,17 +234,19 @@ describe('consolidation runner no-merge verdict cache', () => {
     )
     expect(saveConsolidationNoMergeVerdict).not.toHaveBeenCalled()
     expect(cleanupConsolidationNoMergeVerdicts).not.toHaveBeenCalled()
+    expect(patchRecordsByIds).not.toHaveBeenCalled()
     expect(batchUpdateRecords).not.toHaveBeenCalled()
   })
 
   it('skips cluster instead of falling back to blind merge when LLM verification fails', async () => {
-    vi.mocked(llmVerifyConsolidation).mockRejectedValueOnce(new Error('503 Service Unavailable'))
+    mockState.llmCreate.mockReset()
+    mockState.llmCreate.mockRejectedValueOnce(new Error('503 Service Unavailable'))
 
-    const result = await runConsolidation(false, DEFAULT_CONFIG, settings)
+    const result = await runConsolidation(false, TEST_CONFIG, settings)
 
-    expect(pickConsolidationFallback).not.toHaveBeenCalled()
-    expect(consolidateCluster).not.toHaveBeenCalled()
+    expect(updateRecord).not.toHaveBeenCalled()
     expect(saveConsolidationNoMergeVerdict).not.toHaveBeenCalled()
+    expect(patchRecordsByIds).not.toHaveBeenCalled()
     expect(batchUpdateRecords).not.toHaveBeenCalled()
     expect(result.summary).toMatchObject({
       merged: 0,
@@ -201,85 +256,87 @@ describe('consolidation runner no-merge verdict cache', () => {
     })
   })
 
-  it('re-fetches post-merge cluster records from DB even when pre-merge snapshots already carry embeddings', async () => {
-    const embedding = [0.1, 0.2, 0.3]
-    const preMergeKeeper = createMockDiscoveryRecord({
+  it('merges cluster using updateRecord, incrementCounters, and atomic patchMany without rewriting snapshots', async () => {
+    const keeper = createMockDiscoveryRecord({
       id: 'keeper',
       what: 'Original keeper text',
       deprecated: false,
-      embedding
+      usageCount: 2,
+      retrievalCount: 5,
+      embedding: [1, 0, 0]
     })
-    const preMergeDup = createMockDiscoveryRecord({
+    const dup = createMockDiscoveryRecord({
       id: 'dup',
       what: 'Duplicate text',
       deprecated: false,
-      embedding
+      usageCount: 3,
+      retrievalCount: 4,
+      embedding: [0.98, 0.02, 0]
     })
-    const cluster = [preMergeKeeper, preMergeDup] as any
-    cluster.seedId = preMergeKeeper.id
-    cluster.members = [
-      { record: preMergeKeeper, similarity: 1 },
-      { record: preMergeDup, similarity: 0.92 }
-    ]
-    mockState.clusters = [cluster]
-
-    const postMergeKeeper: MemoryRecord = {
-      ...preMergeKeeper,
-      what: 'Synthesized merged fact',
-      relations: [{ targetId: 'dup', kind: 'supersedes', weight: 1, updatedAt: '2026-11-23T00:00:00.000Z' }]
-    }
-    const postMergeDup: MemoryRecord = {
-      ...preMergeDup,
-      deprecated: true,
-      deprecatedAt: 1700000000000,
-      deprecatedReason: 'consolidation:superseded-by:keeper',
-      supersedingRecordId: 'keeper'
-    }
-    mockState.dbRecords = [postMergeKeeper, postMergeDup]
-    mockState.verification = { shouldMerge: true, reason: 'Exact duplicates' } as any
-    vi.mocked(resolveMergeGroups).mockReturnValueOnce([{
-      keptId: 'keeper',
-      mergedIds: ['dup'],
-      reason: 'Exact duplicates',
-      synthesizedFields: { what: 'Synthesized merged fact' }
-    }])
-    vi.mocked(consolidateCluster).mockResolvedValueOnce({
-      keptId: 'keeper',
-      deprecatedIds: ['dup']
+    mockState.records = [keeper, dup]
+    mockState.matchesBySeed = new Map([
+      [keeper.id, [{ record: dup, similarity: 0.92 }]]
+    ])
+    mockState.llmCreate.mockReset()
+    mockVerificationResponse({
+      mergeGroups: [{
+        keptId: 'keeper',
+        mergedIds: ['dup'],
+        reason: 'Exact duplicates',
+        synthesizedFields: { what: 'Synthesized merged fact' }
+      }],
+      reason: 'Exact duplicates'
     })
 
-    const result = await runConsolidation(false, DEFAULT_CONFIG, settings)
+    const result = await runConsolidation(false, TEST_CONFIG, settings)
 
     expect(result.summary).toMatchObject({ merged: 1, deprecated: 1, errors: 0 })
-    expect(fetchRecordsByIds).toHaveBeenCalledWith(['keeper', 'dup'], DEFAULT_CONFIG, { includeEmbeddings: true })
-    expect(batchUpdateRecords).toHaveBeenCalledWith(
-      [postMergeKeeper, postMergeDup],
-      { lastConsolidationCheck: expect.any(Number) },
-      DEFAULT_CONFIG
+    expect(updateRecord).toHaveBeenCalledWith(
+      'keeper',
+      expect.objectContaining({ what: 'Synthesized merged fact' }),
+      TEST_CONFIG,
+      expect.anything()
     )
-    const written = vi.mocked(batchUpdateRecords).mock.calls[0][0]
-    expect(written.find(r => r.id === 'dup')?.deprecated).toBe(true)
-    expect((written.find(r => r.id === 'keeper') as any)?.what).toBe('Synthesized merged fact')
+    expect(incrementRecordsCounters).toHaveBeenCalledWith(
+      [expect.objectContaining({ id: 'keeper', retrievalDelta: 4, usageDelta: 3 })],
+      TEST_CONFIG
+    )
+    expect(patchRecordsByIds).toHaveBeenCalledWith(
+      ['dup'],
+      expect.objectContaining({
+        deprecated: true,
+        supersedingRecordId: 'keeper',
+        deprecatedReason: 'consolidation:merged-into:keeper'
+      }),
+      TEST_CONFIG
+    )
+    expect(patchRecordsByIds).toHaveBeenCalledWith(
+      expect.arrayContaining(['keeper', 'dup']),
+      { lastConsolidationCheck: expect.any(Number) },
+      TEST_CONFIG
+    )
+    expect(batchUpdateRecords).not.toHaveBeenCalled()
   })
 
-  it('reuses in-memory snapshots for unmutated singletons that already have embeddings', async () => {
+  it('marks unclustered singletons via atomic patchMany instead of batchUpdateRecords', async () => {
     const singleton = createMockDiscoveryRecord({
       id: 'singleton-1',
       what: 'Unique fact',
-      embedding: [0.5, 0.5]
+      embedding: [0.5, 0.5, 0]
     })
-    mockState.clusters = []
-    mockState.singletons = [singleton]
+    mockState.records = [singleton]
+    mockState.matchesBySeed = new Map()
 
-    const result = await runConsolidation(false, DEFAULT_CONFIG, settings)
+    const result = await runConsolidation(false, TEST_CONFIG, settings)
 
     expect(result.summary.errors).toBe(0)
-    expect(findSimilarClusters).toHaveBeenCalledTimes(1)
-    expect(fetchRecordsByIds).not.toHaveBeenCalled()
-    expect(batchUpdateRecords).toHaveBeenCalledWith(
-      [singleton],
+    expect(queryRecords).toHaveBeenCalledTimes(1)
+    expect(vectorSearchSimilar).toHaveBeenCalledTimes(1)
+    expect(patchRecordsByIds).toHaveBeenCalledWith(
+      ['singleton-1'],
       { lastConsolidationCheck: expect.any(Number) },
-      DEFAULT_CONFIG
+      TEST_CONFIG
     )
+    expect(batchUpdateRecords).not.toHaveBeenCalled()
   })
 })

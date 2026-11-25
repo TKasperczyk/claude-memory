@@ -12,13 +12,15 @@
  *   npx tsx scripts/eval-backfill-entities.ts --model claude-sonnet-4-6
  */
 
-import { normalizeEntities } from '../src/lib/entities.js'
-import { unwrapSingleKeyPayload } from '../src/lib/parsing.js'
+import {
+  buildExactText,
+  normalizeEntities,
+  serializeRecord,
+  unwrapSingleKeyPayload
+} from '@claude-memory/core'
 import { batchUpdateRecords, countRecords, fetchRecordsByIds, initLanceDB, iterateRecords } from '../src/lib/lancedb.js'
-import { serializeRecord } from '../src/lib/lancedb-records.js'
 import { executeReview } from '../src/lib/review-framework.js'
 import { loadSettings } from '../src/lib/settings.js'
-import { buildExactText } from '../src/lib/shared.js'
 import type { Config, MemoryRecord } from '../src/lib/types.js'
 import {
   appendJsonLines,

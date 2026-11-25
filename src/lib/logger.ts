@@ -1,4 +1,9 @@
-import { BaseLogger, LOG_LEVELS, formatTimestamp, type LogLevel } from './logger-base.js'
+import {
+  BaseLogger,
+  LOG_LEVELS,
+  formatTimestamp,
+  type LogLevel
+} from '@claude-memory/core'
 
 function getMinLevel(): LogLevel {
   const env = process.env.CLAUDE_MEMORY_LOG_LEVEL?.toLowerCase()

@@ -1,5 +1,5 @@
 import type { NextFunction, Request, Response } from 'express'
-import { isValidTableName } from '../../../src/lib/shared.js'
+import { isValidTableName } from '@claude-memory/core'
 import type { Config } from '../../../src/lib/types.js'
 import type { ServerContext } from '../context.js'
 

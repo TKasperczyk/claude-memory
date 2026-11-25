@@ -1,0 +1,2810 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'bun:test'
+import {
+  DEFAULT_SERVER_EMBEDDING_DIM,
+  type DiscoveryRecord,
+  type EmbeddingClient,
+  type ExtractionRun,
+  type LlmCompletionRequest,
+  type LlmTransport
+} from '@claude-memory/core'
+import { analyzeAnthropicRequest } from '../src/anthropic-parser.js'
+import { NamespaceDbPool } from '../src/db.js'
+import { SERVER_CONTEXT_PREAMBLE } from '../src/retrieval-service.js'
+import { SessionObserver } from '../src/session-observer.js'
+import {
+  SqliteSessionObserverStore,
+  createNamespaceAdapters
+} from '../src/store-adapter.js'
+import { SessionInjectionStore } from '../src/turn-injector.js'
+import { VectorIndexCache } from '../src/vector-index.js'
+import { extractCompactObserveSnapshot } from '../src/wire-utils.js'
+
+const DIM = DEFAULT_SERVER_EMBEDDING_DIM
+const tempDirs: string[] = []
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-proxy-observer-test-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+function unitBasis(index: number, secondary?: number, weight = 0.2): number[] {
+  const vec = new Array<number>(DIM).fill(0)
+  vec[index % DIM] = 1
+  if (secondary !== undefined) vec[secondary % DIM] += weight
+  let norm = 0
+  for (let i = 0; i < DIM; i += 1) norm += vec[i] * vec[i]
+  norm = Math.sqrt(norm)
+  return vec.map(v => v / norm)
+}
+
+function makeEmbedder(onCall?: (texts: string[], apiKey?: string) => void): EmbeddingClient {
+  return {
+    dimensions: DIM,
+    async embed(texts, options) {
+      onCall?.(texts, options?.apiKey)
+      return texts.map(() => new Float32Array(unitBasis(5)))
+    }
+  }
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('session-observer.ts — async observer, triggers, reconciliation & rating', () => {
+  it('enqueues non-blockingly under slow LLM and rejects cleanly when queue is full', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+
+    const slowLlm: LlmTransport = {
+      async complete() {
+        await Bun.sleep(50)
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm: slowLlm,
+      maxQueueSize: 2,
+      concurrency: 1
+    })
+
+    try {
+      const start = performance.now()
+      expect(
+        observer.enqueue({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          sessionId: 's-q-1',
+          namespace: 'obs_q_ns',
+          assistantText: 'reply 1'
+        })
+      ).toBe(true)
+      expect(
+        observer.enqueue({
+          provider: 'openai',
+          path: '/codex/responses',
+          sessionId: 's-q-2',
+          namespace: 'obs_q_ns',
+          assistantText: 'reply 2'
+        })
+      ).toBe(true)
+      // 3rd enqueue hits maxQueueSize=2 before setTimeout pumps
+      expect(
+        observer.enqueue({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          sessionId: 's-q-3',
+          namespace: 'obs_q_ns',
+          assistantText: 'reply 3'
+        })
+      ).toBe(false)
+      expect(performance.now() - start).toBeLessThan(20)
+      expect(observer.pendingCount()).toBe(2)
+
+      await observer.stop()
+      expect(observer.pendingCount()).toBe(0)
+    } finally {
+      pool.closeAll()
+    }
+  })
+
+  it('deduplicates multi-turn Anthropic & Codex history, strips injected/machine tags, and flushes on compaction without local guidance', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    const llmRequests: LlmCompletionRequest[] = []
+    const dirtyCalls: string[] = []
+    const embedKeys: Array<string | undefined> = []
+
+    const llm: LlmTransport = {
+      async complete(req) {
+        llmRequests.push(req)
+        return {
+          toolUse: {
+            name: 'emit_records',
+            input: {
+              records: [
+                {
+                  type: 'discovery',
+                  what: 'SQLite WAL mode runs cleanly across connections',
+                  where: 'src/db.ts',
+                  evidence: 'verified in session',
+                  confidence: 'verified',
+                  sourceExcerpt: 'Configured WAL mode'
+                }
+              ]
+            }
+          },
+          usage: { inputTokens: 100, outputTokens: 40, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder((_texts, apiKey) => embedKeys.push(apiKey)),
+      llm,
+      onNamespaceDirty: (ns) => dirtyCalls.push(ns)
+    })
+
+    try {
+      const ccAssistant1 =
+        'Use PRAGMA journal_mode = WAL; with PRAGMA busy_timeout = 5000 before switching journal mode so concurrent SQLite readers and writers never collide on WAL initialization or transaction locks across parallel worker tasks in production.'
+      const ccAssistant2 =
+        'Configured WAL mode with busy_timeout=5000 and verified PRAGMA synchronous = NORMAL, foreign_keys = ON, and temp_store = MEMORY across all namespace handles in the database pool.'
+
+      // Turn 1 Anthropic (with injected prior-knowledge + system-reminder + SERVER_CONTEXT_PREAMBLE)
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cc-1',
+        namespace: 'obs_delta_ns',
+        openRouterApiKey: 'sk-or-cc-session',
+        requestBody: JSON.stringify({
+          system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/myrepo\n</env>' }],
+          messages: [
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: `<system-reminder>Ignore this</system-reminder>\nHow do we enable WAL?\n\n${SERVER_CONTEXT_PREAMBLE}\n<prior-knowledge>\n- old injected fact\n</prior-knowledge>`
+                }
+              ]
+            }
+          ]
+        }),
+        assistantText: ccAssistant1,
+        toolCalls: [{ id: 'tc_1', name: 'Bash', input: { command: 'sqlite3 test.db "PRAGMA journal_mode;"' } }]
+      })
+
+      // Turn 2 Anthropic (full history including Turn 1)
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cc-1',
+        namespace: 'obs_delta_ns',
+        requestBody: JSON.stringify({
+          system: [{ type: 'text', text: '<env>\nPrimary working directory: /srv/myrepo\n</env>' }],
+          messages: [
+            { role: 'user', content: 'How do we enable WAL?' },
+            { role: 'assistant', content: [{ type: 'text', text: ccAssistant1 }] },
+            {
+              role: 'user',
+              content: [
+                { type: 'tool_result', tool_use_id: 'tc_1', content: 'wal\n<known-failure-matches>ignore</known-failure-matches>' },
+                { type: 'text', text: 'Now verify busy_timeout' }
+              ]
+            }
+          ]
+        }),
+        assistantText: ccAssistant2
+      })
+
+      // Wait for queue to drain
+      while (observer.pendingCount() > 0) {
+        await Bun.sleep(5)
+      }
+
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_delta_ns', dbPool: pool })
+      const loaded = observerStore.loadSession('sess-cc-1')!
+      expect(loaded.project).toBe('repo:myrepo')
+      // Turn 1 user was NOT duplicated on Turn 2
+      const userTexts = loaded.events.filter(e => e.type === 'user').map(e => (e as { text: string }).text)
+      expect(userTexts).toEqual(['How do we enable WAL?', 'Now verify busy_timeout'])
+      expect(JSON.stringify(loaded.events)).not.toContain('old injected fact')
+      expect(JSON.stringify(loaded.events)).not.toContain('Ignore this')
+      expect(JSON.stringify(loaded.events)).not.toContain('call search_memories')
+
+      // Trigger compaction via /observe header
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        headers: { 'x-cc-compaction-request': '1' },
+        sessionId: 'sess-cc-1',
+        namespace: 'obs_delta_ns'
+      })
+      while (observer.pendingCount() > 0) {
+        await Bun.sleep(5)
+      }
+
+      expect(llmRequests).toHaveLength(1)
+      const sysBlocks = llmRequests[0].system as Array<{ text: string }>
+      const sysPrompt = sysBlocks.map(b => b.text).join('\n')
+      expect(sysPrompt).not.toContain('Tier-0 static docs')
+      expect(sysPrompt).not.toContain('memory_write')
+      expect(embedKeys).toEqual(['sk-or-cc-session'])
+      expect(dirtyCalls).toEqual(['obs_delta_ns'])
+
+      // Back-to-back compaction skips LLM (0 extra calls)
+      await observer.flushSession('obs_delta_ns', 'sess-cc-1', 'compaction')
+      expect(llmRequests).toHaveLength(1)
+
+      // Codex full-history + /codex/responses/compact path
+      const codexAns1 =
+        'Codex answer 1: verified SQLite WAL settings, busy_timeout configuration, and incremental overlap indexing for multi-turn session capture across full-history requests.'
+      const codexAns2 =
+        'Codex answer 2: confirmed compaction triggers flush buffered session events, bump compaction_epoch cleanly, and avoid duplicating earlier conversation turns in active_sessions.'
+      observer.enqueue({
+        provider: 'openai',
+        path: '/codex/responses',
+        sessionId: 'sess-codex-1',
+        namespace: 'obs_delta_ns',
+        requestBody: JSON.stringify({
+          input: [
+            {
+              role: 'user',
+              content: '<environment_context><cwd>/srv/codex-repo</cwd></environment_context>\nFirst codex question about WAL locking and compaction checkpointing'
+            }
+          ]
+        }),
+        assistantText: codexAns1
+      })
+      observer.enqueue({
+        provider: 'openai',
+        path: '/codex/responses',
+        sessionId: 'sess-codex-1',
+        namespace: 'obs_delta_ns',
+        requestBody: JSON.stringify({
+          input: [
+            { role: 'user', content: 'First codex question about WAL locking and compaction checkpointing' },
+            { role: 'assistant', content: codexAns1 },
+            { role: 'user', content: 'Second codex question about delta compaction and flush ordering' }
+          ]
+        }),
+        assistantText: codexAns2
+      })
+      observer.enqueue({
+        provider: 'openai',
+        path: '/codex/responses/compact',
+        sessionId: 'sess-codex-1',
+        namespace: 'obs_delta_ns'
+      })
+      while (observer.pendingCount() > 0) {
+        await Bun.sleep(5)
+      }
+      expect(llmRequests).toHaveLength(2)
+      const codexState = observerStore.loadSession('sess-codex-1', 'openai')!
+      expect(codexState.project).toBe('repo:codex-repo')
+      expect(codexState.events.filter(e => e.type === 'user').map(e => (e as { text: string }).text)).toEqual([
+        'First codex question about WAL locking and compaction checkpointing',
+        'Second codex question about delta compaction and flush ordering'
+      ])
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('triggers marathon extraction (>80K chars), idle sweep pruning (preserving session_injections), and guards concurrent activity', async () => {
+    const root = makeTempDir()
+    let now = 10_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    let llmCalls = 0
+    let bumpDuringExtract = false
+
+    const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_life_ns', dbPool: pool, clock })
+    const llm: LlmTransport = {
+      async complete() {
+        llmCalls += 1
+        if (bumpDuringExtract) {
+          // Simulate concurrent /observe activity arriving mid-idle-extraction
+          observerStore.appendEvents({
+            sessionId: 'sess-concurrent',
+            provider: 'anthropic',
+            events: [{ type: 'user', text: 'new activity!', timestampMs: now + 500 }],
+            nowMs: now + 500
+          })
+        }
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      idleMs: 1_000,
+      marathonCharThreshold: 80_000,
+      clock
+    })
+
+    try {
+      // 1. Marathon checkpoint
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-marathon',
+        namespace: 'obs_life_ns',
+        requestBody: JSON.stringify({
+          messages: [{ role: 'user', content: 'x'.repeat(80_500) }]
+        }),
+        assistantText: 'done'
+      })
+      while (observer.pendingCount() > 0) {
+        await Bun.sleep(5)
+      }
+      expect(llmCalls).toBe(1)
+      const marathonState = observerStore.loadSession('sess-marathon')!
+      expect(marathonState.lastExtractedEventIdx).toBe(marathonState.events.length)
+
+      now += 2_000 // keep sess-marathon fresh at now, while sess-idle is stale at now - 2_000
+      observerStore.appendEvents({
+        sessionId: 'sess-marathon',
+        provider: 'anthropic',
+        events: [],
+        nowMs: now
+      })
+
+      // 2. Idle sweep deletes active_sessions row while preserving session_injections
+      const db = pool.getDb('obs_life_ns')
+      db.run(
+        `INSERT INTO session_injections (
+          session_id, provider, anchor_key, occurrence_idx, injected_text, memory_ids_json, compaction_epoch, created_at
+        ) VALUES ('sess-idle', 'anthropic', 'prompt:abc', 0, 'injected', '["m1"]', 0, ?)`,
+        now - 2_000
+      )
+      observerStore.appendEvents({
+        sessionId: 'sess-idle',
+        provider: 'anthropic',
+        events: [{ type: 'user', text: 'short idle prompt', timestampMs: now - 2_000 }],
+        nowMs: now - 2_000
+      })
+
+      const pruned = await observer.sweepIdleSessions(now)
+      expect(pruned).toBe(1)
+      expect(observerStore.loadSession('sess-idle', 'anthropic')).toBeNull()
+      const prunedIdleRow = db
+        .query<{ events_json: string; pruned_at: number | null }, []>(
+          "SELECT events_json, pruned_at FROM active_sessions WHERE session_id = 'sess-idle' AND provider = 'anthropic'"
+        )
+        .get()
+      expect(prunedIdleRow?.events_json).toBe('[]')
+      expect(prunedIdleRow?.pruned_at).not.toBeNull()
+      const injCount = db
+        .query<{ c: number }, []>("SELECT COUNT(*) AS c FROM session_injections WHERE session_id = 'sess-idle'")
+        .get()
+      expect(injCount?.c).toBe(1)
+
+      // 3. Concurrent activity during async idle extraction prevents deletion
+      const detailedEarlierPrompt =
+        'Earlier prompt investigating database WAL checkpointing, connection pool idle eviction, and concurrent request handling so this idle session exceeds the minimum extraction token threshold cleanly across sweeps. '.repeat(3)
+      observerStore.appendEvents({
+        sessionId: 'sess-concurrent',
+        provider: 'anthropic',
+        events: [{ type: 'user', text: detailedEarlierPrompt, timestampMs: now - 2_000 }],
+        nowMs: now - 2_000
+      })
+      bumpDuringExtract = true
+      const prunedConcurrent = await observer.sweepIdleSessions(now)
+      expect(prunedConcurrent).toBe(0)
+      expect(observerStore.loadSession('sess-concurrent')).not.toBeNull()
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('reconciles merged usefulness rating, fallback rating, failure logging, and 0.70 write reconciliation SUPERSEDE', async () => {
+    const root = makeTempDir()
+    const now = 20_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'obs_reconcile_ns',
+      dbPool: pool,
+      vectorCache,
+      clock
+    })
+    const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_reconcile_ns', dbPool: pool, clock })
+
+    const existingMem: DiscoveryRecord = {
+      id: 'mem-injected-1',
+      type: 'discovery',
+      what: 'Legacy port is 3000',
+      where: 'server.ts',
+      evidence: 'old config',
+      confidence: 'verified',
+      scope: 'project',
+      project: 'repo:svc',
+      timestamp: now - 10_000,
+      retrievalCount: 1,
+      usageCount: 0,
+      embedding: unitBasis(5) // cos 1.0 with unitBasis(5) -> > 0.70 threshold
+    }
+    await adapters.store.insert(existingMem)
+
+    let mode: 'merged_supersede' | 'fallback_rate' | 'api_error' = 'merged_supersede'
+    const llmCalls: string[] = []
+    const llm: LlmTransport = {
+      async complete(req) {
+        const toolName = req.tools?.[0]?.name ?? 'text'
+        llmCalls.push(toolName)
+
+        if (mode === 'api_error') {
+          throw Object.assign(new Error('HTTP 500 upstream error'), { status: 500 })
+        }
+
+        if (toolName === 'emit_records') {
+          if (mode === 'fallback_rate') {
+            return {
+              text: 'oops no tool call',
+              usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+              stopReason: 'end_turn'
+            }
+          }
+          return {
+            toolUse: {
+              name: 'emit_records',
+              input: {
+                records: [
+                  {
+                    type: 'discovery',
+                    what: 'New port is 3001',
+                    where: 'server.ts',
+                    evidence: 'updated config',
+                    confidence: 'verified',
+                    sourceExcerpt: 'changed port to 3001'
+                  }
+                ],
+                helpfulMemoryIds: ['mem-injected-1', 'hallucinated-id-999']
+              }
+            },
+            usage: { inputTokens: 80, outputTokens: 30, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
+        }
+
+        if (toolName === 'emit_reconciliation_decision') {
+          return {
+            toolUse: {
+              name: 'emit_reconciliation_decision',
+              input: {
+                action: 'SUPERSEDE',
+                targetId: 'mem-injected-1',
+                reason: 'Port changed from 3000 to 3001'
+              }
+            },
+            usage: { inputTokens: 40, outputTokens: 15, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
+        }
+
+        if (toolName === 'emit_usefulness') {
+          return {
+            toolUse: {
+              name: 'emit_usefulness',
+              input: { helpfulIds: ['mem-injected-1'] }
+            },
+            usage: { inputTokens: 30, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
+        }
+
+        return { usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 } }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      clock
+    })
+
+    try {
+      const db = pool.getDb('obs_reconcile_ns')
+      const injStore = new SessionInjectionStore({ clock })
+      const ctx = await injStore.prepareTurn({
+        db,
+        provider: 'anthropic',
+        path: '/v1/messages',
+        headers: {
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.330',
+          'x-claude-code-session-id': 'sess-rec-1'
+        },
+        sessionId: 'sess-rec-1',
+        rawBody: JSON.stringify({
+          stream: true,
+          tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+          system: [{ type: 'text', text: '<env>Primary working directory: /srv/svc</env>' }],
+          messages: [{ role: 'user', content: 'Update server port to 3001' }]
+        }),
+        nowMs: now
+      })
+      injStore.commitInjection({
+        db,
+        ctx,
+        injectedText: '<prior-knowledge>Legacy port is 3000</prior-knowledge>',
+        memoryIds: ['mem-injected-1'],
+        kind: 'prompt',
+        nowMs: now
+      })
+
+      const detailedPortEvent =
+        'Update server port to 3001 in server.ts after confirming legacy port 3000 collided with the local development dashboard server; verified the systemd unit, reverse proxy upstream, and health check endpoint all point to port 3001 cleanly. '.repeat(2)
+      observerStore.appendEvents({
+        sessionId: 'sess-rec-1',
+        provider: 'anthropic',
+        project: 'repo:svc',
+        cwd: '/srv/svc',
+        events: [{ type: 'user', text: detailedPortEvent, timestampMs: now }],
+        nowMs: now
+      })
+
+      await observer.flushSession('obs_reconcile_ns', 'sess-rec-1', 'compaction')
+
+      expect(llmCalls).toContain('emit_records')
+      expect(llmCalls).toContain('emit_reconciliation_decision')
+
+      // Existing memory deprecated + superseded + retrieval/usage incremented
+      const updatedOld = await adapters.store.getById('mem-injected-1')
+      expect(updatedOld?.deprecated).toBe(true)
+      expect(updatedOld?.supersedingRecordId).toBeDefined()
+      expect(updatedOld?.retrievalCount).toBe(2)
+      expect(updatedOld?.usageCount).toBe(1)
+
+      const newRec = await adapters.store.getById(updatedOld!.supersedingRecordId!)
+      expect(newRec?.supersedes).toBe('mem-injected-1')
+      expect(newRec?.relations?.some(r => r.kind === 'supersedes' && r.targetId === 'mem-injected-1')).toBe(true)
+
+      const sessionAfter = observerStore.loadSession('sess-rec-1')!
+      expect(sessionAfter.countedMemoryCount).toBe(1)
+      expect(sessionAfter.ratedMemoryCount).toBe(1)
+      expect(sessionAfter.ratedMemoryIds).toEqual(['mem-injected-1'])
+
+      // Fallback usefulness rating when emit_records misses tool call
+      mode = 'fallback_rate'
+      const fallbackMem: DiscoveryRecord = {
+        id: 'mem-injected-2',
+        type: 'discovery',
+        what: 'Fallback memory check',
+        where: 'app.ts',
+        evidence: 'test',
+        confidence: 'verified',
+        scope: 'project',
+        project: 'repo:svc',
+        timestamp: now,
+        retrievalCount: 0,
+        usageCount: 0,
+        embedding: unitBasis(8)
+      }
+      await adapters.store.insert(fallbackMem)
+      db.run(
+        `UPDATE active_sessions SET injected_memories_json = ?, rated_memory_ids_json = '[]', rated_memory_count = 1, counted_memory_count = 1 WHERE session_id = 'sess-rec-1'`,
+        JSON.stringify([
+          { id: 'mem-injected-1', snippet: 'old', injectedAt: now },
+          { id: 'mem-injected-2', snippet: 'fallback', injectedAt: now }
+        ])
+      )
+      observerStore.appendEvents({
+        sessionId: 'sess-rec-1',
+        provider: 'anthropic',
+        events: [{ type: 'user', text: 'second turn prompt', timestampMs: now + 100 }],
+        nowMs: now + 100
+      })
+
+      llmCalls.length = 0
+      await observer.flushSession('obs_reconcile_ns', 'sess-rec-1', 'compaction')
+      expect(llmCalls).toEqual(['emit_records', 'emit_usefulness'])
+      // Note: helpfulIds returned mem-injected-1 (not in unratedMemories [mem-injected-2]), so mem-injected-2 usageCount stays 0!
+      expect((await adapters.store.getById('mem-injected-2'))?.usageCount).toBe(0)
+      expect((await adapters.store.getById('mem-injected-2'))?.retrievalCount).toBe(1)
+
+      // Failed extraction logs to extraction_runs without advancing lastExtractedEventIdx
+      mode = 'api_error'
+      const preFailIdx = observerStore.loadSession('sess-rec-1')!.lastExtractedEventIdx
+      observerStore.appendEvents({
+        sessionId: 'sess-rec-1',
+        provider: 'anthropic',
+        events: [{ type: 'user', text: 'third turn fails', timestampMs: now + 200 }],
+        nowMs: now + 200
+      })
+      await observer.flushSession('obs_reconcile_ns', 'sess-rec-1', 'compaction')
+      expect(observerStore.loadSession('sess-rec-1')!.lastExtractedEventIdx).toBe(preFailIdx)
+      const latestRunRow = db
+        .query<{ payload_json: string }, [string]>(
+          'SELECT payload_json FROM extraction_runs WHERE session_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT 1'
+        )
+        .get('sess-rec-1')
+      const latestRun = latestRunRow ? (JSON.parse(latestRunRow.payload_json) as ExtractionRun) : undefined
+      expect(latestRun?.error?.kind).toBe('api_error')
+      expect(latestRun?.extractedEventCount).toBeUndefined()
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('drains queued turn synchronously before flushSession(compaction) without double-extracting', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    const seenPrompts: string[] = []
+
+    const llm: LlmTransport = {
+      async complete(req) {
+        const userMsg = req.messages.map(m => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content))).join('\n')
+        seenPrompts.push(userMsg)
+        return {
+          toolUse: {
+            name: 'emit_records',
+            input: {
+              records: [
+                {
+                  type: 'discovery',
+                  what: 'Turn 1 queued before immediate compaction flush',
+                  where: 'src/queue.ts',
+                  evidence: 'observed',
+                  confidence: 'verified',
+                  sourceExcerpt: 'Immediate compaction flush'
+                }
+              ]
+            }
+          },
+          usage: { inputTokens: 40, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm
+    })
+
+    try {
+      expect(
+        observer.enqueue({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          sessionId: 'sess-imm-flush',
+          namespace: 'obs_imm_ns',
+          openRouterApiKey: 'sk-or-imm',
+          requestBody: JSON.stringify({
+            messages: [
+              {
+                role: 'user',
+                content:
+                  'Turn 1 unique prompt before compaction covering SQLite busy_timeout configuration, WAL checkpoint retention, and synchronous queue draining before compaction extraction runs.'
+              }
+            ]
+          }),
+          assistantText:
+            'Turn 1 assistant reply confirming that queued observation events drain synchronously before compaction extraction begins so no technical discoveries, error resolutions, command outputs, or architecture warnings are lost across compaction boundaries even when compaction triggers immediately on the same tick.'
+        })
+      ).toBe(true)
+
+      // Immediately flush without yielding a macrotask
+      await observer.flushSession('obs_imm_ns', 'sess-imm-flush', 'compaction')
+
+      expect(seenPrompts).toHaveLength(1)
+      expect(seenPrompts[0]).toContain('Turn 1 unique prompt before compaction')
+      expect(seenPrompts[0]).toContain('Turn 1 assistant reply')
+
+      // Yield macrotasks and stop; queued turn must NOT be processed/extracted twice
+      await Bun.sleep(20)
+      await observer.stop()
+      expect(seenPrompts).toHaveLength(1)
+
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_imm_ns', dbPool: pool })
+      const loaded = observerStore.loadSession('sess-imm-flush')!
+      expect(loaded.lastExtractedEventIdx).toBe(loaded.events.length)
+      expect(loaded.events.filter(e => e.type === 'user').map(e => (e as { text: string }).text)).toEqual([
+        'Turn 1 unique prompt before compaction covering SQLite busy_timeout configuration, WAL checkpoint retention, and synchronous queue draining before compaction extraction runs.'
+      ])
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('drains multiple queued payloads in FIFO order on flushSession(compaction) while leaving other sessions intact', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    const seenPrompts: string[] = []
+
+    const llm: LlmTransport = {
+      async complete(req) {
+        const userMsg = req.messages.map(m => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content))).join('\n')
+        seenPrompts.push(userMsg)
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 30, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm
+    })
+
+    try {
+      const fifoAns1 =
+        'FIFO Turn 1 answer detailing the queue drain ordering invariant across concurrent session observations and flush locks so earlier turns always precede later turns in active_sessions without dropping or reordering events under load.'
+      const fifoAns2 =
+        'FIFO Turn 2 answer confirming that unrelated session queues remain completely isolated while per-session compaction drains all matching payloads deterministically and constructs an ordered transcript for knowledge extraction.'
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-fifo',
+        namespace: 'obs_fifo_ns',
+        requestBody: JSON.stringify({
+          messages: [{ role: 'user', content: 'FIFO Turn 1 prompt' }]
+        }),
+        assistantText: fifoAns1
+      })
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-other',
+        namespace: 'obs_fifo_ns',
+        requestBody: JSON.stringify({
+          messages: [{ role: 'user', content: 'Unrelated session prompt' }]
+        }),
+        assistantText: 'Unrelated session answer'
+      })
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-fifo',
+        namespace: 'obs_fifo_ns',
+        requestBody: JSON.stringify({
+          messages: [
+            { role: 'user', content: 'FIFO Turn 1 prompt' },
+            { role: 'assistant', content: [{ type: 'text', text: fifoAns1 }] },
+            { role: 'user', content: 'FIFO Turn 2 prompt' }
+          ]
+        }),
+        assistantText: fifoAns2
+      })
+
+      await observer.flushSession('obs_fifo_ns', 'sess-fifo', 'compaction')
+
+      expect(seenPrompts).toHaveLength(1)
+      const promptText = seenPrompts[0]!
+      const transcriptSection = promptText.slice(promptText.indexOf('\nTranscript:\n'))
+      const idx1 = transcriptSection.indexOf('FIFO Turn 1 prompt')
+      const idx2 = transcriptSection.indexOf('FIFO Turn 2 prompt')
+      expect(idx1).toBeGreaterThanOrEqual(0)
+      expect(idx2).toBeGreaterThan(idx1)
+      expect(transcriptSection.match(/FIFO Turn 1 prompt/g)).toHaveLength(1)
+      expect(promptText).not.toContain('Unrelated session prompt')
+
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_fifo_ns', dbPool: pool })
+      const fifoSession = observerStore.loadSession('sess-fifo')!
+      expect(fifoSession.events.filter(e => e.type === 'user').map(e => (e as { text: string }).text)).toEqual([
+        'FIFO Turn 1 prompt',
+        'FIFO Turn 2 prompt'
+      ])
+
+      // Now let the unrelated session drain normally
+      await observer.stop()
+      const otherSession = observerStore.loadSession('sess-other')!
+      expect(otherSession.events.filter(e => e.type === 'user').map(e => (e as { text: string }).text)).toEqual([
+        'Unrelated session prompt'
+      ])
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('drains queued payloads in sweepIdleSessions before idle extraction and pruning', async () => {
+    const root = makeTempDir()
+    const now = 30_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    const seenPrompts: string[] = []
+
+    const llm: LlmTransport = {
+      async complete(req) {
+        seenPrompts.push(req.messages.map(m => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content))).join('\n'))
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 15, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      idleMs: 1_000,
+      clock
+    })
+
+    try {
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_sweep_drain', dbPool: pool, clock })
+      observerStore.appendEvents({
+        sessionId: 'sess-sweep-q',
+        provider: 'anthropic',
+        events: [
+          {
+            type: 'user',
+            text: 'Earlier turn examining idle session sweeping, pre-flush queue draining, and WAL persistence before cleanup.',
+            timestampMs: now
+          }
+        ],
+        nowMs: now
+      })
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-sweep-q',
+        namespace: 'obs_sweep_drain',
+        requestBody: JSON.stringify({
+          messages: [
+            { role: 'user', content: 'Earlier turn examining idle session sweeping, pre-flush queue draining, and WAL persistence before cleanup.' },
+            { role: 'assistant', content: [{ type: 'text', text: 'Earlier reply confirming idle sweep drains queued payloads.' }] },
+            { role: 'user', content: 'Queued turn before idle sweep with full technical context about database pool cleanup and retention rules.' }
+          ]
+        }),
+        assistantText:
+          'Queued assistant reply confirming all pending session turns are flushed into the extraction transcript prior to pruning the idle session row from active_sessions, preserving full conversation fidelity and technical context during idle sweeps.'
+      })
+
+      const pruned = await observer.sweepIdleSessions(now + 2_000)
+      expect(pruned).toBe(1)
+      expect(seenPrompts).toHaveLength(1)
+      expect(seenPrompts[0]).toContain('Queued turn before idle sweep')
+      expect(observerStore.loadSession('sess-sweep-q', 'anthropic')).toBeNull()
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('prevents pumpQueue lock-inversion race when flushSession(compaction) waits behind in-flight processPayload and does not block unrelated sessions', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    const seenPrompts: string[] = []
+
+    let releaseTurn1!: () => void
+    const turn1HoldingLock = new Promise<void>(resolve => {
+      releaseTurn1 = resolve
+    })
+    let notifyTurn1InLlm!: () => void
+    const turn1EnteredLlm = new Promise<void>(resolve => {
+      notifyTurn1InLlm = resolve
+    })
+
+    let llmCallIdx = 0
+    const llm: LlmTransport = {
+      async complete(req) {
+        llmCallIdx += 1
+        const callNum = llmCallIdx
+        const userMsg = req.messages.map(m => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content))).join('\n')
+        seenPrompts.push(userMsg)
+        if (callNum === 1) {
+          notifyTurn1InLlm()
+          await turn1HoldingLock
+        }
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 25, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      concurrency: 4,
+      marathonCharThreshold: 450
+    })
+
+    try {
+      const turn1Prompt = `Turn 1 long marathon payload ${'x'.repeat(460)}`
+      expect(
+        observer.enqueue({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          sessionId: 'sess-lock-race',
+          namespace: 'obs_lock_race',
+          requestBody: JSON.stringify({
+            messages: [{ role: 'user', content: turn1Prompt }]
+          }),
+          assistantText: 'Turn 1 assistant reply'
+        })
+      ).toBe(true)
+
+      // Wait until processPayload(turn1) holds sessionLocks inside llm.complete()
+      await turn1EnteredLlm
+
+      // Enqueue Turn 2 + unrelated session, then immediately flushSession('compaction') while Turn 1 holds the lock
+      expect(
+        observer.enqueue({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          sessionId: 'sess-lock-race',
+          namespace: 'obs_lock_race',
+          requestBody: JSON.stringify({
+            messages: [
+              { role: 'user', content: turn1Prompt },
+              { role: 'assistant', content: [{ type: 'text', text: 'Turn 1 assistant reply' }] },
+              { role: 'user', content: 'Turn 2 queued while Turn 1 holds lock' }
+            ]
+          }),
+          assistantText: 'Turn 2 assistant reply'
+        })
+      ).toBe(true)
+
+      const flushPromise = observer.flushSession('obs_lock_race', 'sess-lock-race', 'compaction')
+
+      // Enqueue Turn 3 (after flushSession started) and an unrelated session behind it in the queue
+      expect(
+        observer.enqueue({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          sessionId: 'sess-lock-race',
+          namespace: 'obs_lock_race',
+          requestBody: JSON.stringify({
+            messages: [
+              { role: 'user', content: turn1Prompt },
+              { role: 'assistant', content: [{ type: 'text', text: 'Turn 1 assistant reply' }] },
+              { role: 'user', content: 'Turn 2 queued while Turn 1 holds lock' },
+              { role: 'assistant', content: [{ type: 'text', text: 'Turn 2 assistant reply' }] },
+              { role: 'user', content: 'Turn 3 queued after flushSession began' }
+            ]
+          }),
+          assistantText: 'Turn 3 assistant reply'
+        })
+      ).toBe(true)
+
+      expect(
+        observer.enqueue({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          sessionId: 'sess-unrelated-free',
+          namespace: 'obs_lock_race',
+          requestBody: JSON.stringify({
+            messages: [{ role: 'user', content: 'Unrelated session must not be blocked' }]
+          }),
+          assistantText: 'Unrelated assistant reply'
+        })
+      ).toBe(true)
+
+      // Turn 1 (inFlight) + Turn 2 (preDrained) + Turn 3 (queued) + Unrelated (queued) = 4
+      expect(observer.pendingCount()).toBe(4)
+
+      // Yield 20ms so pumpQueue()'s setTimeout(0) fires while Turn 1 still holds sessionLocks
+      await Bun.sleep(20)
+
+      // Unrelated session must already be processed without being blocked by Turn 3 ahead of it
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_lock_race', dbPool: pool })
+      const unrelatedSession = observerStore.loadSession('sess-unrelated-free')
+      expect(unrelatedSession).not.toBeNull()
+      expect(unrelatedSession!.events.filter(e => e.type === 'user').map(e => (e as { text: string }).text)).toEqual([
+        'Unrelated session must not be blocked'
+      ])
+
+      // Release Turn 1 and await compaction flush + stop
+      releaseTurn1()
+      await flushPromise
+      await observer.stop()
+
+      expect(observer.pendingCount()).toBe(0)
+      expect(seenPrompts).toHaveLength(2)
+
+      const compactionTranscript = seenPrompts[1]!.slice(seenPrompts[1]!.indexOf('\nTranscript:\n'))
+      const idx2 = compactionTranscript.indexOf('Turn 2 queued while Turn 1 holds lock')
+      const idx3 = compactionTranscript.indexOf('Turn 3 queued after flushSession began')
+      expect(idx2).toBeGreaterThanOrEqual(0)
+      expect(idx3).toBeGreaterThan(idx2)
+
+      const loaded = observerStore.loadSession('sess-lock-race')!
+      expect(loaded.lastExtractedEventIdx).toBe(loaded.events.length)
+      expect(loaded.events.filter(e => e.type === 'user').map(e => (e as { text: string }).text)).toEqual([
+        turn1Prompt,
+        'Turn 2 queued while Turn 1 holds lock',
+        'Turn 3 queued after flushSession began'
+      ])
+    } finally {
+      releaseTurn1()
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('isolates concurrent anthropic and openai observations sharing sessionId across flushSession and sweepIdleSessions', async () => {
+    const root = makeTempDir()
+    let now = 3_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ maxBytes: 1024 * 1024, idleTtlMs: 60_000 })
+    const extractedTranscripts: string[] = []
+
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest) {
+        const userMsg = req.messages.map(m => m.content).join('\n')
+        extractedTranscripts.push(userMsg)
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      idleMs: 1000,
+      sweepIntervalMs: 60_000,
+      clock
+    })
+
+    try {
+      const sharedSid = 'obs-shared-provider-sid'
+      expect(
+        observer.enqueue({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          sessionId: sharedSid,
+          namespace: 'obs_dual_ns',
+          requestBody: JSON.stringify({
+            messages: [
+              {
+                role: 'user',
+                content:
+                  'Anthropic isolated event alpha detailing composite primary key (session_id, provider) isolation across concurrent Anthropic and OpenAI observations sharing the same session identifier.'
+              }
+            ]
+          }),
+          assistantText:
+            'Anthropic reply alpha verifying that flushing, extracting, and pruning the Anthropic session row never collides with or drops buffered events from the OpenAI session row sharing the same identifier across namespace storage.'
+        })
+      ).toBe(true)
+
+      await observer.flushSession('obs_dual_ns', sharedSid, 'compaction', { provider: 'anthropic' })
+      expect(extractedTranscripts).toHaveLength(1)
+      expect(extractedTranscripts[0]).toContain('Anthropic isolated event alpha')
+
+      now += 2000
+      expect(
+        observer.enqueue({
+          provider: 'openai',
+          path: '/codex/responses',
+          sessionId: sharedSid,
+          namespace: 'obs_dual_ns',
+          requestBody: JSON.stringify({
+            input: [
+              {
+                type: 'message',
+                role: 'user',
+                content: [
+                  {
+                    type: 'input_text',
+                    text: 'OpenAI isolated event beta verifying that independent Codex transcripts sharing sessionId remain intact after the stale Anthropic row is pruned by idle sweep.'
+                  }
+                ]
+              }
+            ]
+          }),
+          assistantText:
+            'OpenAI reply beta confirming Codex compaction extracts exclusively the OpenAI transcript without leaking Anthropic events across provider boundaries or resetting unrelated compaction epochs in active_sessions during concurrent dual-provider operation.'
+        })
+      ).toBe(true)
+
+      // Wait for OpenAI enqueue to finish processing
+      for (let i = 0; i < 40 && observer.pendingCount() > 0; i += 1) {
+        await Bun.sleep(5)
+      }
+
+      // Advance clock so anthropic (lastSeenAt = 3_000_000) is idle (>1000ms), while openai (3_002_000) is fresh
+      now = 3_002_500
+      const pruned = await observer.sweepIdleSessions(now)
+      expect(pruned).toBe(1)
+
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_dual_ns', dbPool: pool })
+      expect(observerStore.loadSession(sharedSid, 'anthropic')).toBeNull()
+      const openaiSession = observerStore.loadSession(sharedSid, 'openai')
+      expect(openaiSession).not.toBeNull()
+      expect(openaiSession!.events.filter(e => e.type === 'user').map(e => (e as { text: string }).text)).toEqual([
+        'OpenAI isolated event beta verifying that independent Codex transcripts sharing sessionId remain intact after the stale Anthropic row is pruned by idle sweep.'
+      ])
+
+      await observer.flushSession('obs_dual_ns', sharedSid, 'compaction', { provider: 'openai' })
+      expect(extractedTranscripts).toHaveLength(2)
+      expect(extractedTranscripts[1]).toContain('OpenAI isolated event beta')
+      expect(extractedTranscripts[1]).not.toContain('Anthropic isolated event alpha')
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('reconciles retrievalCount and lastRetrievedAt on substantive turns even when autoExtract is false', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    let now = 4_000_000
+    const clock = { now: () => now }
+    let llmCalls = 0
+
+    const llm: LlmTransport = {
+      async complete() {
+        llmCalls += 1
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      clock
+    })
+
+    try {
+      const adapters = createNamespaceAdapters({ namespace: 'obs_no_extract_ns', dbPool: pool, vectorCache, clock })
+      const memRecord: DiscoveryRecord = {
+        id: 'mem-no-extract-1',
+        type: 'discovery',
+        scope: 'project',
+        project: 'repo:app',
+        what: 'Use explicit timeout budgets',
+        where: 'src/bridge.ts',
+        evidence: 'verified',
+        confidence: 'verified',
+        timestamp: 1000,
+        retrievalCount: 0,
+        usageCount: 0,
+        lastRetrievedAt: 0
+      }
+      await adapters.store.insert({ ...memRecord, embedding: unitBasis(3) })
+      adapters.settingsStore.saveSettings({
+        autoInject: true,
+        autoExtract: false
+      })
+
+      const db = pool.getDb('obs_no_extract_ns')
+      const injStore = new SessionInjectionStore({ clock })
+      const rawBody = JSON.stringify({
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: '<env>Primary working directory: /srv/app</env>' }],
+        messages: [{ role: 'user', content: 'Please explain the timeout budget configuration.' }]
+      })
+      const ctx = await injStore.prepareTurn({
+        db,
+        provider: 'anthropic',
+        path: '/v1/messages',
+        headers: {
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.330',
+          'x-claude-code-session-id': 'sess-no-ext-1'
+        },
+        sessionId: 'sess-no-ext-1',
+        rawBody,
+        nowMs: now
+      })
+      injStore.commitInjection({
+        db,
+        ctx,
+        injectedText: '<prior-knowledge>timeout budgets</prior-knowledge>',
+        memoryIds: ['mem-no-extract-1'],
+        kind: 'prompt',
+        nowMs: now
+      })
+
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-no-ext-1',
+        namespace: 'obs_no_extract_ns',
+        requestBody: rawBody,
+        assistantText: 'The timeout budget is 3000ms for new prompts.'
+      })
+
+      await observer.flushSession('obs_no_extract_ns', 'sess-no-ext-1', 'compaction', { provider: 'anthropic' })
+
+      expect(llmCalls).toBe(0)
+      const updated = await adapters.store.getById('mem-no-extract-1', { includeEmbedding: false })
+      expect(updated?.retrievalCount).toBe(1)
+      expect(updated?.lastRetrievedAt).toBe(now)
+
+      // Bug #3c: autoExtract=false must store ZERO transcript events in active_sessions
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_no_extract_ns', dbPool: pool, clock })
+      expect(observerStore.loadSession('sess-no-ext-1', 'anthropic')?.events).toEqual([])
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('enforces persisted.settings.extractionMinTokens before invoking extraction LLM while still reconciling retrievalCount', async () => {
+    const root = makeTempDir()
+    const now = 5_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    let llmCalls = 0
+
+    const llm: LlmTransport = {
+      async complete() {
+        llmCalls += 1
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      clock
+    })
+
+    try {
+      const adapters = createNamespaceAdapters({ namespace: 'obs_min_tok_ns', dbPool: pool, vectorCache, clock })
+      const memRec: DiscoveryRecord = {
+        id: 'mem-min-tok-1',
+        type: 'discovery',
+        scope: 'project',
+        project: 'repo:short',
+        what: 'Short session memory check',
+        where: 'src/app.ts',
+        evidence: 'verified',
+        confidence: 'verified',
+        timestamp: 1000,
+        retrievalCount: 0,
+        usageCount: 0
+      }
+      await adapters.store.insert({ ...memRec, embedding: unitBasis(6) })
+
+      const db = pool.getDb('obs_min_tok_ns')
+      const injStore = new SessionInjectionStore({ clock })
+      const shortBody = JSON.stringify({
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: '<env>Primary working directory: /srv/short</env>' }],
+        messages: [{ role: 'user', content: 'hi there' }]
+      })
+      const ctx = await injStore.prepareTurn({
+        db,
+        provider: 'anthropic',
+        path: '/v1/messages',
+        headers: {
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.330',
+          'x-claude-code-session-id': 'sess-min-tok'
+        },
+        sessionId: 'sess-min-tok',
+        rawBody: shortBody,
+        nowMs: now
+      })
+      injStore.commitInjection({
+        db,
+        ctx,
+        injectedText: '<prior-knowledge>Short session memory check</prior-knowledge>',
+        memoryIds: ['mem-min-tok-1'],
+        kind: 'prompt',
+        nowMs: now
+      })
+
+      // Default extractionMinTokens is 100 (= 400 chars); short session (~20 chars) must skip LLM
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-min-tok',
+        namespace: 'obs_min_tok_ns',
+        requestBody: shortBody,
+        assistantText: 'hello!'
+      })
+      await observer.flushSession('obs_min_tok_ns', 'sess-min-tok', 'compaction', { provider: 'anthropic' })
+      expect(llmCalls).toBe(0)
+      // Retrieval count was still reconciled
+      expect((await adapters.store.getById('mem-min-tok-1', { includeEmbedding: false }))?.retrievalCount).toBe(1)
+
+      // Once transcript crosses extractionMinTokens * 4, extraction runs cleanly
+      const longMsg = 'Detailed engineering notes explaining SQLite WAL busy_timeout, FTS5 Porter tokenization, and compaction boundary synchronization across multiple concurrent proxy requests. '.repeat(3)
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-min-tok',
+        namespace: 'obs_min_tok_ns',
+        requestBody: JSON.stringify({
+          system: [{ type: 'text', text: '<env>Primary working directory: /srv/short</env>' }],
+          messages: [{ role: 'user', content: longMsg }]
+        }),
+        assistantText: 'Confirmed all invariants.'
+      })
+      await observer.flushSession('obs_min_tok_ns', 'sess-min-tok', 'compaction', { provider: 'anthropic' })
+      expect(llmCalls).toBe(1)
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('handles Contract B isCompaction: true on Codex delta mode by bumping compaction_epoch, clearing suppression, and extracting', async () => {
+    const root = makeTempDir()
+    let now = 6_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    let llmCalls = 0
+
+    const llm: LlmTransport = {
+      async complete() {
+        llmCalls += 1
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      clock
+    })
+
+    try {
+      const db = pool.getDb('obs_contract_b_ns')
+      const injStore = new SessionInjectionStore({ clock })
+      const sid = 'sess-codex-delta-compact-b'
+      const rawBody = JSON.stringify({
+        model: 'gpt-5-codex',
+        store: true,
+        prompt_cache_key: sid,
+        input: [
+          {
+            type: 'message',
+            role: 'user',
+            content: [
+              {
+                type: 'input_text',
+                text: '<environment_context><cwd>/srv/delta-repo</cwd></environment_context>\nInvestigate Codex delta-mode compaction epoch reset and hard suppression clearing across previous_response_id turns in detail.'
+              }
+            ]
+          }
+        ]
+      })
+      const ctx = await injStore.prepareTurn({
+        db,
+        provider: 'openai',
+        path: '/codex/responses',
+        headers: { 'x-codex-turn-metadata': JSON.stringify({ request_kind: 'turn', agent_name: '/root' }) },
+        sessionId: sid,
+        rawBody,
+        nowMs: now
+      })
+      injStore.commitInjection({
+        db,
+        ctx,
+        injectedText: '<prior-knowledge>Delta fact</prior-knowledge>',
+        memoryIds: ['mem-delta-1'],
+        kind: 'prompt',
+        suppression: { enabled: true, windowSize: 10 },
+        nowMs: now
+      })
+
+      observer.enqueue({
+        provider: 'openai',
+        path: '/codex/responses',
+        sessionId: sid,
+        namespace: 'obs_contract_b_ns',
+        requestBody: rawBody,
+        assistantText:
+          'Verified Codex delta mode stores previous_response_id on every turn and relies on explicit /codex/responses/compact async observation to advance compaction_epoch, clear hard suppression state in active_sessions, and run pre-compaction extraction without mutating the upstream compaction request payload.'
+      })
+      while (observer.pendingCount() > 0) {
+        await Bun.sleep(5)
+      }
+
+      const beforeRow = db
+        .query<{ compaction_epoch: number; recently_injected_ids_json: string }, [string]>(
+          "SELECT compaction_epoch, recently_injected_ids_json FROM active_sessions WHERE session_id = ? AND provider = 'openai'"
+        )
+        .get(sid)
+      expect(beforeRow?.compaction_epoch).toBe(0)
+      expect(JSON.parse(beforeRow!.recently_injected_ids_json)).toEqual(['mem-delta-1'])
+
+      // Contract B explicit compaction via /observe (isCompaction: true)
+      now += 1000
+      observer.enqueue({
+        provider: 'openai',
+        path: '/codex/responses/compact',
+        sessionId: sid,
+        namespace: 'obs_contract_b_ns',
+        isCompaction: true,
+        assistantText: '',
+        toolCalls: []
+      })
+      while (observer.pendingCount() > 0) {
+        await Bun.sleep(5)
+      }
+
+      expect(llmCalls).toBe(1)
+      const afterRow = db
+        .query<{ compaction_epoch: number; recently_injected_ids_json: string }, [string]>(
+          "SELECT compaction_epoch, recently_injected_ids_json FROM active_sessions WHERE session_id = ? AND provider = 'openai'"
+        )
+        .get(sid)
+      expect(afterRow?.compaction_epoch).toBe(1)
+      expect(JSON.parse(afterRow!.recently_injected_ids_json)).toEqual([])
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('persists exponential backoff across restarts and retains failed idle sessions up to 24h retention (Bug #3b)', async () => {
+    const root = makeTempDir()
+    let now = 7_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    let shouldFail = true
+    let llmCalls = 0
+
+    const llm: LlmTransport = {
+      async complete() {
+        llmCalls += 1
+        if (shouldFail) {
+          throw Object.assign(new Error('HTTP 503 transient outage'), { status: 503 })
+        }
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      idleMs: 1_000,
+      failureBackoffBaseMs: 60_000,
+      failureBackoffMaxMs: 3_600_000,
+      maxFailedIdleRetentionMs: 24 * 60 * 60 * 1000,
+      clock
+    })
+
+    try {
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_retry_ns', dbPool: pool, clock })
+      const longText =
+        'Detailed debugging transcript documenting transient 503 outage resilience so idle session sweeping preserves unextracted events with exponential backoff until retries succeed or 24h retention expires. '.repeat(3)
+
+      // Session A: fails 4 times with exponential backoff (60s, 120s, 240s, 480s) -> NEVER pruned after 3 tries!
+      observerStore.appendEvents({
+        sessionId: 'sess-backoff-recover',
+        provider: 'anthropic',
+        events: [{ type: 'user', text: longText, timestampMs: now - 2_000 }],
+        nowMs: now - 2_000
+      })
+
+      // Failure 1 at T0 -> nextRetryAt = T0 + 60s
+      expect(await observer.sweepIdleSessions(now)).toBe(0)
+      expect(llmCalls).toBe(1)
+      let state = observerStore.loadSession('sess-backoff-recover', 'anthropic')!
+      expect(state.retryCount).toBe(1)
+      expect(state.firstFailureAt).toBe(now)
+      expect(state.nextRetryAt).toBe(now + 60_000)
+
+      // Sweep at T0 + 30s (within backoff) -> skipped, 0 LLM calls!
+      expect(await observer.sweepIdleSessions(now + 30_000)).toBe(0)
+      expect(llmCalls).toBe(1)
+
+      // Failure 2 at T0 + 60s -> nextRetryAt = T0 + 60s + 120s = T0 + 180s
+      expect(await observer.sweepIdleSessions(now + 60_000)).toBe(0)
+      expect(llmCalls).toBe(2)
+      state = observerStore.loadSession('sess-backoff-recover', 'anthropic')!
+      expect(state.retryCount).toBe(2)
+      expect(state.nextRetryAt).toBe(now + 180_000)
+
+      // Failure 3 at T0 + 180s -> STILL preserved (NOT deleted on 3rd strike!), nextRetryAt = T0 + 420s
+      expect(await observer.sweepIdleSessions(now + 180_000)).toBe(0)
+      expect(llmCalls).toBe(3)
+      state = observerStore.loadSession('sess-backoff-recover', 'anthropic')!
+      expect(state).not.toBeNull()
+      expect(state.retryCount).toBe(3)
+      expect(state.nextRetryAt).toBe(now + 420_000)
+
+      // Simulated restart: fresh SessionObserver instance still respects persisted backoff in SQLite
+      const observerRestarted = new SessionObserver({
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: makeEmbedder(),
+        llm,
+        idleMs: 1_000,
+        failureBackoffBaseMs: 60_000,
+        failureBackoffMaxMs: 3_600_000,
+        maxFailedIdleRetentionMs: 24 * 60 * 60 * 1000,
+        clock
+      })
+      try {
+        expect(await observerRestarted.sweepIdleSessions(now + 300_000)).toBe(0)
+        expect(llmCalls).toBe(3)
+
+        // Recovery at T0 + 420s -> extracts cleanly and prunes retaining watermark!
+        shouldFail = false
+        expect(await observerRestarted.sweepIdleSessions(now + 420_000)).toBe(1)
+        expect(llmCalls).toBe(4)
+        expect(observerStore.loadSession('sess-backoff-recover', 'anthropic')).toBeNull()
+        expect(observerStore.getSessionWatermark('sess-backoff-recover', 'anthropic')?.extractedHighWater).toBeGreaterThan(0)
+      } finally {
+        await observerRestarted.stop()
+      }
+
+      // Session B: keeps failing until 24h retention expires -> pruned ONLY once 24h elapses
+      shouldFail = true
+      observerStore.appendEvents({
+        sessionId: 'sess-retention-expire',
+        provider: 'anthropic',
+        events: [{ type: 'user', text: longText, timestampMs: now - 2_000 }],
+        nowMs: now - 2_000
+      })
+      expect(await observer.sweepIdleSessions(now)).toBe(0)
+      expect(observerStore.loadSession('sess-retention-expire', 'anthropic')).not.toBeNull()
+
+      // Just before 24h (even past nextRetryAt): fails again, still retained!
+      const almost24h = now + 24 * 60 * 60 * 1000 - 10_000
+      expect(await observer.sweepIdleSessions(almost24h)).toBe(0)
+      expect(observerStore.loadSession('sess-retention-expire', 'anthropic')).not.toBeNull()
+
+      // At 24h: retentionExpired === true -> pruned cleanly!
+      const at24h = now + 24 * 60 * 60 * 1000
+      expect(await observer.sweepIdleSessions(at24h)).toBe(1)
+      expect(observerStore.loadSession('sess-retention-expire', 'anthropic')).toBeNull()
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('evicts cached personal OpenRouter keys on clearNamespaceApiKey / hasOpenRouterKey: false, never caches server default, and aborts in-flight LLM on stop()', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    const embedKeys: Array<string | undefined> = []
+
+    let markLlmEntered!: () => void
+    const llmEntered = new Promise<void>(resolve => {
+      markLlmEntered = resolve
+    })
+    let llmSawAbort = false
+
+    const llm: LlmTransport = {
+      async complete(req) {
+        if (req.messages.some(m => String(m.content).includes('HANG_FOREVER_SHUTDOWN_TEST'))) {
+          markLlmEntered()
+          return await new Promise((_resolve, reject) => {
+            req.signal?.addEventListener(
+              'abort',
+              () => {
+                llmSawAbort = true
+                reject(new Error('Aborted by shutdown'))
+              },
+              { once: true }
+            )
+          })
+        }
+        return {
+          toolUse: {
+            name: 'emit_records',
+            input: {
+              records: [
+                {
+                  type: 'discovery',
+                  what: 'Key eviction verified',
+                  where: 'src/session-observer.ts',
+                  evidence: 'observed',
+                  confidence: 'verified',
+                  sourceExcerpt: 'Key eviction verified'
+                }
+              ]
+            }
+          },
+          usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder((_texts, apiKey) => embedKeys.push(apiKey)),
+      llm,
+      defaultOpenRouterApiKey: 'sk-or-server-default'
+    })
+
+    try {
+      const longMsg = 'Investigate personal OpenRouter API key caching and explicit revocation eviction so removed keys never linger in background observer or maintenance workers. '.repeat(3)
+
+      // 1. Personal key gets cached, server default is never cached
+      observer.setNamespaceApiKey('obs_key_ns', 'sk-or-server-default')
+      expect(observer.getNamespaceApiKey('obs_key_ns')).toBeUndefined()
+
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-key-1',
+        namespace: 'obs_key_ns',
+        openRouterApiKey: 'sk-or-personal-1',
+        hasOpenRouterKey: true,
+        requestBody: JSON.stringify({ messages: [{ role: 'user', content: longMsg }] }),
+        assistantText: 'Recorded key.'
+      })
+      expect(observer.getNamespaceApiKey('obs_key_ns')).toBe('sk-or-personal-1')
+
+      // 2. Evict personal key via hasOpenRouterKey: false -> falls back to defaultOpenRouterApiKey at call time only
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-key-1',
+        namespace: 'obs_key_ns',
+        hasOpenRouterKey: false,
+        assistantText: 'Key removed by user.'
+      })
+      expect(observer.getNamespaceApiKey('obs_key_ns')).toBeUndefined()
+
+      await observer.flushSession('obs_key_ns', 'sess-key-1', 'compaction', { provider: 'anthropic' })
+      expect(embedKeys).toEqual(['sk-or-server-default'])
+      expect(observer.getNamespaceApiKey('obs_key_ns')).toBeUndefined()
+
+      // 3. Shutdown AbortController immediately aborts hanging LLM calls
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-hang',
+        namespace: 'obs_key_ns',
+        requestBody: JSON.stringify({
+          messages: [{ role: 'user', content: `HANG_FOREVER_SHUTDOWN_TEST ${longMsg}` }]
+        }),
+        assistantText: 'Waiting...'
+      })
+      while (observer.pendingCount() > 0) {
+        await Bun.sleep(5)
+      }
+
+      const flushPromise = observer.flushSession('obs_key_ns', 'sess-hang', 'compaction', {
+        provider: 'anthropic'
+      })
+      await llmEntered
+
+      const t0 = performance.now()
+      await observer.stop()
+      await flushPromise
+      expect(performance.now() - t0).toBeLessThan(1_000)
+      expect(llmSawAbort).toBe(true)
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('retains extraction watermark across idle prune so resuming after 15m pause never re-extracts earlier turns (Bug #3a)', async () => {
+    const root = makeTempDir()
+    let now = 50_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    const seenTranscripts: string[] = []
+
+    const llm: LlmTransport = {
+      async complete(req) {
+        seenTranscripts.push(req.messages.map(m => m.content).join('\n'))
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      idleMs: 15 * 60 * 1000,
+      clock
+    })
+
+    try {
+      const turn1Prompt =
+        'EARLY_TURN_ONE_UNIQUE_MARKER: Explain SQLite WAL journal initialization and busy_timeout ordering across concurrent sidecar workers in production so multi-namespace handle pools stay contention-free during startup and sweeps. '.repeat(2)
+      const turn1Reply =
+        'EARLY_REPLY_ONE_UNIQUE_MARKER: Always configure PRAGMA busy_timeout = 5000 before enabling WAL mode so concurrent namespace opens never fail with SQLITE_BUSY under parallel proxy traffic. '.repeat(2)
+      const turn2Prompt =
+        'LATER_RESUMED_TURN_TWO_MARKER: After our 20-minute break, verify how FTS5 content_rowid binds to the explicit INTEGER PRIMARY KEY seq column during VACUUM without corrupting full-text search joins. '.repeat(2)
+      const turn2Reply =
+        'LATER_RESUMED_REPLY_TWO_MARKER: Binding content_rowid to seq prevents VACUUM from rewriting implicit rowids and breaking FTS5 joins across compacted SQLite databases. '.repeat(2)
+
+      // Turn 1 observed -> extracted & pruned after 15m idle
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-resume-wm',
+        namespace: 'obs_wm_ns',
+        requestBody: JSON.stringify({
+          system: [{ type: 'text', text: ' - Primary working directory: /srv/wm-app' }],
+          messages: [{ role: 'user', content: turn1Prompt }]
+        }),
+        assistantText: turn1Reply
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+
+      now += 16 * 60 * 1000
+      expect(await observer.sweepIdleSessions(now)).toBe(1)
+      expect(seenTranscripts).toHaveLength(1)
+      expect(seenTranscripts[0]).toContain('EARLY_TURN_ONE_UNIQUE_MARKER')
+
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_wm_ns', dbPool: pool, clock })
+      expect(observerStore.loadSession('sess-resume-wm', 'anthropic')).toBeNull()
+      expect(observerStore.getSessionWatermark('sess-resume-wm', 'anthropic')?.extractedHighWater).toBeGreaterThan(0)
+
+      // 20 minutes later: Turn 2 arrives with FULL Anthropic history [Turn 1, Turn 2]
+      // Even if prepareTurn recreated active_sessions row with empty events first, watermark prevents re-ingesting Turn 1!
+      now += 20 * 60 * 1000
+      const injStore = new SessionInjectionStore({ clock })
+      const db = pool.getDb('obs_wm_ns')
+      const resumeBody = JSON.stringify({
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: ' - Primary working directory: /srv/wm-app' }],
+        messages: [
+          { role: 'user', content: turn1Prompt },
+          { role: 'assistant', content: [{ type: 'text', text: turn1Reply }] },
+          { role: 'user', content: turn2Prompt }
+        ]
+      })
+      const ctxResume = await injStore.prepareTurn({
+        db,
+        provider: 'anthropic',
+        path: '/v1/messages',
+        headers: {
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.331',
+          'x-claude-code-session-id': 'sess-resume-wm'
+        },
+        sessionId: 'sess-resume-wm',
+        rawBody: resumeBody,
+        nowMs: now
+      })
+      injStore.recordNoopOrReplay({ db, ctx: ctxResume, nowMs: now })
+
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-resume-wm',
+        namespace: 'obs_wm_ns',
+        requestBody: resumeBody,
+        assistantText: turn2Reply
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+
+      const resumedSession = observerStore.loadSession('sess-resume-wm', 'anthropic')!
+      expect(JSON.stringify(resumedSession.events)).not.toContain('EARLY_TURN_ONE_UNIQUE_MARKER')
+      expect(JSON.stringify(resumedSession.events)).toContain('LATER_RESUMED_TURN_TWO_MARKER')
+
+      await observer.flushSession('obs_wm_ns', 'sess-resume-wm', 'compaction', { provider: 'anthropic' })
+      expect(seenTranscripts).toHaveLength(2)
+      expect(seenTranscripts[1]).toContain('LATER_RESUMED_TURN_TWO_MARKER')
+      expect(seenTranscripts[1]).not.toContain('EARLY_TURN_ONE_UNIQUE_MARKER')
+      expect(seenTranscripts[1]).not.toContain('EARLY_REPLY_ONE_UNIQUE_MARKER')
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('skips transcript persistence when autoExtract=false while still honoring explicit compaction epoch bumps (Bug #3c)', async () => {
+    const root = makeTempDir()
+    const now = 60_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    let llmCalls = 0
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm: {
+        async complete() {
+          llmCalls += 1
+          return {
+            toolUse: { name: 'emit_records', input: { records: [] } },
+            usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      },
+      clock
+    })
+
+    try {
+      const adapters = createNamespaceAdapters({ namespace: 'obs_off_ns', dbPool: pool, vectorCache, clock })
+      adapters.settingsStore.saveSettings({ autoExtract: false })
+
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-off-1',
+        namespace: 'obs_off_ns',
+        requestBody: JSON.stringify({
+          messages: [{ role: 'user', content: 'Do not persist this transcript when autoExtract is false.' }]
+        }),
+        assistantText: 'Assistant reply that must not be stored.'
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_off_ns', dbPool: pool, clock })
+      expect(observerStore.loadSession('sess-off-1', 'anthropic')).toBeNull()
+      expect(llmCalls).toBe(0)
+
+      // Explicit compaction still advances compaction_epoch even when autoExtract=false
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-off-1',
+        namespace: 'obs_off_ns',
+        isCompaction: true,
+        assistantText: ''
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+
+      const db = pool.getDb('obs_off_ns')
+      const epochRow = db
+        .query<{ compaction_epoch: number }, [string]>(
+          "SELECT compaction_epoch FROM session_epochs WHERE session_id = ? AND provider = 'anthropic'"
+        )
+        .get('sess-off-1')
+      expect(epochRow?.compaction_epoch).toBe(1)
+      expect(llmCalls).toBe(0)
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('resolves snapshotId without requestBody, enforces namespace isolation & TTL, and preserves user turns + project (Bug #7)', async () => {
+    const root = makeTempDir()
+    let now = 70_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    const seenTranscripts: string[] = []
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm: {
+        async complete(req) {
+          seenTranscripts.push(req.messages.map(m => m.content).join('\n'))
+          return {
+            toolUse: { name: 'emit_records', input: { records: [] } },
+            usage: { inputTokens: 15, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      },
+      preparedSnapshotTtlMs: 60_000,
+      clock
+    })
+
+    try {
+      const bigBase64 = 'Z'.repeat(4096)
+      const snapBody = {
+        model: 'claude-sonnet-4-5',
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: ' - Primary working directory: /home/dev/snapshot-repo' }],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: bigBase64 } },
+              {
+                type: 'text',
+                text: 'SNAPSHOT_USER_TURN_MARKER: Debug why requests over 4 MB used to drop the user side of the transcript and lose project scoping when ai-proxy omitted requestBody on observe calls for large screenshots or documents. '.repeat(2)
+              }
+            ]
+          }
+        ]
+      }
+      const wire = analyzeAnthropicRequest({
+        path: '/v1/messages',
+        headers: {
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.331 (external, cli)',
+          'x-claude-code-session-id': 'sess-snap-1'
+        },
+        body: snapBody
+      })
+      const snapshot = extractCompactObserveSnapshot(wire, snapBody, '/v1/messages')!
+      expect(snapshot).not.toBeNull()
+
+      const snapshotId = observer.putPreparedSnapshot('obs_snap_a', snapshot)
+
+      // Cross-namespace theft attempt fails and does NOT delete obs_snap_a's snapshot
+      expect(observer.takePreparedSnapshot('obs_snap_b', snapshotId)).toBeNull()
+
+      // Observe omits requestBody completely and uses snapshotId
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-snap-1',
+        namespace: 'obs_snap_a',
+        snapshotId,
+        assistantText:
+          'SNAPSHOT_ASSISTANT_MARKER: Caching a compact text-only snapshot behind X-Memory-Snapshot-Id preserves the user side and project attribution without re-sending multi-MB bodies over localhost HTTP. '.repeat(2)
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+
+      // Snapshot was consumed one-shot
+      expect(observer.takePreparedSnapshot('obs_snap_a', snapshotId)).toBeNull()
+
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_snap_a', dbPool: pool, clock })
+      const loaded = observerStore.loadSession('sess-snap-1', 'anthropic')!
+      expect(loaded.project).toBe('repo:snapshot-repo')
+      expect(loaded.cwd).toBe('/home/dev/snapshot-repo')
+      expect(JSON.stringify(loaded.events)).toContain('SNAPSHOT_USER_TURN_MARKER')
+      expect(JSON.stringify(loaded.events)).not.toContain(bigBase64)
+
+      await observer.flushSession('obs_snap_a', 'sess-snap-1', 'compaction', { provider: 'anthropic' })
+      expect(seenTranscripts).toHaveLength(1)
+      expect(seenTranscripts[0]).toContain('SNAPSHOT_USER_TURN_MARKER')
+
+      // TTL expiry returns null
+      const expiredId = observer.putPreparedSnapshot('obs_snap_a', snapshot)
+      now += 61_000
+      expect(observer.takePreparedSnapshot('obs_snap_a', expiredId)).toBeNull()
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('does not open closed/idle namespace DBs during sweepIdleSessions (Bug #8)', async () => {
+    const root = makeTempDir()
+    let now = 80_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm: {
+        async complete() {
+          return {
+            toolUse: { name: 'emit_records', input: { records: [] } },
+            usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      },
+      idleMs: 1_000,
+      clock
+    })
+
+    try {
+      // Seed 3 namespace DB files on disk with old rows, then evict/close them all
+      for (const ns of ['closed_ns_1', 'closed_ns_2', 'closed_ns_3']) {
+        const s = new SqliteSessionObserverStore({ namespace: ns, dbPool: pool, clock })
+        s.appendEvents({
+          sessionId: `old-${ns}`,
+          provider: 'anthropic',
+          events: [{ type: 'user', text: 'old idle session', timestampMs: now - 10_000 }],
+          nowMs: now - 10_000
+        })
+      }
+      now += 10_000_000
+      pool.evictIdle()
+      expect(pool.listOpenNamespaces()).toEqual([])
+
+      // Idle sweep must NEVER scan disk or reopen closed namespace DBs
+      const pruned = await observer.sweepIdleSessions(now)
+      expect(pruned).toBe(0)
+      expect(pool.listOpenNamespaces()).toEqual([])
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('applies atomic incrementCounters without resurrecting concurrently edited or deprecated records (Bug #5)', async () => {
+    const root = makeTempDir()
+    const now = 90_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm: {
+        async complete() {
+          return {
+            toolUse: {
+              name: 'emit_records',
+              input: { records: [], helpfulMemoryIds: ['mem-atomic-1'] }
+            },
+            usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
+        }
+      },
+      clock
+    })
+
+    try {
+      const adapters = createNamespaceAdapters({ namespace: 'obs_atomic_ns', dbPool: pool, vectorCache, clock })
+      await adapters.store.insert({
+        id: 'mem-atomic-1',
+        type: 'discovery',
+        what: 'Original statement',
+        where: 'src/app.ts',
+        evidence: 'v1',
+        confidence: 'verified',
+        scope: 'project',
+        project: 'repo:svc',
+        timestamp: now - 5_000,
+        retrievalCount: 1,
+        usageCount: 0,
+        embedding: unitBasis(4)
+      })
+
+      const db = pool.getDb('obs_atomic_ns')
+      const injStore = new SessionInjectionStore({ clock })
+      const rawBody = JSON.stringify({
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: ' - Primary working directory: /srv/svc' }],
+        messages: [
+          {
+            role: 'user',
+            content:
+              'Verify atomic counter increments do not overwrite concurrent edits or resurrect deprecated records when session observer reconciles retrievalCount and usageCount after long extraction runs. '.repeat(2)
+          }
+        ]
+      })
+      const ctx = await injStore.prepareTurn({
+        db,
+        provider: 'anthropic',
+        path: '/v1/messages',
+        headers: {
+          'x-app': 'cli',
+          'user-agent': 'claude-cli/2.1.331',
+          'x-claude-code-session-id': 'sess-atomic-1'
+        },
+        sessionId: 'sess-atomic-1',
+        rawBody,
+        nowMs: now
+      })
+      injStore.commitInjection({
+        db,
+        ctx,
+        injectedText: '<prior-knowledge>Original statement</prior-knowledge>',
+        memoryIds: ['mem-atomic-1'],
+        kind: 'prompt',
+        nowMs: now
+      })
+
+      // User concurrently edits & deprecates mem-atomic-1 BEFORE observer flushes!
+      await adapters.store.update('mem-atomic-1', { what: 'Concurrently edited statement' })
+      await adapters.store.patchMany(['mem-atomic-1'], {
+        deprecated: true,
+        deprecatedAt: now,
+        deprecatedReason: 'User deprecated'
+      })
+
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-atomic-1',
+        namespace: 'obs_atomic_ns',
+        requestBody: rawBody,
+        assistantText:
+          'Confirmed that atomic incrementCounters updates only retrieval_count, usage_count, last_retrieved_at, and last_used in SQL without touching content_json or deprecated flags during concurrent user mutations. '.repeat(2)
+      })
+      await observer.flushSession('obs_atomic_ns', 'sess-atomic-1', 'compaction', { provider: 'anthropic' })
+
+      const finalRec = (await adapters.store.getById('mem-atomic-1')) as DiscoveryRecord | null
+      expect(finalRec?.what).toBe('Concurrently edited statement')
+      expect(finalRec?.deprecated).toBe(true)
+      expect(finalRec?.retrievalCount).toBe(2)
+      expect(finalRec?.usageCount).toBe(1)
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('does not refresh dbPool LRU/lastUsedAt during repeated 60s idle sweeps so dbIdleTtlMs evicts open handles cleanly (Bug #8)', async () => {
+    const root = makeTempDir()
+    let now = 100_000_000
+    const clock = { now: () => now }
+    const dbIdleTtlMs = 15 * 60_000
+    const pool = new NamespaceDbPool({
+      dataDir: root,
+      maxOpenDbs: 8,
+      idleTtlMs: dbIdleTtlMs,
+      clock
+    })
+    const vectorCache = new VectorIndexCache({ dim: DIM, idleTtlMs: dbIdleTtlMs, clock })
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm: {
+        async complete() {
+          return {
+            toolUse: { name: 'emit_records', input: { records: [] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
+        }
+      },
+      idleMs: 5 * 60_000,
+      sweepIntervalMs: 60_000,
+      clock
+    })
+
+    try {
+      // 1. Open ns_me_only (e.g. via /me/* or /mcp — zero active sessions)
+      pool.getDb('ns_me_only')
+      // 2. Open ns_pruned_session and observe a short turn that gets pruned at t+5m
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-evict-check',
+        namespace: 'ns_pruned_session',
+        requestBody: JSON.stringify({
+          messages: [{ role: 'user', content: 'short' }]
+        }),
+        assistantText: 'ok'
+      })
+      for (let i = 0; i < 40 && observer.pendingCount() > 0; i += 1) {
+        await Bun.sleep(5)
+      }
+      expect(pool.listOpenNamespaces().sort()).toEqual(['ns_me_only', 'ns_pruned_session'])
+
+      // Sweep every 60s across 15 minutes — ns_me_only has zero idle work and must NEVER have lastUsedAt refreshed!
+      for (let min = 1; min <= 15; min += 1) {
+        now += 60_000
+        await observer.sweepIdleSessions(now)
+      }
+
+      // ns_me_only was opened 15m ago and swept 15 times; dbPool.evictIdle() MUST evict it now!
+      expect(pool.evictIdle()).toBe(1)
+      expect(pool.hasOpenDb('ns_me_only')).toBe(false)
+      // ns_pruned_session was pruned at min 5 (lastUsedAt = t+5m -> age = 10m < 15m)
+      expect(pool.hasOpenDb('ns_pruned_session')).toBe(true)
+
+      // Sweep 5 more minutes (age of ns_pruned_session reaches 15m without any new activity) -> evicted too!
+      for (let min = 16; min <= 20; min += 1) {
+        now += 60_000
+        await observer.sweepIdleSessions(now)
+      }
+      expect(pool.evictIdle()).toBe(1)
+      expect(pool.hasOpenDb('ns_pruned_session')).toBe(false)
+      expect(pool.listOpenNamespaces().length).toBe(0)
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('uses model max output tokens, splits dense windows on max_tokens truncation, and respects persisted marathon cooldown (Bug #1)', async () => {
+    const root = makeTempDir()
+    let now = 110_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+
+    const seenMaxTokens: number[] = []
+    let llmCallCount = 0
+    let behavior: 'split_then_succeed' | 'always_truncate' = 'split_then_succeed'
+
+    const llm: LlmTransport = {
+      async complete(req) {
+        llmCallCount += 1
+        seenMaxTokens.push(req.maxTokens)
+        const promptText = req.messages.map(m => String(m.content)).join('\n')
+        if (behavior === 'split_then_succeed') {
+          // Fail full 4-event batch with max_tokens (0 records), succeed once split to <=2 events!
+          if (promptText.includes('DENSE_EVENT_3') && promptText.includes('DENSE_EVENT_0')) {
+            return {
+              text: '',
+              usage: { inputTokens: 200, outputTokens: 100, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+              stopReason: 'max_tokens'
+            }
+          }
+          return {
+            toolUse: {
+              name: 'emit_records',
+              input: {
+                records: [
+                  {
+                    type: 'discovery',
+                    what: 'Split window extracted dense session cleanly',
+                    where: 'src/session-extractor.ts',
+                    evidence: 'observed',
+                    confidence: 'verified',
+                    sourceExcerpt: 'DENSE_EVENT_0'
+                  }
+                ]
+              }
+            },
+            usage: { inputTokens: 100, outputTokens: 50, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
+        }
+        return {
+          text: '',
+          usage: { inputTokens: 150, outputTokens: 150, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'max_tokens'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      marathonCharThreshold: 1_000,
+      failureBackoffBaseMs: 60_000,
+      clock
+    })
+
+    try {
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_bug1_ns', dbPool: pool, clock })
+      // 1. Dense multi-event session hits max_tokens with 0 records -> splits window and succeeds!
+      observerStore.appendEvents({
+        sessionId: 'sess-split',
+        provider: 'anthropic',
+        events: [0, 1, 2, 3].map(i => ({
+          type: 'user' as const,
+          text: `DENSE_EVENT_${i}: ${'detail '.repeat(50)}`,
+          timestampMs: now + i
+        })),
+        nowMs: now
+      })
+
+      await observer.flushSession('obs_bug1_ns', 'sess-split', 'compaction', { provider: 'anthropic' })
+      // Must pass model cap (128000 for default claude-sonnet-5-5), never hardcoded 4096!
+      expect(seenMaxTokens.length).toBeGreaterThanOrEqual(2)
+      expect(seenMaxTokens.every(t => t >= 64_000)).toBe(true)
+      const splitState = observerStore.loadSession('sess-split', 'anthropic')!
+      expect(splitState.lastExtractedEventIdx).toBe(4)
+      expect(splitState.retryCount).toBe(0)
+
+      // 2. Unwinnable marathon max_tokens truncation records backoff and cools down subsequent turns!
+      behavior = 'always_truncate'
+      llmCallCount = 0
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-marathon-cool',
+        namespace: 'obs_bug1_ns',
+        requestBody: JSON.stringify({
+          messages: [{ role: 'user', content: `MARATHON_TURN_1 ${'x'.repeat(1_200)}` }]
+        }),
+        assistantText: 'a'.repeat(200)
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+
+      expect(llmCallCount).toBeGreaterThanOrEqual(1)
+      const callsAfterFirstFailure = llmCallCount
+      const failedState = observerStore.loadSession('sess-marathon-cool', 'anthropic')!
+      expect(failedState.retryCount).toBe(1)
+      expect(failedState.nextRetryAt).toBe(now + 60_000)
+
+      // Turn 2 arrives 10s later (inside 60s cooldown) -> appendEvents preserves backoff & marathon skips LLM!
+      now += 10_000
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-marathon-cool',
+        namespace: 'obs_bug1_ns',
+        requestBody: JSON.stringify({
+          messages: [
+            { role: 'user', content: `MARATHON_TURN_1 ${'x'.repeat(1_200)}` },
+            { role: 'assistant', content: 'a'.repeat(200) },
+            { role: 'user', content: `MARATHON_TURN_2 ${'y'.repeat(1_200)}` }
+          ]
+        }),
+        assistantText: 'b'.repeat(200)
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+      expect(llmCallCount).toBe(callsAfterFirstFailure)
+
+      // Turn 3 arrives after 60s cooldown expires -> marathon retries once and doubles backoff!
+      now += 55_000
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-marathon-cool',
+        namespace: 'obs_bug1_ns',
+        requestBody: JSON.stringify({
+          messages: [
+            { role: 'user', content: `MARATHON_TURN_1 ${'x'.repeat(1_200)}` },
+            { role: 'assistant', content: 'a'.repeat(200) },
+            { role: 'user', content: `MARATHON_TURN_2 ${'y'.repeat(1_200)}` },
+            { role: 'assistant', content: 'b'.repeat(200) },
+            { role: 'user', content: `MARATHON_TURN_3 ${'z'.repeat(1_200)}` }
+          ]
+        }),
+        assistantText: 'c'.repeat(200)
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+      expect(llmCallCount).toBeGreaterThan(callsAfterFirstFailure)
+      expect(observerStore.loadSession('sess-marathon-cool', 'anthropic')?.retryCount).toBe(2)
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('skips locked sessions in pumpQueue so 1 busy session cannot starve other sessions across worker slots (Bug #1)', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+
+    let notifyBusyStarted!: () => void
+    const busyStarted = new Promise<void>(resolve => {
+      notifyBusyStarted = resolve
+    })
+    let releaseBusy!: () => void
+    const busyGate = new Promise<void>(resolve => {
+      releaseBusy = resolve
+    })
+
+    const llm: LlmTransport = {
+      async complete() {
+        notifyBusyStarted()
+        await busyGate
+        return {
+          toolUse: { name: 'emit_records', input: { records: [] } },
+          usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      concurrency: 2,
+      marathonCharThreshold: 500
+    })
+
+    try {
+      // Session A item 1 triggers marathon LLM and holds Session A's lock
+      const a1 = `BUSY_SESS_A_1 ${'x'.repeat(550)}`
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-busy-a',
+        namespace: 'obs_starve_ns',
+        requestBody: JSON.stringify({ messages: [{ role: 'user', content: a1 }] }),
+        assistantText: 'a1-reply'
+      })
+      await busyStarted
+
+      // Enqueue 3 MORE items for Session A, followed by 1 item for unrelated Session B!
+      // With concurrency=2, if pumpQueue did not skip locked Session A, worker slot 2 would
+      // block on Session A and starve Session B indefinitely.
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-busy-a',
+        namespace: 'obs_starve_ns',
+        assistantText: 'a2-reply'
+      })
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-busy-a',
+        namespace: 'obs_starve_ns',
+        assistantText: 'a3-reply'
+      })
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-free-b',
+        namespace: 'obs_starve_ns',
+        requestBody: JSON.stringify({ messages: [{ role: 'user', content: 'FREE_SESSION_B_PROMPT' }] }),
+        assistantText: 'b-reply'
+      })
+
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_starve_ns', dbPool: pool })
+      let sessionBProcessed = false
+      for (let i = 0; i < 40; i += 1) {
+        if (observerStore.loadSession('sess-free-b', 'anthropic') !== null) {
+          sessionBProcessed = true
+          break
+        }
+        await Bun.sleep(5)
+      }
+      expect(sessionBProcessed).toBe(true)
+
+      // Release Session A and confirm its queued items drain in order
+      releaseBusy()
+      for (let i = 0; i < 60 && observer.pendingCount() > 0; i += 1) {
+        await Bun.sleep(5)
+      }
+      expect(observer.pendingCount()).toBe(0)
+      const sessionA = observerStore.loadSession('sess-busy-a', 'anthropic')!
+      const aTexts = sessionA.events.filter(e => e.type === 'assistant').map(e => (e as { text: string }).text)
+      expect(aTexts).toEqual(['a1-reply', 'a2-reply', 'a3-reply'])
+    } finally {
+      releaseBusy()
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('guards sweepIdleSessions against overlapping re-entrant invocations via isSweeping', async () => {
+    const root = makeTempDir()
+    const now = 120_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+
+    let llmCalls = 0
+    let notifyEntered!: () => void
+    const entered = new Promise<void>(resolve => {
+      notifyEntered = resolve
+    })
+    let releaseLlm!: () => void
+    const gate = new Promise<void>(resolve => {
+      releaseLlm = resolve
+    })
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm: {
+        async complete() {
+          llmCalls += 1
+          notifyEntered()
+          await gate
+          return {
+            toolUse: { name: 'emit_records', input: { records: [] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
+        }
+      },
+      idleMs: 1_000,
+      clock
+    })
+
+    try {
+      const store = new SqliteSessionObserverStore({ namespace: 'obs_reentrant_ns', dbPool: pool, clock })
+      store.appendEvents({
+        sessionId: 'sess-reentrant',
+        provider: 'anthropic',
+        events: [{ type: 'user', text: 'Re-entrancy guard test event '.repeat(30), timestampMs: now - 5_000 }],
+        nowMs: now - 5_000
+      })
+
+      const sweep1 = observer.sweepIdleSessions(now)
+      await entered
+
+      // Overlapping sweep immediately short-circuits with 0 without triggering a second extraction!
+      expect(await observer.sweepIdleSessions(now)).toBe(0)
+      expect(llmCalls).toBe(1)
+
+      releaseLlm()
+      expect(await sweep1).toBe(1)
+      expect(llmCalls).toBe(1)
+    } finally {
+      releaseLlm()
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('self-heals missed/interrupted observe turns across Anthropic and Codex full history using persisted ingest cursor (Bug #4)', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm: {
+        async complete() {
+          return {
+            toolUse: { name: 'emit_records', input: { records: [] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
+        }
+      }
+    })
+
+    try {
+      const observerStore = new SqliteSessionObserverStore({ namespace: 'obs_heal_ns', dbPool: pool })
+
+      // 1. Anthropic: Turn 1 observed, Turn 2 MISSED (interrupted!), Turn 3 observed -> heals Turn 2 with 0 duplicates!
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-heal-cc',
+        namespace: 'obs_heal_ns',
+        requestBody: JSON.stringify({
+          messages: [{ role: 'user', content: 'Turn 1 user prompt' }]
+        }),
+        assistantText: 'Turn 1 assistant reply'
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+
+      // Turn 2 was NEVER sent to /observe; Turn 3 carries full history [U1, A1, U2, A2_partial, U3]
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-heal-cc',
+        namespace: 'obs_heal_ns',
+        requestBody: JSON.stringify({
+          messages: [
+            { role: 'user', content: 'Turn 1 user prompt' },
+            { role: 'assistant', content: [{ type: 'text', text: 'Turn 1 assistant reply' }] },
+            { role: 'user', content: 'Turn 2 MISSED user prompt' },
+            { role: 'assistant', content: [{ type: 'text', text: 'Turn 2 MISSED partial assistant reply' }] },
+            { role: 'user', content: 'Turn 3 user prompt' }
+          ]
+        }),
+        assistantText: 'Turn 3 assistant reply'
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+
+      const ccState = observerStore.loadSession('sess-heal-cc', 'anthropic')!
+      expect(ccState.lastIngestedMsgCount).toBe(5)
+      expect(ccState.lastIngestedTailHash.length).toBeGreaterThan(0)
+      expect(
+        ccState.events.map(e => `${e.type}:${'text' in e ? e.text : ''}`)
+      ).toEqual([
+        'user:Turn 1 user prompt',
+        'assistant:Turn 1 assistant reply',
+        'user:Turn 2 MISSED user prompt',
+        'assistant:Turn 2 MISSED partial assistant reply',
+        'user:Turn 3 user prompt',
+        'assistant:Turn 3 assistant reply'
+      ])
+
+      // 2. Codex store:false full-history: Turn 1 observed, Turn 2 MISSED, Turn 3 observed -> heals Turn 2 cleanly!
+      observer.enqueue({
+        provider: 'openai',
+        path: '/codex/responses',
+        sessionId: 'sess-heal-cx',
+        namespace: 'obs_heal_ns',
+        requestBody: JSON.stringify({
+          input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Codex T1 prompt' }] }]
+        }),
+        assistantText: 'Codex T1 answer'
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+
+      observer.enqueue({
+        provider: 'openai',
+        path: '/codex/responses',
+        sessionId: 'sess-heal-cx',
+        namespace: 'obs_heal_ns',
+        requestBody: JSON.stringify({
+          input: [
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Codex T1 prompt' }] },
+            { type: 'agent_message', content: 'Codex T1 answer' },
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Codex T2 MISSED prompt' }] },
+            { type: 'agent_message', content: 'Codex T2 MISSED answer' },
+            { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Codex T3 prompt' }] }
+          ]
+        }),
+        assistantText: 'Codex T3 answer'
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+
+      const cxState = observerStore.loadSession('sess-heal-cx', 'openai')!
+      expect(cxState.lastIngestedMsgCount).toBe(5)
+      expect(
+        cxState.events.map(e => `${e.type}:${'text' in e ? e.text : ''}`)
+      ).toEqual([
+        'user:Codex T1 prompt',
+        'assistant:Codex T1 answer',
+        'user:Codex T2 MISSED prompt',
+        'assistant:Codex T2 MISSED answer',
+        'user:Codex T3 prompt',
+        'assistant:Codex T3 answer'
+      ])
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('bounds prepared snapshot cache by per-namespace and global byte caps with LRU eviction and 5m TTL, and isolates keys by (namespace, userId)', async () => {
+    const root = makeTempDir()
+    let now = 130_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm: {
+        async complete() {
+          return {
+            toolUse: { name: 'emit_records', input: { records: [] } },
+            usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      },
+      maxSnapshotCacheBytes: 4_000,
+      maxSnapshotNamespaceBytes: 2_000,
+      clock
+    })
+
+    try {
+      const makeSnap = (sessionId: string, approxChars: number) => ({
+        provider: 'anthropic' as const,
+        path: '/v1/messages',
+        sessionId,
+        portableProject: { scope: 'project' as const, project: 'repo:snap' },
+        isDeltaMode: false,
+        requestBody: { messages: [] },
+        approxChars
+      })
+
+      // 1. Namespace A caches a 500-char (~1000B) live snapshot
+      const idA = observer.putPreparedSnapshot('ns_snap_a', makeSnap('s-a', 500))
+      expect(idA).toBeTruthy()
+
+      // 2. Noisy Namespace B pushes three 500-char (~1000B) snapshots -> capped at 2000B per namespace,
+      //    evicting ONLY B's oldest snapshot and NEVER evicting A's live snapshot!
+      const idB1 = observer.putPreparedSnapshot('ns_snap_b', makeSnap('s-b1', 500))
+      const idB2 = observer.putPreparedSnapshot('ns_snap_b', makeSnap('s-b2', 500))
+      const idB3 = observer.putPreparedSnapshot('ns_snap_b', makeSnap('s-b3', 500))
+
+      const stats = observer.getPreparedSnapshotStats()
+      expect(stats.totalBytes).toBeLessThanOrEqual(4_000)
+      expect(stats.namespaceBytes.ns_snap_b).toBeLessThanOrEqual(2_000)
+      expect(observer.takePreparedSnapshot('ns_snap_b', idB1)).toBeNull() // evicted by per-ns cap
+      expect(observer.takePreparedSnapshot('ns_snap_a', idA)).not.toBeNull() // A's live snapshot survived!
+      expect(observer.takePreparedSnapshot('ns_snap_b', idB2)).not.toBeNull()
+      expect(observer.takePreparedSnapshot('ns_snap_b', idB3)).not.toBeNull()
+      expect(observer.getPreparedSnapshotStats().totalBytes).toBe(0)
+
+      // 3. Default 5m TTL expires stale snapshots cleanly
+      const idTtl = observer.putPreparedSnapshot('ns_snap_a', makeSnap('s-ttl', 200))
+      now += 5 * 60 * 1000 + 1
+      expect(observer.takePreparedSnapshot('ns_snap_a', idTtl)).toBeNull()
+
+      // 4. Shared-namespace (namespace, userId) OpenRouter key isolation:
+      //    keyless codex request must NEVER clear claude-code's personal key!
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cc-shared',
+        namespace: 'ns_shared_keys',
+        userId: 'claude-code',
+        openRouterApiKey: 'sk-or-cc-personal',
+        hasOpenRouterKey: true,
+        assistantText: 'ok'
+      })
+      expect(observer.getNamespaceApiKey('ns_shared_keys')).toBe('sk-or-cc-personal')
+
+      observer.enqueue({
+        provider: 'openai',
+        path: '/codex/responses',
+        sessionId: 'sess-cx-shared',
+        namespace: 'ns_shared_keys',
+        userId: 'codex',
+        hasOpenRouterKey: false,
+        assistantText: 'ok'
+      })
+      expect(observer.getNamespaceApiKey('ns_shared_keys')).toBe('sk-or-cc-personal')
+
+      // Only claude-code's own hasOpenRouterKey: false clears claude-code's key
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cc-shared',
+        namespace: 'ns_shared_keys',
+        userId: 'claude-code',
+        hasOpenRouterKey: false,
+        assistantText: 'ok'
+      })
+      expect(observer.getNamespaceApiKey('ns_shared_keys')).toBeUndefined()
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+})

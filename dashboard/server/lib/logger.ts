@@ -1,4 +1,9 @@
-import { BaseLogger, LOG_LEVELS, formatTimestamp, type LogLevel } from '../../../src/lib/logger-base.js'
+import {
+  BaseLogger,
+  LOG_LEVELS,
+  formatTimestamp,
+  type LogLevel
+} from '@claude-memory/core'
 
 const LEVEL_COLORS: Record<LogLevel, string> = {
   debug: '\x1b[90m', // gray

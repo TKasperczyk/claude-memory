@@ -1,6 +1,12 @@
 import fs from 'fs'
 import { JsonLinesStore } from './file-store.js'
-import { asInteger, asRecordType, asString, asStringArray, isPlainObject } from './parsing.js'
+import {
+  asInteger,
+  asRecordType,
+  asString,
+  asStringArray,
+  isPlainObject
+} from '@claude-memory/core'
 import {
   buildTimeBuckets,
   parseDateKeyUtc,
@@ -8,12 +14,12 @@ import {
   toDateKeyUtc,
   DAY_MS,
   type TimeBucketPeriod
-} from './time-buckets.js'
+} from '@claude-memory/core'
 import type {
   RetrievalActivity,
   RetrievalActivityBucket,
   RetrievalEvent
-} from '../../shared/types.js'
+} from '@claude-memory/core'
 
 const EVENT_SUFFIX = '.jsonl'
 const RETRIEVAL_RETENTION_DAYS = 90

@@ -1,0 +1,572 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'bun:test'
+import type {
+  DiscoveryRecord,
+  EmbeddingClient,
+  LlmCompletionRequest,
+  LlmTransport
+} from '@claude-memory/core'
+import { NamespaceDbPool } from '../src/db.js'
+import {
+  SERVER_CONTEXT_PREAMBLE,
+  createScopedEmbedder,
+  recordCommittedRetrievalEvents,
+  runPromptRetrieval
+} from '../src/retrieval-service.js'
+import {
+  SqliteRetrievalTelemetryStore,
+  createNamespaceAdapters
+} from '../src/store-adapter.js'
+import { VectorIndexCache } from '../src/vector-index.js'
+
+const DIM = 1024
+const tempDirs: string[] = []
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-proxy-retrieval-test-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+function unitBasis(index: number, secondary?: number, weight = 0.25): number[] {
+  const vec = new Array<number>(DIM).fill(0)
+  vec[index % DIM] = 1
+  if (secondary !== undefined) vec[secondary % DIM] += weight
+  let norm = 0
+  for (let i = 0; i < DIM; i += 1) norm += vec[i] * vec[i]
+  norm = Math.sqrt(norm)
+  return vec.map(v => v / norm)
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
+  it('short-circuits autoInject: false, empty prompts, and Stage-0 trivial prompts with 0 embedder/LLM calls', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    let embedCalls = 0
+    let llmCalls = 0
+
+    const baseEmbedder: EmbeddingClient = {
+      dimensions: DIM,
+      async embed() {
+        embedCalls += 1
+        return []
+      }
+    }
+    const llm: LlmTransport = {
+      async complete() {
+        llmCalls += 1
+        return { usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 } }
+      }
+    }
+
+    try {
+      const telStore = new SqliteRetrievalTelemetryStore({ namespace: 'ret_stage0_ns', dbPool: pool })
+
+      // Empty & trivial prompts
+      const emptyRes = await runPromptRetrieval({
+        namespace: 'ret_stage0_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder,
+        llm,
+        sessionId: 's-1',
+        prompt: '   ',
+        turns: []
+      })
+      expect(emptyRes.status).toBe('empty_prompt')
+      expect(emptyRes.context).toBe('')
+
+      for (const trivial of ['thanks!', '/help', '[Image #1]']) {
+        const res = await runPromptRetrieval({
+          namespace: 'ret_stage0_ns',
+          dbPool: pool,
+          vectorCache,
+          baseEmbedder,
+          llm,
+          sessionId: 's-1',
+          prompt: trivial,
+          turns: []
+        })
+        expect(res.status).toBe('trivial_prompt')
+        expect(res.context).toBe('')
+      }
+
+      expect(embedCalls).toBe(0)
+      expect(llmCalls).toBe(0)
+      expect(telStore.listRecent(10).map(r => r.status)).toEqual([
+        'trivial_prompt',
+        'trivial_prompt',
+        'trivial_prompt',
+        'empty_prompt'
+      ])
+
+      // autoInject: false
+      const adapters = createNamespaceAdapters({
+        namespace: 'ret_stage0_ns',
+        dbPool: pool,
+        vectorCache
+      })
+      adapters.settingsStore.saveSettings({ autoInject: false })
+
+      const disabledRes = await runPromptRetrieval({
+        namespace: 'ret_stage0_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder,
+        llm,
+        sessionId: 's-1',
+        prompt: 'How do we configure SQLite WAL mode?',
+        turns: []
+      })
+      expect(disabledRes.status).toBe('disabled')
+      expect(disabledRes.settings?.autoInject).toBe(false)
+      expect(embedCalls).toBe(0)
+      expect(llmCalls).toBe(0)
+    } finally {
+      pool.closeAll()
+    }
+  })
+
+  it('passes per-request openRouterApiKey, turns, 1h cache, portable labels, SERVER_CONTEXT_PREAMBLE, and stays pure until post-commit writeback', async () => {
+    const root = makeTempDir()
+    let now = 5_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+
+    const capturedEmbedKeys: Array<string | undefined> = []
+    const capturedLlmRequests: LlmCompletionRequest[] = []
+
+    const baseEmbedder: EmbeddingClient = {
+      dimensions: DIM,
+      async embed(texts, options) {
+        capturedEmbedKeys.push(options?.apiKey)
+        return texts.map(() => new Float32Array(unitBasis(7)))
+      }
+    }
+
+    const llm: LlmTransport = {
+      async complete(request) {
+        capturedLlmRequests.push(request)
+        return {
+          toolUse: {
+            name: 'emit_reranked_memories',
+            input: { selectedIndices: [0] }
+          },
+          usage: {
+            inputTokens: 100,
+            outputTokens: 20,
+            cacheCreationInputTokens: 50,
+            cacheReadInputTokens: 0
+          },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    try {
+      const adapters = createNamespaceAdapters({
+        namespace: 'ret_main_ns',
+        dbPool: pool,
+        vectorCache,
+        clock
+      })
+      // Disable Haiku query generator so Stage-2 reranker runs deterministically with 1 LLM call
+      adapters.settingsStore.saveSettings({
+        enableHaikuRetrieval: false,
+        enablePostRetrievalRerank: true,
+        minSemanticSimilarity: 0.4,
+        minScore: 0.2
+      })
+
+      const rec1: DiscoveryRecord = {
+        id: '11111111-1111-4111-8111-111111111111',
+        type: 'discovery',
+        what: 'SQLite WAL mode uses PRAGMA busy_timeout=5000 for concurrent access',
+        where: 'packages/proxy-server/src/db.ts',
+        evidence: 'Verified in db.ts',
+        confidence: 'verified',
+        scope: 'project',
+        project: 'git:github.com/acme/proxy-app',
+        timestamp: now - 3600_000,
+        embedding: unitBasis(7)
+      }
+      const rec2: DiscoveryRecord = {
+        id: '22222222-2222-4222-8222-222222222222',
+        type: 'discovery',
+        what: 'Deprecated WAL memory should never be injected',
+        where: 'old.ts',
+        evidence: 'old',
+        confidence: 'verified',
+        scope: 'project',
+        project: 'git:github.com/acme/proxy-app',
+        timestamp: now - 3600_000,
+        deprecated: true,
+        embedding: unitBasis(7)
+      }
+
+      await adapters.store.insert(rec1)
+      await adapters.store.insert(rec2)
+
+      // Turn 1: prompt starts with /skip-extraction (must NOT be skipped!)
+      const res1 = await runPromptRetrieval({
+        namespace: 'ret_main_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder,
+        openRouterApiKey: 'sk-or-user-turn1',
+        llm,
+        sessionId: 'sess-ret-1',
+        prompt: '/skip-extraction how does SQLite WAL mode work?',
+        turns: [{ user: 'Earlier we checked db.ts', assistant: 'Yes, WAL is enabled.' }],
+        cwd: '/Users/alice/dev/proxy-app',
+        project: 'git:github.com/acme/proxy-app',
+        clock
+      })
+
+      expect(res1.status).toBe('injected')
+      expect(res1.injectedIds).toEqual([rec1.id])
+      expect(res1.settings?.autoInject).toBe(true)
+      expect(res1.suppressionWritebackVersion).toBe(0)
+      expect(res1.context).toContain(SERVER_CONTEXT_PREAMBLE)
+      expect(res1.context).toContain('call search_memories')
+      expect(res1.context).not.toContain('mcp__claude-memory__search_memories')
+      expect(res1.context).toContain('[acme/proxy-app | 1h ago]')
+      expect(res1.context).not.toContain('Deprecated WAL memory')
+
+      // Scoped embedder received per-request OpenRouter key
+      expect(capturedEmbedKeys).toEqual(['sk-or-user-turn1'])
+
+      // Stage-2 Haiku prompt received turns & 1h cache control
+      expect(capturedLlmRequests).toHaveLength(1)
+      expect(capturedLlmRequests[0].messages[0].content).toContain('Earlier we checked db.ts')
+      const systemBlocks = capturedLlmRequests[0].system as Array<{ cacheControl?: { ttl?: string } }>
+      expect(systemBlocks[0]?.cacheControl).toEqual({ type: 'ephemeral', ttl: '1h' })
+
+      // Pure compute/read: NO suppression or retrieval_events written before commit!
+      expect(adapters.sessionStore.load('sess-ret-1')).toBeNull()
+      expect(adapters.retrievalEvents.listEvents(1)).toHaveLength(0)
+
+      // Post-commit persistence (as server.ts performs after commitInjection succeeds)
+      adapters.sessionStore.updateRetrievalState('sess-ret-1', {
+        recentlyInjectedIds: res1.injectedIds
+      })
+      recordCommittedRetrievalEvents({
+        namespace: 'ret_main_ns',
+        dbPool: pool,
+        vectorCache,
+        records: res1.injectedRecords,
+        clock
+      })
+
+      const loadedSession = adapters.sessionStore.load('sess-ret-1')
+      expect(loadedSession?.recentlyInjectedIds).toEqual([rec1.id])
+      expect(loadedSession?.retrievalStateVersion).toBe(1)
+
+      const events = adapters.retrievalEvents.listEvents(1)
+      expect(events).toHaveLength(1)
+      expect(events[0].id).toBe(rec1.id)
+      expect(events[0].coInjectedIds).toEqual([rec1.id])
+      expect(typeof events[0].groupId).toBe('string')
+
+      const telRows = new SqliteRetrievalTelemetryStore({
+        namespace: 'ret_main_ns',
+        dbPool: pool
+      }).listRecent(5)
+      expect(telRows).toHaveLength(1)
+      expect(telRows[0].status).toBe('injected')
+      expect(telRows[0].injectedCount).toBe(1)
+
+      // Turn 2: same session suppresses rec1 on hard suppression
+      now += 1000
+      const res2 = await runPromptRetrieval({
+        namespace: 'ret_main_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder,
+        openRouterApiKey: 'sk-or-user-turn2',
+        llm,
+        sessionId: 'sess-ret-1',
+        prompt: 'Explain SQLite WAL mode again please',
+        turns: [],
+        cwd: '/Users/alice/dev/proxy-app',
+        project: 'git:github.com/acme/proxy-app',
+        clock
+      })
+
+      expect(res2.status).toBe('no_matches')
+      expect(res2.injectedIds).toEqual([])
+      expect(capturedEmbedKeys).toEqual(['sk-or-user-turn1', 'sk-or-user-turn2'])
+    } finally {
+      pool.closeAll()
+    }
+  })
+
+  it('falls back to BM25 on embedder 503 and MMR on Stage-2 LLM error, honors signal abort, caps timeoutBudgetMs, and ignores git URLs in prompts', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+
+    // Verify createScopedEmbedder key precedence
+    const seenKeys: Array<string | undefined> = []
+    const scoped = createScopedEmbedder(
+      {
+        dimensions: DIM,
+        async embed(_texts, opts) {
+          seenKeys.push(opts?.apiKey)
+          return []
+        }
+      },
+      'bound-key'
+    )
+    await scoped.embed(['a'])
+    await scoped.embed(['b'], { apiKey: 'override-key' })
+    expect(seenKeys).toEqual(['bound-key', 'override-key'])
+
+    try {
+      const adapters = createNamespaceAdapters({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool,
+        vectorCache
+      })
+      adapters.settingsStore.saveSettings({
+        enableHaikuRetrieval: false,
+        enablePostRetrievalRerank: true,
+        minScore: 0.1
+      })
+
+      await adapters.store.insert({
+        id: 'fb-rec-1',
+        type: 'discovery',
+        what: 'Kubernetes Ingress NGINX annotations control proxy_read_timeout',
+        where: 'k8s/ingress.yaml',
+        evidence: 'ops guide',
+        confidence: 'verified',
+        scope: 'project',
+        project: 'repo:infra',
+        timestamp: 1000,
+        embedding: unitBasis(33)
+      })
+
+      const failingEmbedder: EmbeddingClient = {
+        dimensions: DIM,
+        async embed() {
+          throw new Error('OpenRouter embedding API returned HTTP 503')
+        }
+      }
+      const failingLlm: LlmTransport = {
+        async complete() {
+          throw new Error('Anthropic proxy HTTP 500')
+        }
+      }
+
+      // Prompt mentioning an unrelated git URL must NOT hijack repo:infra attribution
+      const res = await runPromptRetrieval({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: failingEmbedder,
+        llm: failingLlm,
+        sessionId: 'sess-fb-1',
+        prompt: 'Clone https://github.com/other/repo.git and check what controls proxy_read_timeout in Kubernetes Ingress NGINX?',
+        turns: [],
+        cwd: '/srv/infra'
+      })
+
+      expect(res.status).toBe('injected')
+      expect(res.injectedIds).toEqual(['fb-rec-1'])
+      expect(res.telemetry?.rerankerFallback).toBe(true)
+
+      // Pre-aborted signal returns status: 'aborted' with 0 embed/LLM calls
+      let abortedEmbedCalled = false
+      const abortCtrl = new AbortController()
+      abortCtrl.abort()
+      const abortedRes = await runPromptRetrieval({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: {
+          dimensions: DIM,
+          async embed() {
+            abortedEmbedCalled = true
+            return [new Float32Array(unitBasis(33))]
+          }
+        },
+        llm: failingLlm,
+        sessionId: 'sess-fb-abort',
+        prompt: 'What controls proxy_read_timeout in Kubernetes Ingress NGINX?',
+        turns: [],
+        cwd: '/srv/infra',
+        signal: abortCtrl.signal
+      })
+      expect(abortedEmbedCalled).toBe(false)
+      expect(abortedRes.status).toBe('aborted')
+      expect(abortedRes.injectedIds).toEqual([])
+
+      // retrievalBudgetMs caps Stage-2 reranker cleanly so slow reranker falls back to Stage-1 MMR before bridge timeout
+      const slowLlm: LlmTransport = {
+        async complete(req) {
+          return await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+              resolve({
+                toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+                usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+              })
+            }, 5_000)
+            req.signal?.addEventListener('abort', () => {
+              clearTimeout(timer)
+              reject(new Error('Rerank aborted'))
+            }, { once: true })
+          })
+        }
+      }
+      const fastEmbedder: EmbeddingClient = {
+        dimensions: DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(33)))
+        }
+      }
+      const startWall = Date.now()
+      const budgetRes = await runPromptRetrieval({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: fastEmbedder,
+        llm: slowLlm,
+        sessionId: 'sess-fb-budget',
+        prompt: 'What controls proxy_read_timeout in Kubernetes Ingress NGINX?',
+        turns: [],
+        cwd: '/srv/infra',
+        requestStartMs: startWall,
+        retrievalBudgetMs: 1100
+      })
+      const elapsed = Date.now() - startWall
+      expect(budgetRes.status).toBe('injected')
+      expect(budgetRes.injectedIds).toEqual(['fb-rec-1'])
+      expect(budgetRes.telemetry?.rerankerFallback).toBe(true)
+      expect(elapsed).toBeLessThan(1100)
+
+      // Arrival-based deadline exhausted (requestStartMs + retrievalBudgetMs <= now) skips retrieval cleanly with 0 embed/LLM calls
+      let expiredEmbedCalls = 0
+      const expiredEmbedder: EmbeddingClient = {
+        dimensions: DIM,
+        async embed() {
+          expiredEmbedCalls += 1
+          return [new Float32Array(unitBasis(33))]
+        }
+      }
+      const nowFixed = 100_000
+      const expiredRes = await runPromptRetrieval({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: expiredEmbedder,
+        llm: slowLlm,
+        sessionId: 'sess-fb-expired',
+        prompt: 'What controls proxy_read_timeout in Kubernetes Ingress NGINX?',
+        turns: [],
+        cwd: '/srv/infra',
+        requestStartMs: nowFixed - 2600,
+        retrievalBudgetMs: 2500,
+        clock: { now: () => nowFixed }
+      })
+      expect(expiredRes.status).toBe('aborted')
+      expect(expiredRes.injectedIds).toEqual([])
+      expect(expiredEmbedCalls).toBe(0)
+
+      // Zero budget (e.g. replay_only/compaction) skips retrieval cleanly
+      const zeroBudgetRes = await runPromptRetrieval({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: expiredEmbedder,
+        llm: slowLlm,
+        sessionId: 'sess-fb-zero',
+        prompt: 'What controls proxy_read_timeout in Kubernetes Ingress NGINX?',
+        turns: [],
+        cwd: '/srv/infra',
+        requestStartMs: nowFixed,
+        retrievalBudgetMs: 0,
+        clock: { now: () => nowFixed }
+      })
+      expect(zeroBudgetRes.status).toBe('aborted')
+      expect(expiredEmbedCalls).toBe(0)
+
+      // Future clock skew on requestStartMs is clamped to now + retrievalBudgetMs (never waits 60s)
+      const skewStartWall = Date.now()
+      const skewRes = await runPromptRetrieval({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: fastEmbedder,
+        llm: slowLlm,
+        sessionId: 'sess-fb-skew',
+        prompt: 'What controls proxy_read_timeout in Kubernetes Ingress NGINX?',
+        turns: [],
+        cwd: '/srv/infra',
+        requestStartMs: skewStartWall + 60_000,
+        retrievalBudgetMs: 900
+      })
+      const skewElapsed = Date.now() - skewStartWall
+      expect(skewRes.status).toBe('injected')
+      expect(skewRes.telemetry?.rerankerFallback).toBe(true)
+      expect(skewElapsed).toBeLessThan(900)
+
+      // Late completion past arrival deadline returns aborted instead of injected so server never commits late
+      let syntheticNow = 200_000
+      const overrunEmbedder: EmbeddingClient = {
+        dimensions: DIM,
+        async embed(texts) {
+          syntheticNow += 600
+          return texts.map(() => new Float32Array(unitBasis(33)))
+        }
+      }
+      const overrunRes = await runPromptRetrieval({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: overrunEmbedder,
+        llm: failingLlm,
+        sessionId: 'sess-fb-overrun',
+        prompt: 'What controls proxy_read_timeout in Kubernetes Ingress NGINX?',
+        turns: [],
+        cwd: '/srv/infra',
+        requestStartMs: 200_000 - 2000,
+        retrievalBudgetMs: 2500,
+        clock: { now: () => syntheticNow }
+      })
+      expect(overrunRes.status).toBe('aborted')
+      expect(overrunRes.injectedIds).toEqual([])
+
+      // Budget-exhausted exits MUST record timeout telemetry (never silently hidden), while client signal aborts do not!
+      const telStore = new SqliteRetrievalTelemetryStore({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool
+      })
+      const recentTel = telStore.listRecent(20)
+      const expiredTel = recentTel.find(r => r.sessionId === 'sess-fb-expired')
+      expect(expiredTel).toBeDefined()
+      expect(expiredTel?.status).toBe('timeout')
+      expect((expiredTel?.payload as { abstainReason?: string })?.abstainReason).toBe('budget_exhausted')
+
+      const overrunTel = recentTel.find(r => r.sessionId === 'sess-fb-overrun')
+      expect(overrunTel).toBeDefined()
+      expect(overrunTel?.status).toBe('timeout')
+      expect((overrunTel?.payload as { abstainReason?: string })?.abstainReason).toBe('budget_exhausted')
+
+      const clientAbortTel = recentTel.find(r => r.sessionId === 'sess-fb-abort')
+      expect(clientAbortTel).toBeUndefined()
+    } finally {
+      pool.closeAll()
+    }
+  })
+})

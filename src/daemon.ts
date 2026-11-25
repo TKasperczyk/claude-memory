@@ -2,7 +2,7 @@
 
 import { startDaemonServer, DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_DAEMON_PID_PATH } from './lib/daemon.js'
 import { lookupFailureMemories } from './hooks/post-tool-failure.js'
-import { isProcessEntrypoint } from './lib/shared.js'
+import { isProcessEntrypoint } from './lib/node-runtime.js'
 
 export async function runDaemon(): Promise<void> {
   const handle = await startDaemonServer({

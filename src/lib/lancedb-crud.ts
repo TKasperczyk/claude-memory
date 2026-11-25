@@ -1,6 +1,18 @@
+import {
+  buildExactText,
+  buildSearchText,
+  escapeFilterValue,
+  MEMORY_ID_PREFIX_LENGTH,
+  mergeRecords,
+  needsEmbeddingRefresh,
+  parseRecordFromRow,
+  type MemoryCounterDelta,
+  type MemoryRecordResolution,
+  type MemoryScalarPatch,
+  type MemoryStats
+} from '@claude-memory/core'
 import fs from 'fs'
 import path from 'path'
-import { buildExactText, buildSearchText, escapeFilterValue, MEMORY_ID_PREFIX_LENGTH } from './shared.js'
 import { DEFAULT_CONFIG, type Config, type MemoryRecord } from './types.js'
 import { OUTPUT_FIELDS, SEARCH_TEXT_MAX_LENGTH } from './lancedb-schema.js'
 import { ensureClient, ensureFtsIndex, closeLanceDB, initLanceDB, resolveDirectory } from './lancedb-client.js'
@@ -10,23 +22,15 @@ import { clearCollectionMigrationState } from './migrations-state.js'
 import { CLAUDE_MEMORY_ROOT } from './paths.js'
 import {
   buildLanceRow,
-  mergeRecords,
-  needsEmbeddingRefresh,
-  parseRecordFromRow,
   type LanceRow
 } from './lancedb-records.js'
-import type { MemoryStats } from '../../shared/types.js'
 
 export type FlushMode = 'never' | 'end-of-batch' | 'always'
 export interface WriteOptions {
   flush?: FlushMode
 }
 
-export type MemoryRecordResolution =
-  | { status: 'resolved'; record: MemoryRecord; matchedBy: 'exact' | 'prefix' }
-  | { status: 'not_found'; identifier: string }
-  | { status: 'prefix_too_short'; identifier: string; minimumLength: number }
-  | { status: 'ambiguous'; identifier: string; matchingIds: string[] }
+export type { MemoryRecordResolution }
 
 const QUERY_PAGE_SIZE = 1000
 
@@ -84,51 +88,230 @@ export async function updateRecord(
   }
 }
 
+function applyScalarPatchToRecord(existing: MemoryRecord, patch: MemoryScalarPatch): MemoryRecord {
+  const next: MemoryRecord = { ...existing }
+  if (patch.deprecated !== undefined) next.deprecated = patch.deprecated
+  if (patch.deprecatedAt !== undefined) {
+    if (patch.deprecatedAt === null) delete next.deprecatedAt
+    else next.deprecatedAt = patch.deprecatedAt
+  }
+  if (patch.deprecatedReason !== undefined) {
+    if (patch.deprecatedReason === null) delete next.deprecatedReason
+    else next.deprecatedReason = patch.deprecatedReason
+  }
+  if (patch.supersedingRecordId !== undefined) {
+    if (patch.supersedingRecordId === null) delete next.supersedingRecordId
+    else next.supersedingRecordId = patch.supersedingRecordId
+  }
+  if (patch.scope !== undefined) next.scope = patch.scope
+  if (patch.project !== undefined) {
+    if (patch.project === null || patch.project === '') {
+      delete next.project
+      if ('context' in next && next.context && typeof next.context === 'object') {
+        const nextContext = { ...(next.context as Record<string, unknown>) }
+        delete nextContext.project
+        ;(next as { context?: Record<string, unknown> }).context = nextContext
+      }
+    } else {
+      next.project = patch.project
+      if ('context' in next && next.context && typeof next.context === 'object') {
+        ;(next as { context?: Record<string, unknown> }).context = {
+          ...(next.context as Record<string, unknown>),
+          project: patch.project
+        }
+      }
+    }
+  }
+  if (patch.generalized !== undefined) next.generalized = patch.generalized
+  if (patch.lastGeneralizationCheck !== undefined) next.lastGeneralizationCheck = patch.lastGeneralizationCheck
+  if (patch.lastGlobalCheck !== undefined) next.lastGlobalCheck = patch.lastGlobalCheck
+  if (patch.lastConsolidationCheck !== undefined) next.lastConsolidationCheck = patch.lastConsolidationCheck
+  if (patch.lastCrossTypeConsolidationCheck !== undefined) {
+    next.lastCrossTypeConsolidationCheck = patch.lastCrossTypeConsolidationCheck
+  }
+  if (patch.lastConflictCheck !== undefined) next.lastConflictCheck = patch.lastConflictCheck
+  if (patch.lastCurrentnessCheck !== undefined) next.lastCurrentnessCheck = patch.lastCurrentnessCheck
+  if (patch.lastWarningSynthesisCheck !== undefined) next.lastWarningSynthesisCheck = patch.lastWarningSynthesisCheck
+  if (patch.volatility !== undefined) {
+    if (patch.volatility === null) delete next.volatility
+    else next.volatility = patch.volatility
+  }
+  if (patch.ttlDays !== undefined) {
+    if (patch.ttlDays === null) delete next.ttlDays
+    else next.ttlDays = patch.ttlDays
+  }
+  return next
+}
+
+/**
+ * Atomically patch scalar metadata columns by record ID without rewriting
+ * stale caller snapshots or resurrecting concurrently deleted rows.
+ */
+export async function patchRecordsByIds(
+  ids: string[],
+  patch: MemoryScalarPatch,
+  config: Config = DEFAULT_CONFIG
+): Promise<number> {
+  const uniqueIds = Array.from(new Set(ids.filter(Boolean)))
+  if (uniqueIds.length === 0) return 0
+  const hasAnyPatchKey = Object.values(patch).some(value => value !== undefined)
+  if (!hasAnyPatchKey) return 0
+
+  try {
+    const { table } = await ensureClient(config)
+    const batchSize = 500
+    let updated = 0
+
+    for (let i = 0; i < uniqueIds.length; i += batchSize) {
+      const batchIds = uniqueIds.slice(i, i + batchSize)
+      const freshRecords = await fetchRecordsByIds(batchIds, config, { includeEmbeddings: true })
+      if (freshRecords.length === 0) continue
+
+      const rows: LanceRow[] = []
+      for (const existing of freshRecords) {
+        const patched = applyScalarPatchToRecord(existing, patch)
+        patched.id = existing.id
+        const row = await buildLanceRow({ ...patched, embedding: existing.embedding }, config)
+        rows.push(row)
+      }
+
+      if (rows.length > 0) {
+        await table
+          .mergeInsert('id')
+          .whenMatchedUpdateAll()
+          .execute(rows)
+        updated += rows.length
+      }
+    }
+
+    return updated
+  } catch (error) {
+    console.error('[claude-memory] patchRecordsByIds failed:', error)
+    throw error
+  }
+}
+
+/**
+ * Increment counter fields relative to freshly fetched persisted rows without
+ * overwriting unrelated content fields or resurrecting deleted rows.
+ */
+export async function incrementRecordsCounters(
+  deltas: MemoryCounterDelta[],
+  config: Config = DEFAULT_CONFIG
+): Promise<number> {
+  if (deltas.length === 0) return 0
+
+  const aggregated = new Map<string, MemoryCounterDelta>()
+  for (const delta of deltas) {
+    if (!delta.id) continue
+    const existing = aggregated.get(delta.id)
+    if (!existing) {
+      aggregated.set(delta.id, { ...delta })
+      continue
+    }
+    if (delta.retrievalDelta) existing.retrievalDelta = (existing.retrievalDelta ?? 0) + delta.retrievalDelta
+    if (delta.usageDelta) existing.usageDelta = (existing.usageDelta ?? 0) + delta.usageDelta
+    if (delta.successDelta) existing.successDelta = (existing.successDelta ?? 0) + delta.successDelta
+    if (delta.failureDelta) existing.failureDelta = (existing.failureDelta ?? 0) + delta.failureDelta
+    if (delta.lastRetrievedAt !== undefined) {
+      existing.lastRetrievedAt = Math.max(existing.lastRetrievedAt ?? 0, delta.lastRetrievedAt)
+    }
+    if (delta.lastUsed !== undefined) {
+      existing.lastUsed = Math.max(existing.lastUsed ?? 0, delta.lastUsed)
+    }
+  }
+
+  const actionable = Array.from(aggregated.values()).filter(d =>
+    Boolean(d.retrievalDelta)
+    || Boolean(d.usageDelta)
+    || Boolean(d.successDelta)
+    || Boolean(d.failureDelta)
+    || d.lastRetrievedAt !== undefined
+    || d.lastUsed !== undefined
+  )
+  if (actionable.length === 0) return 0
+
+  try {
+    const { table } = await ensureClient(config)
+    const byId = new Map(actionable.map(d => [d.id, d]))
+    const ids = actionable.map(d => d.id)
+    const batchSize = 500
+    let updated = 0
+
+    for (let i = 0; i < ids.length; i += batchSize) {
+      const batchIds = ids.slice(i, i + batchSize)
+      const freshRecords = await fetchRecordsByIds(batchIds, config, { includeEmbeddings: true })
+      if (freshRecords.length === 0) continue
+
+      const rows: LanceRow[] = []
+      for (const existing of freshRecords) {
+        const delta = byId.get(existing.id)
+        if (!delta) continue
+        const next: MemoryRecord = { ...existing }
+        if (delta.retrievalDelta) {
+          next.retrievalCount = Math.max(0, (existing.retrievalCount ?? 0) + delta.retrievalDelta)
+        }
+        if (delta.usageDelta) {
+          next.usageCount = Math.max(0, (existing.usageCount ?? 0) + delta.usageDelta)
+        }
+        if (delta.successDelta) {
+          next.successCount = Math.max(0, (existing.successCount ?? 0) + delta.successDelta)
+        }
+        if (delta.failureDelta) {
+          next.failureCount = Math.max(0, (existing.failureCount ?? 0) + delta.failureDelta)
+        }
+        if (delta.lastRetrievedAt !== undefined) {
+          next.lastRetrievedAt = Math.max(existing.lastRetrievedAt ?? 0, delta.lastRetrievedAt)
+        }
+        if (delta.lastUsed !== undefined) {
+          next.lastUsed = Math.max(existing.lastUsed ?? 0, delta.lastUsed)
+        }
+        const row = await buildLanceRow({ ...next, embedding: existing.embedding }, config)
+        rows.push(row)
+      }
+
+      if (rows.length > 0) {
+        await table
+          .mergeInsert('id')
+          .whenMatchedUpdateAll()
+          .execute(rows)
+        updated += rows.length
+      }
+    }
+
+    return updated
+  } catch (error) {
+    console.error('[claude-memory] incrementRecordsCounters failed:', error)
+    throw error
+  }
+}
+
 export async function incrementRecordCounters(
   id: string,
   deltas: { retrievalCount?: number; usageCount?: number },
   config: Config = DEFAULT_CONFIG
 ): Promise<boolean> {
   try {
-    const { table } = await ensureClient(config)
+    const retrievalDelta = typeof deltas.retrievalCount === 'number' && deltas.retrievalCount !== 0
+      ? deltas.retrievalCount
+      : undefined
+    const usageDelta = typeof deltas.usageCount === 'number' && deltas.usageCount !== 0
+      ? deltas.usageCount
+      : undefined
 
-    // NOTE: Read-modify-write can drop increments under concurrency; acceptable for ranking hints.
-    const existing = await getRecordById(table, id, { includeEmbedding: true })
-    if (!existing) return false
+    if (retrievalDelta === undefined && usageDelta === undefined) {
+      const { table } = await ensureClient(config)
+      const existing = await getRecordById(table, id, { includeEmbedding: false })
+      return existing !== null
+    }
 
-    const updates: Partial<MemoryRecord> = {}
     const now = Date.now()
-    if (typeof deltas.retrievalCount === 'number' && deltas.retrievalCount !== 0) {
-      updates.retrievalCount = (existing.retrievalCount ?? 0) + deltas.retrievalCount
-      updates.lastRetrievedAt = now
-    }
-    if (typeof deltas.usageCount === 'number' && deltas.usageCount !== 0) {
-      updates.usageCount = (existing.usageCount ?? 0) + deltas.usageCount
-      updates.lastUsed = now
-    }
-
-    if (Object.keys(updates).length === 0) return true
-
-    const merged = mergeRecords(existing, updates)
-    merged.id = id
-
-    const shouldReembed = needsEmbeddingRefresh(existing, merged)
-    if (shouldReembed && updates.timestamp === undefined) {
-      merged.timestamp = Date.now()
-    }
-
-    const embedding = updates.embedding
-      ?? (shouldReembed ? undefined : existing.embedding)
-
-    const row = await buildLanceRow({ ...merged, embedding }, config)
-
-    await table
-      .mergeInsert('id')
-      .whenMatchedUpdateAll()
-      .whenNotMatchedInsertAll()
-      .execute([row])
-
-    return true
+    const updated = await incrementRecordsCounters([{
+      id,
+      ...(retrievalDelta !== undefined ? { retrievalDelta, lastRetrievedAt: now } : {}),
+      ...(usageDelta !== undefined ? { usageDelta, lastUsed: now } : {})
+    }], config)
+    return updated > 0
   } catch (error) {
     console.error('[claude-memory] incrementRecordCounters failed:', error)
     throw error

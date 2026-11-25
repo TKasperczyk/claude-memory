@@ -1,0 +1,514 @@
+import {
+  addTokenUsage,
+  buildExtractionRecordSummaries,
+  clampModelMaxTokens,
+  computeIncrementalStartIndex,
+  dedupeInjectedMemories,
+  emptyTokenUsage,
+  extractRecordsCore,
+  hasTokenUsage,
+  ingestExtractedRecords,
+  isCatchAllDirectory,
+  isExtractionRunFailure,
+  rateInjectedMemoriesCore,
+  sanitizeExtractionFailure,
+  type Clock,
+  type EmbeddingClient,
+  type ExtractionFailure,
+  type ExtractionRun,
+  type IdGenerator,
+  type LlmTransport,
+  type MemoryRecord
+} from '@claude-memory/core'
+import { DatabasePoolClosedError, type NamespaceDbPool } from './db.js'
+import {
+  buildCoreTranscript,
+  countSubstantiveEvents,
+  measureEventsChars
+} from './session-wire-mapper.js'
+import type {
+  RecordExtractionFailureOptions,
+  RecordExtractionFailureResult
+} from './sqlite-sessions.js'
+import {
+  SqliteExtractionRunStore,
+  SqliteSessionObserverStore,
+  SqliteSettingsStore,
+  createNamespaceAdapters
+} from './store-adapter.js'
+import type { VectorIndexCache } from './vector-index.js'
+import type { WireProvider } from './wire-types.js'
+
+export const DEFAULT_EXTRACTION_MAX_TOKENS = 128_000
+export const DEFAULT_EXTRACTION_CHUNK_MAX_CHARS = 120_000
+const MAX_TOKEN_SPLIT_RETRIES = 2
+
+export type FlushReason = 'compaction' | 'idle' | 'marathon'
+
+export interface SessionExtractorLogger {
+  info(msg: string): void
+  warn(msg: string): void
+  error(msg: string, meta?: unknown): void
+}
+
+export interface ExtractionDeltaOutcome {
+  ok: boolean
+  skipped?: boolean
+  failed?: boolean
+  hasMore?: boolean
+  errorKind?: ExtractionFailure['kind']
+  backoff?: RecordExtractionFailureResult | null
+}
+
+export interface ExtractSessionDeltaParams {
+  namespace: string
+  sessionId: string
+  reason: FlushReason
+  provider?: WireProvider
+  apiKey?: string
+  nowMs?: number
+  maxChunkChars?: number
+  failureBackoff?: Omit<RecordExtractionFailureOptions, 'nowMs'>
+  dbPool: NamespaceDbPool
+  vectorCache: VectorIndexCache
+  embedder: EmbeddingClient
+  llm: LlmTransport
+  clock: Clock
+  ids: IdGenerator
+  isAborted: () => boolean
+  onNamespaceDirty?: (namespace: string) => void
+  logger: SessionExtractorLogger
+}
+
+function selectChunkEndIndex(
+  events: readonly Parameters<typeof measureEventsChars>[0][number][],
+  lastExtractedIdx: number,
+  snapshotEventsLength: number,
+  chunkCharLimit: number
+): number {
+  let accChars = 0
+  let substantiveInChunk = 0
+  let endIdx = lastExtractedIdx
+  for (let i = lastExtractedIdx; i < snapshotEventsLength; i += 1) {
+    const ev = events[i]!
+    const evChars = measureEventsChars([ev])
+    if (endIdx > lastExtractedIdx && substantiveInChunk > 0 && accChars + evChars > chunkCharLimit) {
+      break
+    }
+    accChars += evChars
+    if (countSubstantiveEvents([ev]) > 0) {
+      substantiveInChunk += 1
+    }
+    endIdx = i + 1
+  }
+  return endIdx > lastExtractedIdx ? endIdx : snapshotEventsLength
+}
+
+/**
+ * Extract durable memories, run write reconciliation, rate injected memories,
+ * and apply atomic retrieval/usage counter increments for a single session delta.
+ */
+export async function extractSessionDelta(
+  params: ExtractSessionDeltaParams
+): Promise<ExtractionDeltaOutcome> {
+  const {
+    namespace,
+    sessionId,
+    reason,
+    provider,
+    apiKey,
+    nowMs,
+    maxChunkChars,
+    failureBackoff,
+    dbPool,
+    vectorCache,
+    embedder,
+    llm,
+    clock,
+    ids,
+    isAborted,
+    onNamespaceDirty,
+    logger
+  } = params
+
+  if (isAborted() || dbPool.isClosed()) {
+    return { ok: false, failed: true }
+  }
+
+  const observerStore = new SqliteSessionObserverStore({
+    namespace,
+    dbPool,
+    clock
+  })
+  const session = observerStore.loadSession(sessionId, provider)
+  if (!session) return { ok: true, skipped: true }
+  const effectiveProvider = provider ?? session.provider
+
+  const snapshotEventsLength = session.events.length
+  const lastExtractedIdx = Math.min(session.lastExtractedEventIdx, snapshotEventsLength)
+  const newEvents = session.events.slice(lastExtractedIdx)
+  const substantiveNewCount = countSubstantiveEvents(newEvents)
+
+  const snapshotMemories = session.injectedMemories
+  const snapshotMemoryCount = snapshotMemories.length
+  const countedMemoryCount = Math.min(session.countedMemoryCount, snapshotMemoryCount)
+  const ratedMemoryCount = Math.min(session.ratedMemoryCount, snapshotMemoryCount)
+  const uncountedMemories = snapshotMemories.slice(countedMemoryCount)
+  const ratedSet = new Set(session.ratedMemoryIds)
+  const unratedMemories = dedupeInjectedMemories(snapshotMemories.slice(ratedMemoryCount)).filter(
+    entry => !ratedSet.has(entry.id)
+  )
+
+  const adapters = createNamespaceAdapters({
+    namespace,
+    dbPool,
+    vectorCache,
+    embedder,
+    openRouterApiKey: apiKey,
+    provider: effectiveProvider,
+    embeddingDim: embedder.dimensions,
+    clock
+  })
+
+  const reconcileRetrievalCount = async (): Promise<void> => {
+    if (uncountedMemories.length === 0 || dbPool.isClosed()) return
+    const deltas = new Map<string, number>()
+    for (const entry of uncountedMemories) {
+      if (!entry.id) continue
+      deltas.set(entry.id, (deltas.get(entry.id) ?? 0) + 1)
+    }
+    if (deltas.size > 0) {
+      const now = clock.now()
+      await adapters.store.incrementCounters(
+        Array.from(deltas.entries()).map(([id, retrievalDelta]) => ({
+          id,
+          retrievalDelta,
+          lastRetrievedAt: now
+        }))
+      )
+    }
+    observerStore.markRetrievalCounted(sessionId, snapshotMemoryCount, effectiveProvider)
+  }
+
+  if (newEvents.length === 0 || substantiveNewCount === 0) {
+    await reconcileRetrievalCount().catch(error => {
+      logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
+    })
+    return { ok: true, skipped: true }
+  }
+
+  const persisted = new SqliteSettingsStore({
+    namespace,
+    dbPool,
+    clock
+  }).loadSettings()
+
+  if (!persisted.autoExtract) {
+    await reconcileRetrievalCount().catch(error => {
+      logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
+    })
+    return { ok: true, skipped: true }
+  }
+
+  const configuredMaxTranscript =
+    persisted.settings.maxTranscriptChars > 0
+      ? persisted.settings.maxTranscriptChars
+      : DEFAULT_EXTRACTION_CHUNK_MAX_CHARS
+  const chunkCharLimit = Math.max(
+    4_000,
+    Math.min(configuredMaxTranscript, maxChunkChars ?? DEFAULT_EXTRACTION_CHUNK_MAX_CHARS)
+  )
+  let windowEndIdx = selectChunkEndIndex(
+    session.events,
+    lastExtractedIdx,
+    snapshotEventsLength,
+    chunkCharLimit
+  )
+
+  let startIdx = lastExtractedIdx > 0
+    ? computeIncrementalStartIndex(
+        session.events.slice(0, windowEndIdx),
+        lastExtractedIdx,
+        persisted.settings.extractionContextOverlapTurns
+      )
+    : 0
+
+  let transcriptEvents = session.events.slice(startIdx, windowEndIdx)
+  const minChars = Math.max(0, persisted.settings.extractionMinTokens) * 4
+  if (minChars > 0 && measureEventsChars(transcriptEvents) < minChars) {
+    await reconcileRetrievalCount().catch(error => {
+      logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
+    })
+    return { ok: true, skipped: true }
+  }
+
+  let transcript = buildCoreTranscript(transcriptEvents)
+  const runId = ids.nextId()
+  const runStartedAt = clock.now()
+  const isIncremental = lastExtractedIdx > 0 || session.extractedHighWater > 0
+  const extractionMaxTokens = clampModelMaxTokens(
+    persisted.settings.extractionModel,
+    DEFAULT_EXTRACTION_MAX_TOKENS
+  )
+
+  let extractResult!: Awaited<ReturnType<typeof extractRecordsCore>>
+  let accumulatedExtractUsage = emptyTokenUsage()
+  let ingestResult: Awaited<ReturnType<typeof ingestExtractedRecords>> | null = null
+  let augmented: MemoryRecord[] = []
+
+  try {
+    for (let splitAttempt = 0; ; splitAttempt += 1) {
+      extractResult = await extractRecordsCore(
+        transcript,
+        {
+          sessionId,
+          runId,
+          cwd: session.cwd ?? '',
+          project: session.project || undefined,
+          injectedMemories: unratedMemories,
+          isIncremental,
+          maxTranscriptChars: persisted.settings.maxTranscriptChars
+        },
+        {
+          llm,
+          model: persisted.settings.extractionModel,
+          maxTokens: extractionMaxTokens,
+          clock,
+          ids,
+          tokenUsage: adapters.tokenUsage,
+          isCatchAllProject: isCatchAllDirectory,
+          includeStaticDocsGuidance: false,
+          includeWriteHintsGuidance: false
+        }
+      )
+
+      if (isAborted() || dbPool.isClosed()) {
+        return { ok: false, failed: true }
+      }
+
+      accumulatedExtractUsage = addTokenUsage(accumulatedExtractUsage, extractResult.tokenUsage)
+
+      if (
+        extractResult.error?.kind === 'max_tokens'
+        && extractResult.records.length === 0
+        && splitAttempt < MAX_TOKEN_SPLIT_RETRIES
+      ) {
+        const span = windowEndIdx - lastExtractedIdx
+        let narrowed = false
+        if (span > 1) {
+          let splitEnd = lastExtractedIdx + Math.max(1, Math.floor(span / 2))
+          while (
+            splitEnd < windowEndIdx
+            && countSubstantiveEvents(session.events.slice(lastExtractedIdx, splitEnd)) === 0
+          ) {
+            splitEnd += 1
+          }
+          if (splitEnd < windowEndIdx) {
+            logger.warn(
+              `Extraction hit max_tokens (${extractionMaxTokens}) with 0 records on ${namespace}/${sessionId}; splitting window ${span} -> ${splitEnd - lastExtractedIdx} events`
+            )
+            windowEndIdx = splitEnd
+            narrowed = true
+          }
+        }
+        if (!narrowed && startIdx < lastExtractedIdx) {
+          logger.warn(
+            `Extraction hit max_tokens (${extractionMaxTokens}) with 0 records on ${namespace}/${sessionId}; dropping ${lastExtractedIdx - startIdx} overlap events`
+          )
+          startIdx = lastExtractedIdx
+          narrowed = true
+        }
+        if (narrowed) {
+          transcriptEvents = session.events.slice(startIdx, windowEndIdx)
+          transcript = buildCoreTranscript(transcriptEvents)
+          continue
+        }
+      }
+      break
+    }
+
+    const now = clock.now()
+    augmented = extractResult.records.map(record => ({
+      ...record,
+      sourceSessionId: sessionId,
+      timestamp: record.timestamp ?? now
+    }))
+
+    ingestResult = augmented.length > 0
+      ? await ingestExtractedRecords(
+          {
+            records: augmented,
+            sessionId,
+            runId,
+            settings: {
+              enableWriteReconciliation: persisted.settings.enableWriteReconciliation,
+              writeReconciliationThreshold: persisted.settings.writeReconciliationThreshold,
+              extractionDedupThreshold: persisted.settings.extractionDedupThreshold,
+              maintenanceModel: persisted.settings.maintenanceModel
+            },
+            initialTokenUsage: accumulatedExtractUsage
+          },
+          {
+            store: adapters.store,
+            embedder,
+            llm,
+            clock,
+            tokenUsage: adapters.tokenUsage
+          }
+        )
+      : null
+  } catch (error) {
+    if (isAborted() || error instanceof DatabasePoolClosedError) {
+      return { ok: false, failed: true }
+    }
+    logger.warn(`Extraction failed (${reason}): ${error instanceof Error ? error.message : String(error)}`)
+    const backoff = !dbPool.isClosed()
+      ? observerStore.recordExtractionFailureWithBackoff(sessionId, effectiveProvider, {
+          nowMs: nowMs ?? clock.now(),
+          ...(failureBackoff ?? {})
+        })
+      : null
+    return { ok: false, failed: true, backoff }
+  }
+
+  if (isAborted() || dbPool.isClosed()) {
+    return { ok: false, failed: true }
+  }
+
+  let totalTokenUsage = ingestResult ? ingestResult.tokenUsage : accumulatedExtractUsage
+
+  await reconcileRetrievalCount().catch(error => {
+    logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
+  })
+
+  if (unratedMemories.length > 0 && !isAborted()) {
+    try {
+      const allowedIds = new Set(unratedMemories.map(m => m.id))
+      let rawHelpfulIds: string[] = []
+      let ratedSucceeded = false
+
+      if (extractResult.usefulnessRated === true) {
+        rawHelpfulIds = extractResult.helpfulMemoryIds ?? []
+        ratedSucceeded = true
+      } else if (extractResult.error?.kind !== 'api_error' && extractResult.error?.kind !== 'no_auth') {
+        const rating = await rateInjectedMemoriesCore(transcript, unratedMemories, {
+          llm,
+          model: persisted.settings.extractionModel,
+          maxTokens: extractionMaxTokens,
+          clock,
+          tokenUsage: adapters.tokenUsage,
+          sessionId,
+          runId
+        })
+        totalTokenUsage = addTokenUsage(totalTokenUsage, rating.tokenUsage)
+        rawHelpfulIds = rating.helpfulIds
+        ratedSucceeded = true
+      }
+
+      if (ratedSucceeded && !dbPool.isClosed()) {
+        const uniqueHelpfulIds = Array.from(
+          new Set(rawHelpfulIds.filter(id => typeof id === 'string' && allowedIds.has(id)))
+        )
+        if (uniqueHelpfulIds.length > 0) {
+          const ratedAt = clock.now()
+          await adapters.store.incrementCounters(
+            uniqueHelpfulIds.map(id => ({
+              id,
+              usageDelta: 1,
+              lastUsed: ratedAt
+            }))
+          )
+        }
+        observerStore.markMemoriesRated(
+          sessionId,
+          unratedMemories.map(m => m.id),
+          { countedMemoryCount: snapshotMemoryCount, ratedMemoryCount: snapshotMemoryCount },
+          effectiveProvider
+        )
+      }
+    } catch (error) {
+      if (!isAborted()) {
+        logger.warn(`Usefulness rating error (${reason}): ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+
+  if (dbPool.isClosed()) {
+    return { ok: false, failed: true }
+  }
+
+  const insertedIds = Array.from(new Set(ingestResult?.insertedIds ?? []))
+  const updatedIds = Array.from(new Set(ingestResult?.updatedIds ?? []))
+  const uniquePersistedIds = Array.from(new Set([...insertedIds, ...updatedIds]))
+  const recordOutcomes = ingestResult?.recordOutcomes ?? []
+  const skippedRecordCount = recordOutcomes.filter(o => o.outcome === 'skipped').length
+  const failedRecordCount = recordOutcomes.filter(o => o.outcome === 'failed').length
+  const sanitizedError = sanitizeExtractionFailure(extractResult.error)
+
+  const runFailure = isExtractionRunFailure({
+    error: sanitizedError,
+    recordCount: uniquePersistedIds.length,
+    failedRecordCount
+  })
+
+  let backoff: RecordExtractionFailureResult | null = null
+  if (!runFailure) {
+    observerStore.advanceExtractedEventIdx(sessionId, windowEndIdx, effectiveProvider, {
+      overlapTurns: persisted.settings.extractionContextOverlapTurns
+    })
+    observerStore.clearExtractionFailure(sessionId, effectiveProvider)
+  } else {
+    backoff = observerStore.recordExtractionFailureWithBackoff(sessionId, effectiveProvider, {
+      nowMs: nowMs ?? clock.now(),
+      ...(failureBackoff ?? {})
+    })
+  }
+
+  const firstPrompt = transcript.messages.find(m => m.role === 'user' && m.text.trim())?.text.trim()
+  const extractedRecords = buildExtractionRecordSummaries(augmented, recordOutcomes)
+
+  const runRecord: ExtractionRun = {
+    runId,
+    sessionId,
+    transcriptPath: '',
+    timestamp: clock.now(),
+    recordCount: uniquePersistedIds.length,
+    parseErrorCount: 0,
+    skippedRecordCount,
+    failedRecordCount,
+    extractedRecordIds: insertedIds,
+    ...(updatedIds.length > 0 ? { updatedRecordIds: updatedIds } : {}),
+    ...(extractedRecords.length > 0 ? { extractedRecords } : {}),
+    duration: Math.max(0, clock.now() - runStartedAt),
+    ...(firstPrompt ? { firstPrompt } : {}),
+    ...(hasTokenUsage(totalTokenUsage) ? { tokenUsage: totalTokenUsage } : {}),
+    extractedEventCount: runFailure ? undefined : windowEndIdx,
+    ...(isIncremental ? { isIncremental: true } : {}),
+    ...(ingestResult?.supersedesMissing ? { supersedesMissing: ingestResult.supersedesMissing } : {}),
+    ...(!sanitizedError && uniquePersistedIds.length === 0 ? { skipReason: 'no_records' as const } : {}),
+    ...(sanitizedError ? { error: sanitizedError } : {})
+  }
+
+  new SqliteExtractionRunStore({
+    namespace,
+    dbPool,
+    clock
+  }).saveRun(runRecord)
+
+  if ((ingestResult ? ingestResult.inserted + ingestResult.updated : 0) > 0) {
+    onNamespaceDirty?.(namespace)
+  }
+
+  if (runFailure) {
+    return {
+      ok: false,
+      failed: true,
+      ...(sanitizedError ? { errorKind: sanitizedError.kind } : {}),
+      backoff
+    }
+  }
+  return {
+    ok: true,
+    ...(windowEndIdx < snapshotEventsLength ? { hasMore: true } : {})
+  }
+}

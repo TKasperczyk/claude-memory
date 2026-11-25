@@ -10,7 +10,10 @@ import { useExtractionRunDetail, useExtractionReview } from '@/hooks/queries'
 import ExtractionReviewPanel from './ExtractionReviewPanel'
 import { RecordsSkeleton } from './ExtractionSkeletons'
 import { extractProjectFromPath, getAccuracyBadge, truncateSessionId } from './utils'
-import { formatExtractionFailureSummary, getRunStatus } from '../../../../src/lib/extraction-status.js'
+import {
+  formatExtractionFailureSummary,
+  getRunStatus
+} from '@claude-memory/core'
 
 function getOutcomeClass(outcome: string): string {
   if (outcome === 'failed') return 'bg-destructive/15 text-destructive'

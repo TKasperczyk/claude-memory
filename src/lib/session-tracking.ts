@@ -1,19 +1,24 @@
 import fs from 'fs'
-import { asBoolean, asInjectionStatus, asInteger, asNumber, asRecordType, asString, asStringArray, isPlainObject } from './parsing.js'
+import {
+  appendRecentlyInjectedIds,
+  coerceSessionRecord,
+  countPromptInjections,
+  dedupeInjectedMemories,
+  sanitizeSessionId
+} from '@claude-memory/core'
 import { JsonStore, isDefaultCollection } from './file-store.js'
 import { acquireFileLock } from './lock.js'
-import { sanitizeSessionId } from './shared.js'
 import {
   EMBEDDING_DIM,
   type InjectedMemoryEntry,
   type InjectionPromptEntry,
   type InjectionSessionRecord,
-  type InjectionStatus,
-  type RecordType
+  type InjectionStatus
 } from './types.js'
 
+export { appendRecentlyInjectedIds, dedupeInjectedMemories }
+
 const sessionStore = new JsonStore('sessions', { sanitizeKey: sanitizeSessionId })
-const SNIPPET_TYPE_REGEX = /^(command|error|discovery|procedure|warning):/i
 const LOCK_RETRY_DELAY_MS = 25
 const LOCK_MAX_WAIT_MS = 1000
 const LOCK_STALE_MS = 30_000
@@ -74,18 +79,26 @@ function withSessionLock<T>(sessionId: string, action: () => T, collection?: str
   }
 }
 
-function readSessionTrackingFile(sessionId: string, collection?: string): InjectionSessionRecord | null {
+function readSessionTrackingFile(
+  sessionId: string,
+  collection?: string,
+  embeddingDim: number = EMBEDDING_DIM
+): InjectionSessionRecord | null {
   return sessionStore.read(sessionId, {
     collection,
     includeLegacyForDefault: isDefaultCollection(collection),
     errorMessage: '[claude-memory] Failed to read session tracking file:',
-    coerce: data => coerceSessionRecord(data, sessionId),
+    coerce: data => coerceSessionRecord(data, sessionId, { embeddingDim }),
     fallback: null
   })
 }
 
-export function loadSessionTracking(sessionId: string, collection?: string): InjectionSessionRecord | null {
-  return readSessionTrackingFile(sessionId, collection)
+export function loadSessionTracking(
+  sessionId: string,
+  collection?: string,
+  options: { embeddingDim?: number } = {}
+): InjectionSessionRecord | null {
+  return readSessionTrackingFile(sessionId, collection, options.embeddingDim ?? EMBEDDING_DIM)
 }
 
 export function saveSessionTracking(record: InjectionSessionRecord, collection?: string): void {
@@ -100,10 +113,15 @@ export function saveSessionTracking(record: InjectionSessionRecord, collection?:
   }
 }
 
-export function markSessionRetrievalCounted(sessionId: string, collection?: string, countedMemoryCount?: number): void {
+export function markSessionRetrievalCounted(
+  sessionId: string,
+  collection?: string,
+  countedMemoryCount?: number,
+  options: { embeddingDim?: number } = {}
+): void {
   if (!sessionId) return
   withSessionLock(sessionId, () => {
-    const existing = loadSessionTracking(sessionId, collection)
+    const existing = loadSessionTracking(sessionId, collection, options)
     if (!existing) return
     const nextCount = countedMemoryCount ?? existing.memories.length
     if (existing.retrievalCounted && (existing.countedMemoryCount ?? existing.memories.length) >= nextCount) return
@@ -119,11 +137,11 @@ export function markSessionMemoriesRated(
   sessionId: string,
   ratedIds: string[],
   collection?: string,
-  options: { countedMemoryCount?: number; ratedMemoryCount?: number } = {}
+  options: { countedMemoryCount?: number; ratedMemoryCount?: number; embeddingDim?: number } = {}
 ): InjectionSessionRecord | null {
   if (!sessionId) return null
   return withSessionLock(sessionId, () => {
-    const existing = loadSessionTracking(sessionId, collection)
+    const existing = loadSessionTracking(sessionId, collection, options)
     if (!existing) return null
     const mergedRated = Array.from(new Set([
       ...(existing.ratedMemoryIds ?? []),
@@ -144,21 +162,14 @@ export function markSessionMemoriesRated(
   }, collection)
 }
 
-/**
- * Reset the compaction-scoped injection suppression ledger on PreCompact while
- * preserving session.memories for usefulness rating and audit history.
- * When expectedVersion is provided, skips reset if post-compaction prompts have
- * already advanced retrievalStateVersion (preventing async workers from wiping
- * newly injected post-compaction entries).
- */
 export function resetSessionInjectionLedger(
   sessionId: string,
   collection?: string,
-  options: { expectedVersion?: number } = {}
+  options: { expectedVersion?: number; embeddingDim?: number } = {}
 ): InjectionSessionRecord | null {
   if (!sessionId) return null
   return withSessionLock(sessionId, () => {
-    const existing = loadSessionTracking(sessionId, collection)
+    const existing = loadSessionTracking(sessionId, collection, options)
     if (!existing) return null
     const currentVersion = existing.retrievalStateVersion ?? 0
     if (options.expectedVersion !== undefined && currentVersion !== options.expectedVersion) {
@@ -205,41 +216,16 @@ export function cleanupStaleSessions(collection?: string, maxAgeDays: number = 3
   return removed
 }
 
-export function appendRecentlyInjectedIds(
-  existingIds: string[],
-  injectedIds: string[],
-  maxIds: number
-): string[] {
-  const limit = Math.max(0, Math.trunc(maxIds))
-  if (limit <= 0) return []
-
-  const nextIds = injectedIds
-    .map(id => id.trim())
-    .filter(id => id.length > 0)
-  if (nextIds.length === 0) {
-    return existingIds
-      .map(id => id.trim())
-      .filter(id => id.length > 0)
-      .slice(-limit)
-  }
-
-  const refreshed = new Set(nextIds)
-  const retained = existingIds
-    .map(id => id.trim())
-    .filter(id => id.length > 0 && !refreshed.has(id))
-
-  return [...retained, ...Array.from(refreshed)].slice(-limit)
-}
-
 export function updateSessionRetrievalState(
   sessionId: string,
   update: SessionRetrievalStateUpdate,
-  collection?: string
+  collection?: string,
+  options: { embeddingDim?: number } = {}
 ): InjectionSessionRecord | null {
   if (!sessionId) return null
 
   return withSessionLock(sessionId, () => {
-    const existing = loadSessionTracking(sessionId, collection)
+    const existing = loadSessionTracking(sessionId, collection, options)
     const now = Date.now()
     const currentVersion = existing?.retrievalStateVersion ?? 0
     const record: InjectionSessionRecord = {
@@ -272,12 +258,13 @@ export function updateSessionRetrievalState(
 export function updateSessionPromptStateIfVersion(
   sessionId: string,
   update: { previousPromptEmbedding: number[]; lastPromptAt: string; expectedRetrievalStateVersion: number },
-  collection?: string
+  collection?: string,
+  options: { embeddingDim?: number } = {}
 ): InjectionSessionRecord | null {
   if (!sessionId) return null
 
   return withSessionLock(sessionId, () => {
-    const existing = loadSessionTracking(sessionId, collection)
+    const existing = loadSessionTracking(sessionId, collection, options)
     const currentVersion = existing?.retrievalStateVersion ?? 0
     if (currentVersion !== update.expectedRetrievalStateVersion) {
       console.warn(
@@ -314,12 +301,13 @@ export function updateSessionPromptStateIfVersion(
 
 export function updateSessionRetrievalStateAtomic(
   update: SessionRetrievalStateAtomicUpdate,
-  collection?: string
+  collection?: string,
+  options: { embeddingDim?: number } = {}
 ): InjectionSessionRecord | null {
   if (!update.sessionId) return null
 
   return withSessionLock(update.sessionId, () => {
-    const existing = loadSessionTracking(update.sessionId, collection)
+    const existing = loadSessionTracking(update.sessionId, collection, options)
     const currentVersion = existing?.retrievalStateVersion ?? 0
     if (
       update.expectedRetrievalStateVersion !== undefined &&
@@ -366,14 +354,14 @@ export function markInjectedForSuppression(
   injectedIds: string[],
   windowSize: number,
   collection?: string,
-  options: { expectedRetrievalStateVersion?: number } = {}
+  options: { expectedRetrievalStateVersion?: number; embeddingDim?: number } = {}
 ): InjectionSessionRecord | null {
   return updateSessionRetrievalStateAtomic({
     sessionId,
     newInjectedIds: injectedIds,
     windowSize,
     expectedRetrievalStateVersion: options.expectedRetrievalStateVersion
-  }, collection)
+  }, collection, { embeddingDim: options.embeddingDim })
 }
 
 export function appendSessionTracking(
@@ -382,14 +370,14 @@ export function appendSessionTracking(
   cwd?: string,
   prompt?: string,
   status: InjectionStatus = 'injected',
-  collection?: string
+  collection?: string,
+  options: { embeddingDim?: number } = {}
 ): InjectionSessionRecord | null {
-  // Add prompt to all entries if provided
   if (typeof prompt === 'string') {
     entries = entries.map(e => ({ ...e, prompt }))
   }
   return withSessionLock(sessionId, () => {
-    const existing = loadSessionTracking(sessionId, collection)
+    const existing = loadSessionTracking(sessionId, collection, options)
     const now = Date.now()
 
     const prevPromptCount = existing?.promptCount ?? existing?.prompts?.length ?? 0
@@ -439,27 +427,12 @@ export function listAllSessions(collection?: string): InjectionSessionRecord[] {
       if (record) sessions.push(record)
     }
 
-    // Sort by lastActivity descending (most recent first)
     sessions.sort((a, b) => b.lastActivity - a.lastActivity)
     return sessions
   } catch (error) {
     console.error('[claude-memory] Failed to list sessions:', error)
     return []
   }
-}
-
-export function dedupeInjectedMemories(memories: InjectedMemoryEntry[]): InjectedMemoryEntry[] {
-  const byId = new Map<string, InjectedMemoryEntry>()
-
-  for (const entry of memories) {
-    if (!entry.id) continue
-    const existing = byId.get(entry.id)
-    if (!existing || entry.injectedAt >= existing.injectedAt) {
-      byId.set(entry.id, entry)
-    }
-  }
-
-  return Array.from(byId.values())
 }
 
 export function removeSessionTracking(sessionId: string, collection?: string): void {
@@ -486,127 +459,4 @@ export function removeSessionTracking(sessionId: string, collection?: string): v
       console.error('[claude-memory] Failed to remove session tracking file:', error)
     }
   }
-}
-
-function coerceSessionRecord(value: unknown, sessionId: string): InjectionSessionRecord | null {
-  if (!isPlainObject(value)) return null
-
-  const record = value
-  const memories = coerceMemoryEntries(record.memories)
-  const prompts = coercePromptEntries(record.prompts)
-  const recentlyInjectedIds = asStringArray(record.recentlyInjectedIds, {
-    trim: true,
-    filterEmpty: true,
-    unique: true
-  })
-  const previousPromptEmbedding = coerceEmbedding(record.previousPromptEmbedding)
-  const now = Date.now()
-  const createdAt = asInteger(record.createdAt) ?? now
-
-  const hasReview = asBoolean(record.hasReview)
-  const retrievalCounted = asBoolean(record.retrievalCounted)
-  const countedMemoryCount = asInteger(record.countedMemoryCount)
-  const ratedMemoryCount = asInteger(record.ratedMemoryCount)
-  const ratedMemoryIds = asStringArray(record.ratedMemoryIds, {
-    trim: true,
-    filterEmpty: true,
-    unique: true
-  })
-
-  return {
-    sessionId: asString(record.sessionId) ?? sessionId,
-    createdAt,
-    lastActivity: asInteger(record.lastActivity) ?? createdAt,
-    cwd: asString(record.cwd),
-    memories,
-    prompts,
-    promptCount: asInteger(record.promptCount) ?? undefined,
-    injectionCount: asInteger(record.injectionCount) ?? undefined,
-    lastStatus: asInjectionStatus(record.lastStatus),
-    hasReview: hasReview ?? undefined,
-    recentlyInjectedIds,
-    previousPromptEmbedding,
-    lastPromptAt: asString(record.lastPromptAt),
-    retrievalStateVersion: asInteger(record.retrievalStateVersion) ?? 0,
-    ...(retrievalCounted ? { retrievalCounted: true } : {}),
-    ...(countedMemoryCount !== null ? { countedMemoryCount } : {}),
-    ...(ratedMemoryCount !== null ? { ratedMemoryCount } : {}),
-    ...(ratedMemoryIds.length > 0 ? { ratedMemoryIds } : {})
-  }
-}
-
-function coerceEmbedding(value: unknown): number[] | null {
-  if (value === null || value === undefined) return null
-  if (!Array.isArray(value)) return null
-
-  const embedding: number[] = []
-  for (const item of value) {
-    const parsed = asNumber(item)
-    if (parsed === null) return null
-    embedding.push(parsed)
-  }
-  return embedding.length === EMBEDDING_DIM ? embedding : null
-}
-
-function coerceMemoryEntries(value: unknown): InjectedMemoryEntry[] {
-  if (!Array.isArray(value)) return []
-
-  const entries: InjectedMemoryEntry[] = []
-  for (const item of value) {
-    if (!isPlainObject(item)) continue
-    const record = item
-    const id = asString(record.id)
-    const snippet = asString(record.snippet)
-    const injectedAt = asInteger(record.injectedAt)
-    if (!id || !snippet || injectedAt === null) continue
-    const prompt = asString(record.prompt)
-    const type = asRecordType(record.type) ?? parseSnippetType(snippet)
-
-    const entry: InjectedMemoryEntry = { id, snippet, injectedAt }
-    if (prompt) entry.prompt = prompt
-    if (type) entry.type = type
-
-    // Parse retrieval trigger metadata
-    const similarity = asNumber(record.similarity)
-    const keywordMatch = asBoolean(record.keywordMatch)
-    const score = asNumber(record.score)
-    if (similarity !== null) entry.similarity = similarity
-    if (keywordMatch !== null) entry.keywordMatch = keywordMatch
-    if (score !== null) entry.score = score
-
-    entries.push(entry)
-  }
-
-  return entries
-}
-
-function coercePromptEntries(value: unknown): InjectionPromptEntry[] | undefined {
-  if (!Array.isArray(value)) return undefined
-
-  const entries: InjectionPromptEntry[] = []
-  for (const item of value) {
-    if (!isPlainObject(item)) continue
-    const record = item
-    const text = asString(record.text)
-    const timestamp = asInteger(record.timestamp)
-    const status = asInjectionStatus(record.status)
-    const memoryCount = asInteger(record.memoryCount)
-    if (text === undefined || timestamp === null || !status || memoryCount === null) continue
-
-    entries.push({ text, timestamp, status, memoryCount })
-  }
-
-  return entries
-}
-
-function parseSnippetType(snippet: string): RecordType | null {
-  const match = snippet.match(SNIPPET_TYPE_REGEX)
-  if (!match) return null
-  const type = match[1].toLowerCase()
-  return asRecordType(type) ?? null
-}
-
-function countPromptInjections(prompts: InjectionPromptEntry[] | undefined): number {
-  if (!prompts) return 0
-  return prompts.filter(prompt => prompt.status === 'injected' && prompt.memoryCount > 0).length
 }

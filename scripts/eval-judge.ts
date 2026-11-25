@@ -22,7 +22,10 @@ import { extractSignals, findGitRoot, formatRecordSnippet } from '../src/lib/con
 import { fetchRecordsByIds, initLanceDB } from '../src/lib/lancedb.js'
 import { reviewInjectionInput, type InjectionReviewInput } from '../src/lib/injection-review.js'
 import { loadSettings } from '../src/lib/settings.js'
-import { buildRecordSnippet, truncateSnippet } from '../src/lib/shared.js'
+import {
+  buildRecordSnippet,
+  truncateSnippet
+} from '@claude-memory/core'
 import type { InjectedMemoryEntry, MemoryRecord } from '../src/lib/types.js'
 import {
   appendJsonLines,

@@ -7,7 +7,7 @@ import {
   saveSettings,
   validateSettingValue
 } from '../../../src/lib/settings.js'
-import type { Settings } from '../../../shared/types.js'
+import type { Settings } from '@claude-memory/core'
 import { createLogger } from '../lib/logger.js'
 import { isPlainObject } from '../utils/params.js'
 

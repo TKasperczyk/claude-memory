@@ -1,19 +1,33 @@
 import fs from 'fs'
 import path from 'path'
-import { asInteger, asNumber, asRecordType, asString, asStringArray, asTrimmedString, isPlainObject } from './parsing.js'
-import { getRecordSummary } from './record-summary.js'
+import {
+  asInteger,
+  asNumber,
+  asRecordType,
+  asString,
+  asStringArray,
+  asTrimmedString,
+  buildExtractionRecordSummaries,
+  getRecordSummary,
+  isExtractionRunFailure,
+  isPlainObject,
+  type ExtractionFailure,
+  type ExtractionRecordOutcome,
+  type ExtractionRecordSummary,
+  type ExtractionRun,
+  type MemoryWriteHintEvent,
+  type RecordType,
+  type TokenUsage
+} from '@claude-memory/core'
 import { RunLog } from './run-log.js'
 import { LOCKS_DIR } from './paths.js'
-import { isExtractionRunFailure } from './extraction-status.js'
 import { coerceMemoryWriteHintEvent } from './memory-write-hints.js'
-import type { ExtractionFailure, ExtractionRecordOutcome, ExtractionRecordSummary, ExtractionRun, MemoryRecord, MemoryWriteHintEvent, RecordType, TokenUsage } from '../../shared/types.js'
 
-export type { ExtractionRecordSummary, ExtractionRun } from '../../shared/types.js'
-
-type ExtractionRecordOutcomeMetadata = Pick<
+export { buildExtractionRecordSummaries }
+export type {
   ExtractionRecordSummary,
-  'id' | 'outcome' | 'storedRecordId' | 'dedupSimilarity' | 'storeError'
->
+  ExtractionRun
+} from '@claude-memory/core'
 
 class ExtractionRunLog extends RunLog<ExtractionRun> {
   protected coerce(data: unknown, runId: string): ExtractionRun | null {
@@ -39,16 +53,6 @@ export function deleteExtractionRun(runId: string, collection?: string): boolean
   return extractionLog.delete(runId, collection)
 }
 
-export function buildExtractionRecordSummaries(
-  records: MemoryRecord[],
-  outcomes: ExtractionRecordOutcomeMetadata[] = []
-): ExtractionRecordSummary[] {
-  const outcomesById = new Map(outcomes.map(outcome => [outcome.id, outcome]))
-  return records
-    .map(record => buildExtractionRecordSummary(record, outcomesById.get(record.id)))
-    .filter((record): record is ExtractionRecordSummary => Boolean(record))
-}
-
 export function getLastExtractionRunForSession(sessionId: string, collection?: string): ExtractionRun | null {
   const runs = extractionLog.list(collection) // sorted by timestamp desc
   return runs.find(run =>
@@ -56,24 +60,6 @@ export function getLastExtractionRunForSession(sessionId: string, collection?: s
     && run.extractedEventCount != null
     && !isExtractionRunFailure(run)
   ) ?? null
-}
-
-function buildExtractionRecordSummary(
-  record: MemoryRecord,
-  outcome: ExtractionRecordOutcomeMetadata | undefined
-): ExtractionRecordSummary | null {
-  const summary = getRecordSummary(record)
-  if (!record.id || !summary) return null
-  return {
-    id: record.id,
-    type: record.type,
-    summary,
-    timestamp: record.timestamp,
-    ...(outcome?.outcome ? { outcome: outcome.outcome } : {}),
-    ...(outcome?.storedRecordId ? { storedRecordId: outcome.storedRecordId } : {}),
-    ...(typeof outcome?.dedupSimilarity === 'number' ? { dedupSimilarity: outcome.dedupSimilarity } : {}),
-    ...(outcome?.storeError ? { storeError: outcome.storeError } : {})
-  }
 }
 
 export interface InProgressExtraction {

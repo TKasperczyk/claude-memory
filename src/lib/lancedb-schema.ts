@@ -7,13 +7,22 @@ import {
   Float32,
   FixedSizeList,
 } from 'apache-arrow'
+import {
+  CONTENT_MAX_LENGTH,
+  EXACT_TEXT_MAX_LENGTH,
+  SEARCH_TEXT_MAX_LENGTH,
+  SOURCE_EXCERPT_MAX_LENGTH,
+  SOURCE_SESSION_ID_MAX_LENGTH
+} from '@claude-memory/core'
 import { EMBEDDING_DIM, type Config } from './types.js'
 
-export const CONTENT_MAX_LENGTH = 16384
-export const EXACT_TEXT_MAX_LENGTH = 4096
-export const SEARCH_TEXT_MAX_LENGTH = 8192
-export const SOURCE_SESSION_ID_MAX_LENGTH = 128
-export const SOURCE_EXCERPT_MAX_LENGTH = 4000
+export {
+  CONTENT_MAX_LENGTH,
+  EXACT_TEXT_MAX_LENGTH,
+  SEARCH_TEXT_MAX_LENGTH,
+  SOURCE_EXCERPT_MAX_LENGTH,
+  SOURCE_SESSION_ID_MAX_LENGTH
+}
 
 export const OUTPUT_FIELDS = [
   'id',
@@ -46,7 +55,7 @@ export const OUTPUT_FIELDS = [
   'source_excerpt'
 ]
 
-export function buildTableSchema(): Schema {
+export function buildTableSchema(embeddingDim: number = EMBEDDING_DIM): Schema {
   return new Schema([
     new Field('id', new Utf8(), false),
     new Field('type', new Utf8(), false),
@@ -76,7 +85,7 @@ export function buildTableSchema(): Schema {
     new Field('last_warning_synthesis_check', new Int64(), false),
     new Field('source_session_id', new Utf8(), true),
     new Field('source_excerpt', new Utf8(), true),
-    new Field('embedding', new FixedSizeList(EMBEDDING_DIM, new Field('item', new Float32(), true)), false),
+    new Field('embedding', new FixedSizeList(embeddingDim, new Field('item', new Float32(), true)), false),
   ])
 }
 

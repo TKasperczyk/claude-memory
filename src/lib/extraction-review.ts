@@ -4,19 +4,28 @@ import { embedBatch } from './embed.js'
 import { buildMemoryWriteHintSection, formatTranscript } from './extract.js'
 import { getExtractionRun } from './extraction-log.js'
 import { escapeFilterValue, fetchRecordsByIds, vectorSearchSimilar } from './lancedb.js'
-import { asString, isPlainObject } from './parsing.js'
-import { getSchemaDescription } from './record-schema.js'
+import {
+  asString,
+  isPlainObject
+} from '@claude-memory/core'
+import { getSchemaDescription } from '@claude-memory/core'
 import { coerceReviewIssue, parseReviewRating } from './review-coercion.js'
 import { formatSimilarRecord } from './review-formatters.js'
 import { formatRecordForReview, parseReviewScore } from './review-helpers.js'
 import { executeReview, executeReviewStreaming, type ThinkingCallback } from './review-framework.js'
-import { truncateWithTail } from './shared.js'
+import { truncateWithTail } from '@claude-memory/core'
 import { loadSettings } from './settings.js'
 import { parseTranscript } from './transcript.js'
 import { DEFAULT_CONFIG, type Config, type MemoryRecord, type MemoryWriteHintEvent } from './types.js'
-import type { ExtractionReview, ExtractionReviewIssue } from '../../shared/types.js'
+import type {
+  ExtractionReview,
+  ExtractionReviewIssue
+} from '@claude-memory/core'
 
-export type { ExtractionReview, ExtractionReviewIssue } from '../../shared/types.js'
+export type {
+  ExtractionReview,
+  ExtractionReviewIssue
+} from '@claude-memory/core'
 
 const REVIEW_TOOL_NAME = 'emit_review'
 const REVIEW_MAX_TOKENS = 4000

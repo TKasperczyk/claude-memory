@@ -13,6 +13,7 @@ vi.mock('../src/lib/extract.js', async () => {
 })
 
 vi.mock('../src/lib/embed.js', () => ({
+  embed: vi.fn(),
   embedBatch: vi.fn()
 }))
 
@@ -20,30 +21,34 @@ vi.mock('../src/lib/lancedb.js', () => ({
   buildEmbeddingInput: vi.fn(() => ''),
   escapeFilterValue: vi.fn((value: string) => value.replace(/'/g, "''")),
   findSimilar: vi.fn(),
+  getRecord: vi.fn(),
   insertRecord: vi.fn(),
+  patchRecordsByIds: vi.fn(),
   updateRecord: vi.fn()
 }))
 
-vi.mock('../src/lib/maintenance/operations.js', () => ({
-  markDeprecated: vi.fn()
+vi.mock('../src/lib/anthropic.js', () => ({
+  CLAUDE_CODE_SYSTEM_PROMPT: 'Claude Code system prompt',
+  createAnthropicClient: vi.fn()
 }))
 
-vi.mock('../src/lib/write-reconciliation.js', () => ({
-  reconcileIncomingRecord: vi.fn()
+vi.mock('../src/lib/token-usage-events.js', () => ({
+  recordTokenUsageEventsAsync: vi.fn()
 }))
 
 import { handlePostSession, buildUpdates } from '../src/hooks/post-session.js'
+import { createAnthropicClient } from '../src/lib/anthropic.js'
 import { extractRecords } from '../src/lib/extract.js'
-import { findSimilar, insertRecord, updateRecord } from '../src/lib/lancedb.js'
-import { markDeprecated } from '../src/lib/maintenance/operations.js'
-import { reconcileIncomingRecord } from '../src/lib/write-reconciliation.js'
+import { findSimilar, getRecord, insertRecord, patchRecordsByIds, updateRecord } from '../src/lib/lancedb.js'
 
 const mockedExtract = vi.mocked(extractRecords)
 const mockedFindSimilar = vi.mocked(findSimilar)
+const mockedGetRecord = vi.mocked(getRecord)
 const mockedInsert = vi.mocked(insertRecord)
+const mockedPatch = vi.mocked(patchRecordsByIds)
 const mockedUpdate = vi.mocked(updateRecord)
-const mockedDeprecate = vi.mocked(markDeprecated)
-const mockedReconcile = vi.mocked(reconcileIncomingRecord)
+const mockedCreateAnthropicClient = vi.mocked(createAnthropicClient)
+const mockedMessagesCreate = vi.fn()
 
 function makeVec(axis: number): number[] {
   const v = new Array<number>(EMBEDDING_DIM).fill(0)
@@ -58,19 +63,44 @@ function makeTranscript(): string {
   ])
 }
 
+function makeReconcileToolResponse(
+  input: {
+    action: 'ADD' | 'NOOP' | 'UPDATE' | 'SUPERSEDE'
+    targetIndex?: number
+    reason: string
+    mergedUpdates?: Record<string, unknown>
+  },
+  usage: { input_tokens: number; output_tokens: number } = { input_tokens: 0, output_tokens: 0 }
+) {
+  return {
+    content: [{
+      type: 'tool_use',
+      id: 'toolu_reconcile',
+      name: 'emit_reconciliation_decision',
+      input
+    }],
+    usage
+  }
+}
+
 describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mockedInsert.mockResolvedValue(undefined)
+    mockedGetRecord.mockImplementation(async (id: string) => createMockDiscoveryRecord({ id }))
     mockedUpdate.mockResolvedValue(true)
-    mockedDeprecate.mockResolvedValue(true)
+    mockedPatch.mockResolvedValue(1)
+    mockedMessagesCreate.mockReset()
+    mockedCreateAnthropicClient.mockResolvedValue({
+      messages: { create: mockedMessagesCreate, stream: vi.fn() }
+    } as any)
   })
 
   afterEach(() => {
     cleanupTempFiles()
   })
 
-  it('handles ADD, NOOP, UPDATE, and SUPERSEDE verdicts from reconcileIncomingRecord', async () => {
+  it('handles ADD, NOOP, UPDATE, and SUPERSEDE verdicts from write reconciliation transport', async () => {
     const incomingNoop = createMockDiscoveryRecord({
       id: 'inc-noop',
       what: 'Proxy listens on HTTPS 8443',
@@ -150,34 +180,27 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
       .mockResolvedValueOnce([{ record: neighborOld, similarity: 0.81 }])
       .mockResolvedValueOnce([{ record: neighborDistinct, similarity: 0.73 }])
 
-    mockedReconcile
-      .mockResolvedValueOnce({
+    mockedMessagesCreate
+      .mockResolvedValueOnce(makeReconcileToolResponse({
         action: 'NOOP',
-        targetRecord: neighborNoop,
-        targetSimilarity: 0.78,
-        reason: 'already covered',
-        model: 'claude-sonnet-5-5'
-      })
-      .mockResolvedValueOnce({
+        targetIndex: 0,
+        reason: 'already covered'
+      }))
+      .mockResolvedValueOnce(makeReconcileToolResponse({
         action: 'UPDATE',
-        targetRecord: neighborUpdate,
-        targetSimilarity: 0.76,
+        targetIndex: 0,
         mergedUpdates: { what: 'LanceDB compaction merges fragments, prunes versions >24h, and rebuilds FTS index' },
-        reason: 'adds FTS rebuild detail',
-        model: 'claude-sonnet-5-5'
-      })
-      .mockResolvedValueOnce({
+        reason: 'adds FTS rebuild detail'
+      }))
+      .mockResolvedValueOnce(makeReconcileToolResponse({
         action: 'SUPERSEDE',
-        targetRecord: neighborOld,
-        targetSimilarity: 0.81,
-        reason: 'port changed from 3001 to 4001',
-        model: 'claude-sonnet-5-5'
-      })
-      .mockResolvedValueOnce({
+        targetIndex: 0,
+        reason: 'port changed from 3001 to 4001'
+      }))
+      .mockResolvedValueOnce(makeReconcileToolResponse({
         action: 'ADD',
-        reason: 'distinct locking mechanism',
-        model: 'claude-sonnet-5-5'
-      })
+        reason: 'distinct locking mechanism'
+      }))
 
     const res = await handlePostSession({
       hook_event_name: 'SessionEnd',
@@ -201,10 +224,10 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
       DEFAULT_CONFIG,
       expect.any(Object)
     )
-    expect(mockedDeprecate).toHaveBeenCalledWith(
-      'nbr-old',
-      DEFAULT_CONFIG,
-      expect.objectContaining({ supersedingRecordId: 'inc-supersede' })
+    expect(mockedPatch).toHaveBeenCalledWith(
+      ['nbr-old'],
+      expect.objectContaining({ deprecated: true, supersedingRecordId: 'inc-supersede' }),
+      DEFAULT_CONFIG
     )
   })
 
@@ -260,24 +283,24 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
     mockedFindSimilar
       .mockResolvedValueOnce([{ record: existingProc, similarity: 0.95 }])
       .mockResolvedValueOnce([{ record: existingCmd, similarity: 0.96 }])
-    mockedReconcile
-      .mockResolvedValueOnce({
-        action: 'UPDATE',
-        targetRecord: existingProc,
-        targetSimilarity: 0.95,
-        mergedUpdates: { steps: ['pnpm build', 'ssh new-host'] },
-        reason: 'host changed',
-        model: 'claude-sonnet-5-5',
-        tokenUsage: { inputTokens: 50, outputTokens: 15, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
-      })
-      .mockResolvedValueOnce({
-        action: 'SUPERSEDE',
-        targetRecord: existingCmd,
-        targetSimilarity: 0.96,
-        reason: 'command now fails without --confirm',
-        model: 'claude-sonnet-5-5',
-        tokenUsage: { inputTokens: 60, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
-      })
+    mockedMessagesCreate
+      .mockResolvedValueOnce(makeReconcileToolResponse(
+        {
+          action: 'UPDATE',
+          targetIndex: 0,
+          mergedUpdates: { steps: ['pnpm build', 'ssh new-host'] },
+          reason: 'host changed'
+        },
+        { input_tokens: 50, output_tokens: 15 }
+      ))
+      .mockResolvedValueOnce(makeReconcileToolResponse(
+        {
+          action: 'SUPERSEDE',
+          targetIndex: 0,
+          reason: 'command now fails without --confirm'
+        },
+        { input_tokens: 60, output_tokens: 10 }
+      ))
 
     const res = await handlePostSession({
       hook_event_name: 'SessionEnd',
@@ -288,8 +311,8 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
       reason: 'prompt_input_exit'
     }, DEFAULT_CONFIG)
 
-    // Both MUST invoke reconcileIncomingRecord instead of fast-pathing!
-    expect(mockedReconcile).toHaveBeenCalledTimes(2)
+    // Both MUST invoke reconciliation LLM instead of fast-pathing!
+    expect(mockedMessagesCreate).toHaveBeenCalledTimes(2)
     expect(res.updated).toBe(1)
     expect(res.inserted).toBe(1)
     expect(res.tokenUsage?.inputTokens).toBe(210)
@@ -325,13 +348,11 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
       tokenUsage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
     })
     mockedFindSimilar.mockResolvedValueOnce([{ record: neighbor, similarity: 0.88 }])
-    mockedReconcile.mockResolvedValueOnce({
+    mockedMessagesCreate.mockResolvedValueOnce(makeReconcileToolResponse({
       action: 'SUPERSEDE',
-      targetRecord: neighbor,
-      targetSimilarity: 0.88,
-      reason: 'obsolete port',
-      model: 'claude-sonnet-5-5'
-    })
+      targetIndex: 0,
+      reason: 'obsolete port'
+    }))
 
     await handlePostSession({
       hook_event_name: 'SessionEnd',
@@ -342,8 +363,8 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
       reason: 'prompt_input_exit'
     }, DEFAULT_CONFIG)
 
-    expect(mockedDeprecate).toHaveBeenCalledWith('old-explicit-id', DEFAULT_CONFIG, expect.anything())
-    expect(mockedDeprecate).toHaveBeenCalledWith('old-neighbor-id', DEFAULT_CONFIG, expect.anything())
+    expect(mockedPatch).toHaveBeenCalledWith(['old-explicit-id'], expect.objectContaining({ deprecated: true }), DEFAULT_CONFIG)
+    expect(mockedPatch).toHaveBeenCalledWith(['old-neighbor-id'], expect.objectContaining({ deprecated: true }), DEFAULT_CONFIG)
   })
 
   it('treats an UPDATE verdict with no substantive field changes as skipped instead of polluting updatedIds', async () => {
@@ -372,14 +393,11 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
       tokenUsage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
     })
     mockedFindSimilar.mockResolvedValueOnce([{ record: crossTypeNeighbor, similarity: 0.78 }])
-    mockedReconcile.mockResolvedValueOnce({
+    mockedMessagesCreate.mockResolvedValueOnce(makeReconcileToolResponse({
       action: 'UPDATE',
-      targetRecord: crossTypeNeighbor,
-      targetSimilarity: 0.78,
-      // No mergedUpdates (e.g. all invalid fields stripped) and cross-type -> baseUpdates is {}
-      reason: 'covered by warning',
-      model: 'claude-sonnet-5-5'
-    })
+      targetIndex: 0,
+      reason: 'covered by warning'
+    }))
 
     const res = await handlePostSession({
       hook_event_name: 'SessionEnd',

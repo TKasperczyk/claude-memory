@@ -1,0 +1,195 @@
+export interface PortableProject {
+  scope: 'environment' | 'project'
+  project: string
+  cwd?: string
+}
+
+const POSIX_CATCH_ALL_EXACT = new Set(['/', '/root', '/home', '/Users', '~'])
+
+/**
+ * Pure string path normalization (POSIX + Windows drive paths + `~` home-relative),
+ * resolving `.` and `..` segments without touching the host filesystem or `os`.
+ */
+function cleanPath(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+
+  const slashNormalized = trimmed.replace(/\\/g, '/').replace(/\/+/g, '/')
+
+  let prefix = ''
+  let rest = slashNormalized
+
+  const winDriveMatch = slashNormalized.match(/^([A-Za-z]:)(?:\/(.*))?$/)
+  if (winDriveMatch) {
+    prefix = `${winDriveMatch[1]}/`
+    rest = winDriveMatch[2] ?? ''
+  } else if (slashNormalized.startsWith('/')) {
+    prefix = '/'
+    rest = slashNormalized.slice(1)
+  } else if (slashNormalized === '~' || slashNormalized.startsWith('~/')) {
+    prefix = '~'
+    rest = slashNormalized === '~' ? '' : slashNormalized.slice(2)
+  }
+
+  const parts = rest.split('/')
+  const stack: string[] = []
+  for (const part of parts) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+        stack.pop()
+      } else if (!prefix) {
+        stack.push('..')
+      }
+      continue
+    }
+    stack.push(part)
+  }
+
+  if (prefix === '~') {
+    return stack.length === 0 ? '~' : `~/${stack.join('/')}`
+  }
+  if (prefix) {
+    return stack.length === 0 ? prefix : `${prefix}${stack.join('/')}`
+  }
+  return stack.join('/')
+}
+
+export function isCatchAllDirectory(dirPath: string): boolean {
+  if (typeof dirPath !== 'string') return true
+  const trimmed = dirPath.trim()
+  if (!trimmed) return true
+  if (trimmed.startsWith('repo:') || trimmed.startsWith('git:')) return false
+
+  const cleaned = cleanPath(trimmed)
+  if (!cleaned) return true
+
+  if (POSIX_CATCH_ALL_EXACT.has(cleaned)) return true
+  if (cleaned === '~/Downloads' || cleaned === '~/Desktop') return true
+
+  // /home/<user>, /home/<user>/Downloads, /home/<user>/Desktop
+  if (/^\/home\/[^/]+(?:\/(?:Downloads|Desktop))?$/.test(cleaned)) return true
+
+  // /Users/<user>, /Users/<user>/Downloads, /Users/<user>/Desktop
+  if (/^\/Users\/[^/]+(?:\/(?:Downloads|Desktop))?$/.test(cleaned)) return true
+
+  // Temp directories
+  if (/^\/(?:private\/)?(?:var\/)?tmp(?:\/.*)?$/.test(cleaned)) return true
+
+  // Windows catch-all directories (case-insensitive)
+  if (/^[a-z]:\/$/i.test(cleaned)) return true
+  if (/^[a-z]:\/users\/[^/]+(?:\/(?:downloads|desktop))?$/i.test(cleaned)) return true
+  if (/^[a-z]:\/(?:windows\/)?temp(?:\/.*)?$/i.test(cleaned)) return true
+
+  return false
+}
+
+const PROTOCOL_REMOTE_RE =
+  /\b(?:ssh|git):\/\/(?:[^@\s/]+@)?([a-zA-Z0-9.-]+)(?::\d+)?\/([a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+?)(?:\.git)?(?=$|[\s"'<>),;])/i
+const HTTPS_DOT_GIT_REMOTE_RE =
+  /\bhttps?:\/\/(?:[^@\s/]+@)?([a-zA-Z0-9.-]+)\/([a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+?)\.git(?=$|[\s"'<>),;])/i
+const SCP_REMOTE_RE =
+  /(?<![/:])\bgit@([a-zA-Z0-9.-]+):([a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+?)(?:\.git)?(?=$|[\s"'<>),;])/i
+const EXPLICIT_REMOTE_LINE_RE =
+  /(?:^|[\r\n])\s*(?:origin|upstream|remote(?:\.[a-zA-Z0-9._-]+)?\.url|git[ _-]?remote|repository)\s*(?:[:=]|\s)\s*https?:\/\/(?:[^@\s/]+@)?([a-zA-Z0-9.-]+)\/([a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+?)(?:\.git)?(?=$|[\s"'<>),;])/i
+
+function formatGitSlug(host: string, rawPath: string): string | null {
+  const normalizedHost = host.trim().toLowerCase()
+  const cleanedPath = rawPath.trim().replace(/\/+$/, '').replace(/\.git$/i, '')
+  if (!normalizedHost || !cleanedPath || !cleanedPath.includes('/')) return null
+  return `git:${normalizedHost}/${cleanedPath}`
+}
+
+export function extractGitRemoteSlug(text: string): string | null {
+  if (typeof text !== 'string' || !text.trim()) return null
+
+  for (const re of [
+    PROTOCOL_REMOTE_RE,
+    HTTPS_DOT_GIT_REMOTE_RE,
+    SCP_REMOTE_RE,
+    EXPLICIT_REMOTE_LINE_RE
+  ]) {
+    const match = re.exec(text)
+    if (match?.[1] && match[2]) {
+      const slug = formatGitSlug(match[1], match[2])
+      if (slug) return slug
+    }
+  }
+
+  return null
+}
+
+export function normalizePortableProject(
+  dirPath?: string | null,
+  hints?: { text?: string }
+): PortableProject {
+  if (typeof dirPath === 'string') {
+    const rawTrimmed = dirPath.trim()
+    if (rawTrimmed.startsWith('repo:') || rawTrimmed.startsWith('git:')) {
+      return {
+        scope: 'project',
+        project: rawTrimmed
+      }
+    }
+  }
+
+  const cleaned = typeof dirPath === 'string' ? cleanPath(dirPath) : ''
+  if (!cleaned || isCatchAllDirectory(cleaned)) {
+    return {
+      scope: 'environment',
+      project: '',
+      ...(cleaned ? { cwd: cleaned } : {})
+    }
+  }
+
+  const remoteSlug = hints?.text ? extractGitRemoteSlug(hints.text) : null
+  if (remoteSlug) {
+    return {
+      scope: 'project',
+      project: remoteSlug,
+      cwd: cleaned
+    }
+  }
+
+  const segments = cleaned.split('/').filter(Boolean)
+  const basename = segments[segments.length - 1]
+  if (!basename) {
+    return {
+      scope: 'environment',
+      project: '',
+      cwd: cleaned
+    }
+  }
+
+  return {
+    scope: 'project',
+    project: `repo:${basename}`,
+    cwd: cleaned
+  }
+}
+
+export function formatPortableProjectLabel(project: string): string {
+  if (typeof project !== 'string') return ''
+  const trimmed = project.trim()
+  if (!trimmed) return ''
+
+  if (trimmed.startsWith('repo:')) {
+    return trimmed.slice(5)
+  }
+
+  if (trimmed.startsWith('git:')) {
+    const parts = trimmed.slice(4).split('/').filter(Boolean)
+    if (parts.length >= 2) {
+      return parts.slice(1).join('/')
+    }
+    return parts[0] ?? ''
+  }
+
+  if (isCatchAllDirectory(trimmed)) {
+    return ''
+  }
+
+  const cleaned = cleanPath(trimmed)
+  const segments = cleaned.split('/').filter(Boolean)
+  return segments[segments.length - 1] ?? ''
+}

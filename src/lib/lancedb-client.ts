@@ -2,7 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { homedir } from 'os'
 import { connect, Index, type Connection, type Table } from '@lancedb/lancedb'
-import { DEFAULT_CONFIG, type Config } from './types.js'
+import { DEFAULT_CONFIG, EMBEDDING_DIM, type Config } from './types.js'
 import { buildTableSchema, ensureSchemaFields } from './lancedb-schema.js'
 import { CLAUDE_MEMORY_ROOT } from './paths.js'
 
@@ -104,7 +104,7 @@ async function createInitializedClient(config: Config): Promise<LanceContext> {
 
   const existing = await conn.tableNames()
   if (!existing.includes(tableName)) {
-    const schema = buildTableSchema()
+    const schema = buildTableSchema(config.embeddings.dimensions ?? EMBEDDING_DIM)
     await conn.createEmptyTable(tableName, schema, { mode: 'create', existOk: true })
     console.error('[claude-memory] Created LanceDB table:', tableName)
   }

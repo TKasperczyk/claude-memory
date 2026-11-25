@@ -5,7 +5,10 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { type RetrievalSettings } from '@/lib/api'
-import { RETRIEVAL_FIELDS, type SettingsGroupMeta } from '../../../src/lib/settings-schema.js'
+import {
+  RETRIEVAL_FIELDS,
+  type SettingsGroupMeta
+} from '@claude-memory/core'
 import { cn } from '../lib/utils'
 
 export type SettingsField<K extends string = string> = {

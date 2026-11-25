@@ -23,7 +23,11 @@ import { retrieveContext, cosineSimilarity, computeUnifiedScore } from '../src/l
 import { buildMemoryStats } from '../src/lib/memory-stats.js'
 import { loadSettings, resolveMaintenanceSettings } from '../src/lib/settings.js'
 import type { RetrievalSettings } from '../src/lib/settings.js'
-import { RETRIEVAL_FIELDS, MAINTENANCE_FIELDS, MODEL_FIELDS } from '../src/lib/settings-schema.js'
+import {
+  RETRIEVAL_FIELDS,
+  MAINTENANCE_FIELDS,
+  MODEL_FIELDS
+} from '@claude-memory/core'
 import {
   runStaleCheck,
   runStaleUnusedDeprecation,
@@ -35,17 +39,24 @@ import {
   type MaintenanceRunResult
 } from '../src/lib/maintenance/runners/index.js'
 import { embed } from '../src/lib/embed.js'
-import { getRecordFieldView } from '../src/lib/record-fields.js'
-import { getRecordSummary } from '../src/lib/record-summary.js'
-import { stripRecordEmbedding } from '../src/lib/shared.js'
+import { getRecordFieldView } from '@claude-memory/core'
+import { getRecordSummary } from '@claude-memory/core'
+import { stripRecordEmbedding } from '@claude-memory/core'
 import { dedupeInjectedMemories, listAllSessions, loadSessionTracking } from '../src/lib/session-tracking.js'
 import { listInProgressExtractions } from '../src/lib/extraction-log.js'
 import { paginateExtractionRuns, loadExtractionRunDetail } from '../src/lib/extraction-query.js'
-import { formatExtractionFailureSummary, getRunStatus } from '../src/lib/extraction-status.js'
+import {
+  formatExtractionFailureSummary,
+  getRunStatus
+} from '@claude-memory/core'
 import { getInjectionReview, saveInjectionReview, getReview, saveReview } from '../src/lib/review-storage.js'
 import { reviewInjection, reviewInjectionStreaming } from '../src/lib/injection-review.js'
 import { reviewExtraction, reviewExtractionStreaming } from '../src/lib/extraction-review.js'
-import type { ExtractionRecordSummary, ExtractionReview, InjectionReview } from '../shared/types.js'
+import type {
+  ExtractionRecordSummary,
+  ExtractionReview,
+  InjectionReview
+} from '@claude-memory/core'
 
 // ---------------------------------------------------------------------------
 // ANSI color codes (same pattern as gemini-audit.ts)

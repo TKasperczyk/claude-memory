@@ -2,7 +2,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { listAllSessions, removeSessionTracking } from './session-tracking.js'
-import { sanitizeSessionId } from './shared.js'
+import { sanitizeSessionId } from '@claude-memory/core'
 import { LOCKS_DIR } from './paths.js'
 import type { Config, ExtractionHookInput, InjectionSessionRecord } from './types.js'
 

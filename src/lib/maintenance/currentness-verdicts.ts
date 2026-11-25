@@ -1,18 +1,21 @@
 import { createHash } from 'crypto'
+import {
+  CURRENTNESS_VERIFIER_POLICY_VERSION,
+  buildCurrentnessDurableContentHash as buildDurableHashCore,
+  buildCurrentnessVerdictKey as buildVerdictKeyCore,
+  buildCurrentnessVerdictKeyFromMemberIds,
+  coerceCurrentnessNoChangeVerdict,
+  isValidCurrentnessNoChangeVerdict,
+  normalizeVerdictMemberIds,
+  type CurrentnessNoChangeVerdict,
+  type DiscoveryRecord
+} from '@claude-memory/core'
 import { JsonStore } from '../file-store.js'
-import { asInteger, asStringArray, asTrimmedString, isPlainObject } from '../parsing.js'
-import type { DiscoveryRecord } from '../types.js'
-import { buildGeneralizationInput } from './prompts.js'
 
-export interface CurrentnessNoChangeVerdict {
-  memberIds: string[]
-  durableContentHash: string
-  checkedAt: number
-  model: string
-  policyVersion: string
+export {
+  CURRENTNESS_VERIFIER_POLICY_VERSION,
+  type CurrentnessNoChangeVerdict
 }
-
-export const CURRENTNESS_VERIFIER_POLICY_VERSION = 'currentness-verifier-v1'
 
 type VerdictStoreOptions = {
   collection?: string
@@ -22,39 +25,27 @@ type VerdictStoreOptions = {
   deleteInvalid?: boolean
 }
 
+function sha256(input: string): string {
+  return createHash('sha256').update(input).digest('hex')
+}
+
 function getVerdictStore(baseDir?: string): JsonStore {
   return new JsonStore('currentness-verdicts', baseDir ? { baseDir } : {})
 }
 
-function normalizeMemberIds(records: DiscoveryRecord[]): string[] {
-  return [...new Set(records.map(record => record.id).filter(Boolean))].sort()
-}
-
 export function buildCurrentnessVerdictKey(records: DiscoveryRecord[]): string {
-  return buildVerdictKeyFromMemberIds(normalizeMemberIds(records))
-}
-
-function buildVerdictKeyFromMemberIds(memberIds: string[]): string {
-  const payload = [CURRENTNESS_VERIFIER_POLICY_VERSION, ...memberIds].join('|')
-  return createHash('sha256').update(payload).digest('hex')
+  return buildVerdictKeyCore(records, sha256)
 }
 
 export function buildCurrentnessDurableContentHash(records: DiscoveryRecord[]): string {
-  const durableRecords = [...records]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map(record => ({
-      id: record.id,
-      timestamp: record.timestamp ?? 0,
-      record: buildGeneralizationInput(record)
-    }))
-  return createHash('sha256').update(stableSerialize(durableRecords)).digest('hex')
+  return buildDurableHashCore(records, sha256)
 }
 
 export function loadCurrentnessNoChangeVerdict(
   records: DiscoveryRecord[],
   options: VerdictStoreOptions
 ): CurrentnessNoChangeVerdict | null {
-  const memberIds = normalizeMemberIds(records)
+  const memberIds = normalizeVerdictMemberIds(records)
   if (memberIds.length < 2) return null
 
   const key = buildCurrentnessVerdictKey(records)
@@ -65,17 +56,10 @@ export function loadCurrentnessNoChangeVerdict(
     coerce: coerceCurrentnessNoChangeVerdict,
     fallback: null
   })
-  const invalid = (): null => {
+  if (!isValidCurrentnessNoChangeVerdict(verdict, records, options.backoffDays, options.now ?? Date.now(), sha256)) {
     if (options.deleteInvalid) deleteVerdict(store, key, options.collection)
     return null
   }
-  if (!verdict) return invalid()
-  if (verdict.policyVersion !== CURRENTNESS_VERIFIER_POLICY_VERSION) return invalid()
-  if (!sameStrings(verdict.memberIds, memberIds)) return invalid()
-  if (verdict.durableContentHash !== buildCurrentnessDurableContentHash(records)) return invalid()
-
-  const backoffMs = Math.max(1, options.backoffDays) * 24 * 60 * 60 * 1000
-  if (verdict.checkedAt + backoffMs <= (options.now ?? Date.now())) return invalid()
   return verdict
 }
 
@@ -84,7 +68,7 @@ export function saveCurrentnessNoChangeVerdict(
   model: string,
   options: Omit<VerdictStoreOptions, 'backoffDays' | 'deleteInvalid'>
 ): CurrentnessNoChangeVerdict | null {
-  const memberIds = normalizeMemberIds(records)
+  const memberIds = normalizeVerdictMemberIds(records)
   const normalizedModel = model.trim()
   if (memberIds.length < 2 || !normalizedModel) return null
 
@@ -125,7 +109,7 @@ export function cleanupCurrentnessNoChangeVerdicts(
       fallback: null
     })
     const validKey = verdict
-      ? buildVerdictKeyFromMemberIds(verdict.memberIds) === key
+      ? buildCurrentnessVerdictKeyFromMemberIds(verdict.memberIds, sha256) === key
       : false
     const shouldDelete = !verdict
       || verdict.policyVersion !== CURRENTNESS_VERIFIER_POLICY_VERSION
@@ -135,41 +119,6 @@ export function cleanupCurrentnessNoChangeVerdicts(
   }
 
   return deleted
-}
-
-function coerceCurrentnessNoChangeVerdict(value: unknown): CurrentnessNoChangeVerdict | null {
-  if (!isPlainObject(value)) return null
-  const memberIds = asStringArray(value.memberIds, { trim: true, filterEmpty: true, unique: true }).sort()
-  const durableContentHash = asTrimmedString(value.durableContentHash)
-  const checkedAt = asInteger(value.checkedAt)
-  const model = asTrimmedString(value.model)
-  const policyVersion = asTrimmedString(value.policyVersion)
-  if (memberIds.length < 2 || !durableContentHash || checkedAt === null || !model || !policyVersion) {
-    return null
-  }
-  return { memberIds, durableContentHash, checkedAt, model, policyVersion }
-}
-
-function sameStrings(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((value, index) => value === b[index])
-}
-
-function stableSerialize(value: unknown): string {
-  return JSON.stringify(canonicalize(value)) ?? 'null'
-}
-
-function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(entry => canonicalize(entry))
-  }
-  if (!isPlainObject(value)) return value
-
-  const normalized: Record<string, unknown> = {}
-  for (const key of Object.keys(value).sort()) {
-    const entry = value[key]
-    if (entry !== undefined) normalized[key] = canonicalize(entry)
-  }
-  return normalized
 }
 
 function deleteVerdict(store: JsonStore, key: string, collection?: string): boolean {

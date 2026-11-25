@@ -1,0 +1,655 @@
+import { createHash } from 'crypto'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  buildCacheControl,
+  extractRecordsCore,
+  formatTranscript,
+  ingestExtractedRecords,
+  mergeRecords,
+  normalizePortableProject,
+  normalizeRecord,
+  rateInjectedMemoriesCore,
+  reconcileIncomingRecordCore,
+  sanitizeRecordUpdates,
+  sha256Hex,
+  truncateSnippet,
+  truncateText,
+  truncateTextWithMarker,
+  truncateWithTail,
+  type CommandRecord,
+  type DiscoveryRecord,
+  type EmbeddingClient,
+  type LlmTransport,
+  type MemoryRecord,
+  type MemoryStore,
+  type ProcedureRecord
+} from '../src/index.js'
+
+describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest', () => {
+  it('computes pure-TS SHA-256 identically to Node crypto across ASCII, UTF-8, and multi-block strings', () => {
+    const samples = [
+      '',
+      'abc',
+      'Zażółć gęślą jaźń 🚀',
+      'x'.repeat(137)
+    ]
+    for (const sample of samples) {
+      const expected = createHash('sha256').update(sample, 'utf8').digest('hex')
+      expect(sha256Hex(sample)).toBe(expected)
+    }
+  })
+
+  it('builds cache control blocks with optional env-injected ttl override', () => {
+    expect(buildCacheControl('1h')).toEqual({ type: 'ephemeral', ttl: '1h' })
+    expect(buildCacheControl('5m')).toEqual({ type: 'ephemeral' })
+    expect(buildCacheControl('1h', '5m')).toEqual({ type: 'ephemeral' })
+    expect(buildCacheControl('5m', '1h')).toEqual({ type: 'ephemeral', ttl: '1h' })
+    expect(buildCacheControl('5m', 'invalid')).toEqual({ type: 'ephemeral' })
+  })
+
+  it('sanitizes record updates with optional canonicalizePath and rejects protected/invalid fields', () => {
+    const existing: MemoryRecord = {
+      id: 'c1',
+      type: 'command',
+      command: 'pnpm test',
+      outcome: 'success',
+      project: '/repo',
+      scope: 'project',
+      context: { project: '/repo' }
+    }
+
+    const result = sanitizeRecordUpdates(
+      existing,
+      {
+        resolution: 'passes cleanly',
+        context: { project: '/repo/sub/../app', cwd: '/repo/sub/../app' },
+        deprecated: false,
+        id: 'attempted-override',
+        what: 'wrong-type-field'
+      },
+      { allowDeprecated: true, canonicalizePath: p => p.replace('/sub/../', '/') }
+    )
+
+    expect(result.rejectedFields).toEqual(['id', 'what'])
+    expect(result.updates).toEqual({
+      resolution: 'passes cleanly',
+      context: { project: '/repo/app', cwd: '/repo/app' },
+      deprecated: false
+    })
+
+    const withoutCanonicalizer = sanitizeRecordUpdates(existing, {
+      context: { project: 'relative/path', cwd: '/abs/path' }
+    })
+    expect(withoutCanonicalizer.updates).toEqual({
+      context: { project: 'relative/path', cwd: '/abs/path' }
+    })
+
+    // Empty context {} is rejected so it never wipes existing context or orphans project records
+    expect(sanitizeRecordUpdates(existing, { context: {} })).toEqual({
+      updates: {},
+      rejectedFields: ['context']
+    })
+
+    // Clearing project is rejected when effective scope is 'project'
+    expect(sanitizeRecordUpdates(existing, { clearProject: true })).toEqual({
+      updates: {},
+      rejectedFields: ['clearProject']
+    })
+    expect(sanitizeRecordUpdates(existing, { project: '' })).toEqual({
+      updates: {},
+      rejectedFields: ['project']
+    })
+    expect(sanitizeRecordUpdates(existing, { context: { project: '   ', cwd: '/work' } })).toEqual({
+      updates: {},
+      rejectedFields: ['context']
+    })
+    expect(sanitizeRecordUpdates(existing, { context: { project: null } })).toEqual({
+      updates: {},
+      rejectedFields: ['context']
+    })
+
+    // Explicit project-clear signals succeed when effective scope is 'global' or 'environment'
+    expect(sanitizeRecordUpdates(existing, { scope: 'global', clearProject: true })).toEqual({
+      updates: { scope: 'global', project: '' },
+      rejectedFields: []
+    })
+    expect(sanitizeRecordUpdates(existing, { scope: 'environment', project: '' })).toEqual({
+      updates: { scope: 'environment', project: '' },
+      rejectedFields: []
+    })
+    expect(sanitizeRecordUpdates(existing, { scope: 'global', project: null })).toEqual({
+      updates: { scope: 'global', project: '' },
+      rejectedFields: []
+    })
+    expect(sanitizeRecordUpdates(existing, { scope: 'global', context: { project: '   ', cwd: '/work' } })).toEqual({
+      updates: { scope: 'global', context: { project: '', cwd: '/work' } },
+      rejectedFields: []
+    })
+    expect(sanitizeRecordUpdates(existing, { scope: 'global', context: { project: null } })).toEqual({
+      updates: { scope: 'global', context: { project: '' } },
+      rejectedFields: []
+    })
+
+    // Unknown-only keys or invalid non-string context values still reject
+    expect(sanitizeRecordUpdates(existing, { context: { unknown: 'x' } })).toEqual({
+      updates: {},
+      rejectedFields: ['context']
+    })
+    expect(sanitizeRecordUpdates(existing, { context: { project: 123 } })).toEqual({
+      updates: {},
+      rejectedFields: ['context']
+    })
+    expect(sanitizeRecordUpdates(existing, { context: 'not-an-object' })).toEqual({
+      updates: {},
+      rejectedFields: ['context']
+    })
+  })
+
+  it('applies normalizeProject to every non-empty project/context.project value and rejects empty project on scope: project', () => {
+    const normalizeProject = (raw: string) => normalizePortableProject(raw).project
+    const cmdRecord: CommandRecord = {
+      id: 'c-norm-1',
+      type: 'command',
+      command: 'pnpm test',
+      exitCode: 0,
+      outcome: 'success',
+      project: 'repo:old',
+      scope: 'project',
+      context: { project: 'repo:old', cwd: '/home/me/old', intent: 'run tests' }
+    }
+
+    // Both absolute paths and bare names normalize to portable repo:<name> for top-level project and context.project
+    expect(
+      sanitizeRecordUpdates(cmdRecord, { project: '/home/me/app' }, { normalizeProject })
+    ).toEqual({
+      updates: { project: 'repo:app' },
+      rejectedFields: []
+    })
+    expect(
+      sanitizeRecordUpdates(cmdRecord, { project: 'app' }, { normalizeProject })
+    ).toEqual({
+      updates: { project: 'repo:app' },
+      rejectedFields: []
+    })
+    expect(
+      sanitizeRecordUpdates(
+        cmdRecord,
+        { context: { project: '/home/me/app', cwd: '/home/me/app' } },
+        { normalizeProject }
+      )
+    ).toEqual({
+      updates: { context: { project: 'repo:app', cwd: '/home/me/app' } },
+      rejectedFields: []
+    })
+    expect(
+      sanitizeRecordUpdates(
+        cmdRecord,
+        { context: { project: 'app', intent: 'run tests' } },
+        { normalizeProject }
+      )
+    ).toEqual({
+      updates: { context: { project: 'repo:app', intent: 'run tests' } },
+      rejectedFields: []
+    })
+
+    // Catch-all paths normalize to '' and are rejected on scope:'project'
+    expect(
+      sanitizeRecordUpdates(cmdRecord, { project: '/home/me' }, { normalizeProject })
+    ).toEqual({
+      updates: {},
+      rejectedFields: ['project']
+    })
+    expect(
+      sanitizeRecordUpdates(cmdRecord, { context: { project: '/home/me' } }, { normalizeProject })
+    ).toEqual({
+      updates: {},
+      rejectedFields: ['context']
+    })
+
+    // Switching a project-less global/environment record to scope:'project' without a valid project is rejected
+    const globalRecord: DiscoveryRecord = {
+      id: 'd-global-1',
+      type: 'discovery',
+      what: 'Global note',
+      where: 'docs',
+      evidence: 'verified',
+      confidence: 'verified',
+      scope: 'global',
+      project: ''
+    }
+    expect(
+      sanitizeRecordUpdates(globalRecord, { scope: 'project' }, { normalizeProject })
+    ).toEqual({
+      updates: {},
+      rejectedFields: ['scope']
+    })
+    expect(
+      sanitizeRecordUpdates(globalRecord, { scope: 'project', project: '/home/me' }, { normalizeProject })
+    ).toEqual({
+      updates: {},
+      rejectedFields: ['project', 'scope']
+    })
+    expect(
+      sanitizeRecordUpdates(globalRecord, { scope: 'project', project: 'app' }, { normalizeProject })
+    ).toEqual({
+      updates: { scope: 'project', project: 'repo:app' },
+      rejectedFields: []
+    })
+  })
+
+  it('merges context updates, protects project records from empty context wipes, and clears project only on shared scopes', () => {
+    const cmd: CommandRecord = {
+      id: 'cmd-merge-1',
+      type: 'command',
+      command: 'bun run build',
+      exitCode: 0,
+      outcome: 'success',
+      scope: 'project',
+      project: 'repo:alpha',
+      context: { project: 'repo:alpha', cwd: '/work/alpha', intent: 'build app' },
+      timestamp: 1000
+    }
+    const proc: ProcedureRecord = {
+      id: 'proc-merge-1',
+      type: 'procedure',
+      name: 'restart service',
+      steps: ['systemctl restart app'],
+      scope: 'project',
+      project: 'repo:alpha',
+      context: { project: 'repo:alpha' },
+      timestamp: 1000
+    }
+
+    // 1. Partial context update keeps existing cwd & project
+    const partialCmd = normalizeRecord(mergeRecords(cmd, { context: { intent: 'new intent' } as CommandRecord['context'] }), 2000)
+    expect(partialCmd.project).toBe('repo:alpha')
+    expect((partialCmd as CommandRecord).context).toEqual({
+      project: 'repo:alpha',
+      cwd: '/work/alpha',
+      intent: 'new intent'
+    })
+
+    // 2. Project-scoped record refuses project wipe via context: { project: '' } or project: ''
+    const protectedCmdProj = normalizeRecord(
+      mergeRecords(cmd, { scope: 'project', context: { project: '', cwd: '/work/alpha', intent: 'build app' } }),
+      2000
+    )
+    expect(protectedCmdProj.project).toBe('repo:alpha')
+    expect((protectedCmdProj as CommandRecord).context).toEqual({
+      project: 'repo:alpha',
+      cwd: '/work/alpha',
+      intent: 'build app'
+    })
+    const protectedTopLevel = normalizeRecord(mergeRecords(cmd, { project: '' }), 2000)
+    expect(protectedTopLevel.project).toBe('repo:alpha')
+    expect((protectedTopLevel as CommandRecord).context.project).toBe('repo:alpha')
+
+    // 3. Explicit context: {} NEVER wipes existing context or project (on any scope)
+    const preservedProc = normalizeRecord(mergeRecords(proc, { context: {} }), 2000)
+    expect(preservedProc.project).toBe('repo:alpha')
+    expect((preservedProc as ProcedureRecord).context).toEqual({ project: 'repo:alpha' })
+    const preservedGlobalCmd = normalizeRecord(mergeRecords(cmd, { scope: 'global', context: {} as CommandRecord['context'] }), 2000)
+    expect(preservedGlobalCmd.project).toBe('repo:alpha')
+    expect((preservedGlobalCmd as CommandRecord).context).toEqual({
+      project: 'repo:alpha',
+      cwd: '/work/alpha',
+      intent: 'build app'
+    })
+
+    // 4. Explicit project: '' or context: { project: '' } on scope='global' clears project while keeping cwd/intent
+    const clearedGlobalCmd = normalizeRecord(
+      mergeRecords(cmd, { scope: 'global', project: '' }),
+      2000
+    )
+    expect(clearedGlobalCmd.project).toBe('')
+    expect((clearedGlobalCmd as CommandRecord).context).toEqual({
+      project: '',
+      cwd: '/work/alpha',
+      intent: 'build app'
+    })
+    const clearedGlobalProc = normalizeRecord(
+      mergeRecords(proc, { scope: 'global', project: '' }),
+      2000
+    )
+    expect(clearedGlobalProc.project).toBe('')
+    expect((clearedGlobalProc as ProcedureRecord).context).toEqual({})
+
+    // 5. Changing context.project syncs top-level merged.project
+    const movedProc = normalizeRecord(mergeRecords(proc, { context: { project: 'repo:beta' } }), 2000)
+    expect(movedProc.project).toBe('repo:beta')
+    expect((movedProc as ProcedureRecord).context).toEqual({ project: 'repo:beta' })
+
+    // 6. scope: 'environment' clears project and context.project
+    const envCmd = normalizeRecord(mergeRecords(cmd, { scope: 'environment' }), 2000)
+    expect(envCmd.project).toBe('')
+    expect((envCmd as CommandRecord).context).toEqual({
+      project: '',
+      cwd: '/work/alpha',
+      intent: 'build app'
+    })
+    const envProc = normalizeRecord(mergeRecords(proc, { scope: 'environment' }), 2000)
+    expect(envProc.project).toBe('')
+    expect((envProc as ProcedureRecord).context).toEqual({})
+
+    // 7. CRITICAL: scope: 'global' alone preserves existing.project (test/lancedb.test.ts:369-375 contract)
+    const globalOnlyCmd = normalizeRecord(mergeRecords(cmd, { deprecated: true, scope: 'global' }), 2000)
+    expect(globalOnlyCmd.project).toBe('repo:alpha')
+    expect((globalOnlyCmd as CommandRecord).context.project).toBe('repo:alpha')
+  })
+
+  it('extracts records & merged usefulness via extractRecordsCore and standalone rateInjectedMemoriesCore', async () => {
+    const llm: LlmTransport = {
+      complete: async req => {
+        if (req.tools?.[0]?.name === 'emit_records') {
+          return {
+            toolUse: {
+              name: 'emit_records',
+              input: {
+                records: [
+                  {
+                    type: 'discovery',
+                    what: 'pnpm install --offline links workspace packages without network',
+                    where: 'pnpm-workspace.yaml',
+                    evidence: 'Observed Exit 0 with Scope: all 3 workspace projects',
+                    confidence: 'verified',
+                    scope: 'project',
+                    project: '/catch-all',
+                    sourceExcerpt: 'used pnpm install --offline'
+                  }
+                ],
+                helpfulMemoryIds: ['mem-1', 'not-injected']
+              }
+            },
+            usage: { inputTokens: 120, outputTokens: 45, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          toolUse: { name: 'emit_usefulness', input: { helpfulIds: ['mem-1'] } },
+          usage: { inputTokens: 50, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const transcript = {
+      sessionId: 's-extract',
+      messages: [
+        { role: 'user' as const, text: 'Link packages offline' },
+        { role: 'assistant' as const, text: 'Run pnpm install --offline' }
+      ],
+      events: [
+        { type: 'user' as const, text: 'Link packages offline' },
+        { type: 'assistant' as const, text: 'Run pnpm install --offline' }
+      ],
+      parseErrors: 0
+    }
+
+    let idSeq = 0
+    const extracted = await extractRecordsCore(
+      transcript,
+      {
+        sessionId: 's-extract',
+        cwd: '/repo',
+        project: '/repo',
+        injectedMemories: [{ id: 'mem-1', snippet: 'Prior fact', injectedAt: 1000 }]
+      },
+      {
+        llm,
+        model: 'claude-sonnet-5-5',
+        maxTokens: 4000,
+        clock: { now: () => 5000 },
+        ids: { nextId: () => `id-${++idSeq}` },
+        isCatchAllProject: p => p === '/catch-all'
+      }
+    )
+
+    expect(extracted.records).toHaveLength(1)
+    expect(extracted.records[0].id).toBe('id-1')
+    expect(extracted.records[0].scope).toBe('environment')
+    expect(extracted.records[0].project).toBe('')
+    expect(extracted.helpfulMemoryIds).toEqual(['mem-1'])
+    expect(extracted.usefulnessRated).toBe(true)
+
+    const rated = await rateInjectedMemoriesCore(
+      transcript,
+      [{ id: 'mem-1', snippet: 'Prior fact', injectedAt: 1000 }],
+      { llm, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+    )
+    expect(rated.helpfulIds).toEqual(['mem-1'])
+  })
+
+  it('reconciles and ingests records through MemoryStore and EmbeddingClient', async () => {
+    const existing: DiscoveryRecord = {
+      id: 'existing-1',
+      type: 'discovery',
+      what: 'Dashboard API listens on port 3001',
+      confidence: 'verified',
+      project: '/repo',
+      scope: 'project',
+      embedding: [1, 0]
+    }
+    const incoming: DiscoveryRecord = {
+      id: 'incoming-1',
+      type: 'discovery',
+      what: 'Dashboard API listens on port 3001 with Express',
+      confidence: 'verified',
+      project: '/repo',
+      scope: 'project'
+    }
+
+    const updatedCalls: Array<{ id: string; updates: Partial<MemoryRecord> }> = []
+    const store = {
+      findSimilarToRecord: async () => [{ record: existing, similarity: 0.85 }],
+      getById: async (id: string) => (id === existing.id ? existing : null),
+      insert: async () => {},
+      update: async (id: string, updates: Partial<MemoryRecord>) => {
+        updatedCalls.push({ id, updates })
+        return true
+      },
+      patchMany: async (ids: string[]) => ids.length
+    } as unknown as MemoryStore
+
+    const embedder: EmbeddingClient = {
+      dimensions: 2,
+      embed: async texts => texts.map(() => [0.95, 0.31])
+    }
+
+    const llm: LlmTransport = {
+      complete: async () => ({
+        toolUse: {
+          name: 'emit_reconciliation_decision',
+          input: {
+            action: 'UPDATE',
+            targetIndex: 0,
+            mergedUpdates: { what: 'Dashboard API listens on port 3001 via Express' },
+            reason: 'adds Express detail'
+          }
+        },
+        usage: { inputTokens: 80, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+      })
+    }
+
+    const decision = await reconcileIncomingRecordCore(
+      incoming,
+      [{ record: existing, similarity: 0.85 }],
+      { llm, model: 'claude-sonnet-5-5' }
+    )
+    expect(decision?.action).toBe('UPDATE')
+
+    const ingested = await ingestExtractedRecords(
+      {
+        records: [incoming],
+        settings: {
+          enableWriteReconciliation: true,
+          writeReconciliationThreshold: 0.7,
+          extractionDedupThreshold: 0.9
+        }
+      },
+      {
+        store,
+        embedder,
+        llm,
+        clock: { now: () => 9999 }
+      }
+    )
+
+    expect(ingested.updated).toBe(1)
+    expect(ingested.updatedIds).toEqual(['existing-1'])
+    expect(updatedCalls[0].updates).toMatchObject({
+      what: 'Dashboard API listens on port 3001 via Express',
+      lastUsed: 9999
+    })
+  })
+
+  it('shrinks prompt_too_long retries strictly below current transcript length for extractRecordsCore and rateInjectedMemoriesCore', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const promptTooLongErr = Object.assign(
+        new Error('400 {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}'),
+        { status: 400 }
+      )
+
+      const twoEventTranscript = {
+        sessionId: 's-ptl-two',
+        messages: [
+          { role: 'user' as const, text: 'Analyze large trace log: ' + 'trace_entry '.repeat(600) },
+          { role: 'assistant' as const, text: 'Root cause found: ' + 'stack_frame '.repeat(600) }
+        ],
+        events: [
+          { type: 'user' as const, text: 'Analyze large trace log: ' + 'trace_entry '.repeat(600) },
+          { type: 'assistant' as const, text: 'Root cause found: ' + 'stack_frame '.repeat(600) }
+        ],
+        parseErrors: 0
+      }
+
+      const extractUserPrompts: string[] = []
+      let extractAttempt = 0
+      const extractLlm: LlmTransport = {
+        complete: async req => {
+          extractUserPrompts.push(req.messages[0]?.content ?? '')
+          extractAttempt += 1
+          if (extractAttempt === 1) throw promptTooLongErr
+          return {
+            toolUse: {
+              name: 'emit_records',
+              input: {
+                records: [
+                  {
+                    type: 'discovery',
+                    what: 'Truncated transcript retry succeeds for extractRecordsCore',
+                    where: 'packages/core/src/extract.ts',
+                    evidence: 'Retry reduced transcript below 14K',
+                    confidence: 'verified',
+                    scope: 'project',
+                    project: '/repo',
+                    sourceExcerpt: 'Root cause found'
+                  }
+                ]
+              }
+            },
+            usage: { inputTokens: 100, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      }
+
+      const extractRes = await extractRecordsCore(
+        twoEventTranscript,
+        { sessionId: 's-ptl-two', cwd: '/repo', project: '/repo' },
+        { llm: extractLlm, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+      )
+      expect(extractRes.error).toBeUndefined()
+      expect(extractRes.records).toHaveLength(1)
+      expect(extractUserPrompts).toHaveLength(2)
+      expect(extractUserPrompts[1]!.length).toBeLessThan(extractUserPrompts[0]!.length)
+
+      // Also cover single oversized event block (~14K chars in one event)
+      const singleBlockTranscript = {
+        sessionId: 's-ptl-one',
+        messages: [{ role: 'user' as const, text: 'Single huge log: ' + 'trace_entry '.repeat(1200) }],
+        events: [{ type: 'user' as const, text: 'Single huge log: ' + 'trace_entry '.repeat(1200) }],
+        parseErrors: 0
+      }
+      const singlePrompts: string[] = []
+      let singleAttempt = 0
+      const singleLlm: LlmTransport = {
+        complete: async req => {
+          singlePrompts.push(req.messages[0]?.content ?? '')
+          singleAttempt += 1
+          if (singleAttempt === 1) throw promptTooLongErr
+          return {
+            toolUse: { name: 'emit_records', input: { records: [] } },
+            usage: { inputTokens: 80, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      }
+      const singleRes = await extractRecordsCore(
+        singleBlockTranscript,
+        { sessionId: 's-ptl-one', cwd: '/repo', project: '/repo' },
+        { llm: singleLlm, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+      )
+      expect(singleRes.error).toBeUndefined()
+      expect(singlePrompts).toHaveLength(2)
+      expect(singlePrompts[1]!.length).toBeLessThan(singlePrompts[0]!.length)
+      expect(formatTranscript(singleBlockTranscript.events, 5000).length).toBeLessThanOrEqual(5000)
+
+      // Cover rateInjectedMemoriesCore with the same ~14K transcript + 210000 > 200000 error
+      const rateUserPrompts: string[] = []
+      let rateAttempt = 0
+      const rateLlm: LlmTransport = {
+        complete: async req => {
+          rateUserPrompts.push(req.messages[0]?.content ?? '')
+          rateAttempt += 1
+          if (rateAttempt === 1) throw promptTooLongErr
+          return {
+            toolUse: { name: 'emit_usefulness', input: { helpfulIds: ['mem-ptl-1'] } },
+            usage: { inputTokens: 60, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      }
+      const rateRes = await rateInjectedMemoriesCore(
+        twoEventTranscript,
+        [{ id: 'mem-ptl-1', snippet: 'Helpful memory snippet', injectedAt: 1000 }],
+        { llm: rateLlm, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+      )
+      expect(rateRes.helpfulIds).toEqual(['mem-ptl-1'])
+      expect(rateUserPrompts).toHaveLength(2)
+      expect(rateUserPrompts[1]!.length).toBeLessThan(rateUserPrompts[0]!.length)
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  it('guards formatTranscript and shared truncation helpers against NaN, <= 0, small maxLength, and <= 0 tailLength', () => {
+    const events = [
+      { type: 'user' as const, text: 'First prompt with details' },
+      { type: 'assistant' as const, text: 'Detailed assistant response' }
+    ]
+
+    for (const badMax of [Number.NaN, Number.POSITIVE_INFINITY, 0, -10, 0.5]) {
+      expect(formatTranscript(events, badMax)).toBe('')
+    }
+
+    for (const badMax of [Number.NaN, Number.POSITIVE_INFINITY, 0, -5, 0.5]) {
+      expect(truncateSnippet('hello world', badMax)).toBe('')
+      expect(truncateText('hello world', badMax)).toBe('')
+      expect(truncateTextWithMarker('hello world', badMax)).toBe('')
+      expect(truncateWithTail('hello world', badMax)).toBe('')
+    }
+
+    expect(truncateSnippet('hello world', 2)).toBe('he')
+    expect(truncateSnippet('hello world', 3)).toBe('hel')
+    expect(truncateSnippet('hello world', 4)).toBe('h...')
+    expect(truncateText('hello world', 2)).toBe('he')
+    expect(truncateText('hello world', 3)).toBe('hel')
+    expect(truncateText('hello world', 4)).toBe('h...')
+
+    const noTail = truncateWithTail('abcdef', 4, 0)
+    expect(noTail).toBe('a...')
+    expect(noTail.length).toBeLessThanOrEqual(4)
+    expect(truncateWithTail('abcdef', 4, -3)).toBe('a...')
+    expect(truncateWithTail('abcdef', 4, Number.NaN)).toBe('a...')
+
+    const markerNoTail = truncateTextWithMarker('abcdef', 3, { tailLength: 0, marker: '...' })
+    expect(markerNoTail).toBe('abc...')
+    expect(truncateTextWithMarker('abcdef', 3, { tailLength: -5, marker: '...' })).toBe('abc...')
+  })
+})

@@ -8,18 +8,25 @@ import { resolveBaseConfig, validateCollectionHeaderMiddleware } from '../utils/
 import { ensureConfigInitialized } from '../utils/lancedb.js'
 import { isPlainObject } from '../utils/params.js'
 import { CLAUDE_CODE_SYSTEM_PROMPT, createAnthropicClient } from '../../../src/lib/anthropic.js'
-import { applyToolUseDelta, finalizeToolUses, type ToolUseAccumulator } from '../../../src/lib/anthropic-stream.js'
+import {
+  applyToolUseDelta,
+  finalizeToolUses,
+  type ToolUseAccumulator
+} from '@claude-memory/core'
 import { CHAT_TOOLS, executeChatTool, type ChatToolName } from '../lib/chat-tools.js'
 import { loadSettings } from '../../../src/lib/settings.js'
 import { UNIFIED_SEMANTIC_WEIGHT } from '../../../src/lib/ranked-search.js'
-import { computeMaxTokensWithThinkingHeadroom, supportsEffort } from '../../../src/lib/model-capabilities.js'
+import {
+  computeMaxTokensWithThinkingHeadroom,
+  supportsEffort
+} from '@claude-memory/core'
 import type { Settings } from '../../../src/lib/settings.js'
 import { buildMemoryStats } from '../../../src/lib/memory-stats.js'
 import { canonicalizePath } from '../../../src/lib/paths.js'
-import { hasTokenUsage } from '../../../src/lib/token-usage.js'
+import { hasTokenUsage } from '@claude-memory/core'
 import { recordTokenUsageEventsAsync } from '../../../src/lib/token-usage-events.js'
 import type { Config, TokenUsage } from '../../../src/lib/types.js'
-import type { MemoryStatsSummary } from '../../../shared/types.js'
+import type { MemoryStatsSummary } from '@claude-memory/core'
 
 const logger = createLogger('chat')
 

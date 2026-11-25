@@ -8,7 +8,7 @@ import {
   findGlobalCandidates,
   checkGlobalPromotion
 } from '../src/lib/maintenance.js'
-import { buildExactText } from '../src/lib/shared.js'
+import { buildExactText } from '@claude-memory/core'
 
 async function main() {
   const configRoot = findGitRoot(process.cwd()) ?? process.cwd()
