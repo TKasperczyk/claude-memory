@@ -23,6 +23,7 @@ describe('config.ts — ProxyServerConfig env loading & validation', () => {
     expect(cfg.internalSecret).toBeUndefined()
     expect(cfg.openRouterApiKey).toBeUndefined()
     expect(cfg.openRouterBaseUrl).toBe('https://openrouter.ai/api/v1')
+    expect(cfg.openRouterProvider).toBeUndefined()
     expect(cfg.aiProxyInternalUrl).toBe('')
     expect(cfg.memoryProxyApiKey).toBe('')
     expect(cfg.sessionIdleMs).toBe(900_000)
@@ -46,6 +47,7 @@ describe('config.ts — ProxyServerConfig env loading & validation', () => {
       MEMORY_INTERNAL_SECRET: 'sec-123',
       OPENROUTER_API_KEY: 'sk-or-test',
       OPENROUTER_BASE_URL: 'https://openrouter.example/api/v1/',
+      OPENROUTER_PROVIDER: '{"order":["SiliconFlow"],"ignore":["Nebius"]}',
       AI_PROXY_INTERNAL_URL: 'http://127.0.0.1:8080/',
       MEMORY_PROXY_API_KEY: 'ap-mem-key',
       MEMORY_SESSION_IDLE_MS: '250',
@@ -66,6 +68,7 @@ describe('config.ts — ProxyServerConfig env loading & validation', () => {
     expect(cfg.internalSecret).toBe('sec-123')
     expect(cfg.openRouterApiKey).toBe('sk-or-test')
     expect(cfg.openRouterBaseUrl).toBe('https://openrouter.example/api/v1')
+    expect(cfg.openRouterProvider).toEqual({ order: ['SiliconFlow'], ignore: ['Nebius'] })
     expect(cfg.aiProxyInternalUrl).toBe('http://127.0.0.1:8080')
     expect(cfg.memoryProxyApiKey).toBe('ap-mem-key')
     expect(cfg.sessionIdleMs).toBe(250)
@@ -99,6 +102,10 @@ describe('config.ts — ProxyServerConfig env loading & validation', () => {
       { MEMORY_VECTOR_CACHE_MAX_BYTES: '-10' },
       { MEMORY_DB_MAX_OPEN: '0' },
       { OPENROUTER_BASE_URL: 'ftp://invalid.example' },
+      { OPENROUTER_PROVIDER: '{invalid' },
+      { OPENROUTER_PROVIDER: '["SiliconFlow"]' },
+      { OPENROUTER_PROVIDER: '"SiliconFlow"' },
+      { OPENROUTER_PROVIDER: 'null' },
       { AI_PROXY_INTERNAL_URL: 'not-a-url' },
       { MEMORY_DATA_DIR: '/tmp/bad\0dir' },
       { MEMORY_SOCKET_PATH: '/tmp/bad\0sock' }

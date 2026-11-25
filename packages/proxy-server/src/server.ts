@@ -160,6 +160,7 @@ export function createSidecarServer(
     ?? createOpenRouterEmbedder({
       baseUrl: config.openRouterBaseUrl,
       defaultApiKey: config.openRouterApiKey,
+      ...(config.openRouterProvider ? { provider: config.openRouterProvider } : {}),
       dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
       timeoutMs: config.openRouterTimeoutMs,
       fetchFn: deps.fetchFn

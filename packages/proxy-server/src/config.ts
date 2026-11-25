@@ -1,5 +1,6 @@
 import os from 'node:os'
 import path from 'node:path'
+import { isPlainObject } from '@claude-memory/core'
 import { DEFAULT_DB_IDLE_TTL_MS, DEFAULT_MAX_OPEN_DBS } from './db.js'
 import { DEFAULT_LLM_TIMEOUT_MS } from './llm-transport.js'
 import {
@@ -39,6 +40,7 @@ export interface ProxyServerConfig {
   internalSecret?: string
   openRouterApiKey?: string
   openRouterBaseUrl: string
+  openRouterProvider?: Record<string, unknown>
   aiProxyInternalUrl: string
   memoryProxyApiKey: string
   sessionIdleMs: number
@@ -109,6 +111,25 @@ function validateHttpUrl(name: string, raw: string): string {
   return raw.replace(/\/+$/, '')
 }
 
+function parseOptionalJsonObject(
+  name: string,
+  raw: string | undefined
+): Record<string, unknown> | undefined {
+  if (raw === undefined) return undefined
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    throw new ProxyConfigError(`Invalid ${name}: must be a valid JSON object`)
+  }
+  if (!isPlainObject(parsed)) {
+    throw new ProxyConfigError(`Invalid ${name}: must be a JSON object`)
+  }
+  return parsed
+}
+
 export function loadProxyServerConfig(
   env: Record<string, string | undefined> = process.env
 ): ProxyServerConfig {
@@ -140,6 +161,7 @@ export function loadProxyServerConfig(
 
   const rawOpenRouterBaseUrl = env.OPENROUTER_BASE_URL?.trim() || DEFAULT_OPENROUTER_BASE_URL
   const openRouterBaseUrl = validateHttpUrl('OPENROUTER_BASE_URL', rawOpenRouterBaseUrl)
+  const openRouterProvider = parseOptionalJsonObject('OPENROUTER_PROVIDER', env.OPENROUTER_PROVIDER)
 
   const rawAiProxyInternalUrl = env.AI_PROXY_INTERNAL_URL?.trim() || ''
   const aiProxyInternalUrl = rawAiProxyInternalUrl.length > 0
@@ -208,6 +230,7 @@ export function loadProxyServerConfig(
     ...(internalSecret ? { internalSecret } : {}),
     ...(openRouterApiKey ? { openRouterApiKey } : {}),
     openRouterBaseUrl,
+    ...(openRouterProvider ? { openRouterProvider } : {}),
     aiProxyInternalUrl,
     memoryProxyApiKey,
     sessionIdleMs,

@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'bun:test'
 import { cosineSimilarity } from '@claude-memory/core'
-import { createOpenRouterEmbedder } from '../src/openrouter-embed.js'
+import {
+  DEFAULT_OPENROUTER_PROVIDER,
+  buildOpenRouterProviderConfig,
+  createOpenRouterEmbedder
+} from '../src/openrouter-embed.js'
 
 const DIM = 1024
 
@@ -71,6 +75,39 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
     for (let i = 0; i < 1024; i += 1) normSq += result[1][i] * result[1][i]
     expect(Math.sqrt(normSq)).toBeCloseTo(1, 5)
     expect(cosineSimilarity(result[1], makeVector(1024, i => (i === 5 ? 3 : 0.1)))).toBeCloseTo(1, 5)
+  })
+
+  it('defaults OpenRouter provider routing to SiliconFlow/DeepInfra, ignores Nebius, and denies data collection', async () => {
+    let capturedProvider: unknown
+
+    const embedder = createOpenRouterEmbedder({
+      defaultApiKey: 'sk-default-provider-check',
+      fetchFn: async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        capturedProvider = body.provider
+        return new Response(
+          JSON.stringify({ data: [{ index: 0, embedding: makeVector(1024, i => (i === 0 ? 1 : 0)) }] }),
+          { status: 200 }
+        )
+      }
+    })
+
+    await embedder.embed(['hello'])
+    expect(capturedProvider).toEqual({
+      data_collection: 'deny',
+      order: ['SiliconFlow', 'DeepInfra'],
+      ignore: ['Nebius']
+    })
+
+    // Ensure returned arrays are fresh copies so callers cannot mutate DEFAULT_OPENROUTER_PROVIDER
+    const cfg = buildOpenRouterProviderConfig()
+    ;(cfg.order as string[]).push('Other')
+    ;(cfg.ignore as string[]).push('Another')
+    expect(DEFAULT_OPENROUTER_PROVIDER).toEqual({
+      data_collection: 'deny',
+      order: ['SiliconFlow', 'DeepInfra'],
+      ignore: ['Nebius']
+    })
   })
 
   it('uses defaultApiKey fallback, short-circuits empty input, and errors without key', async () => {

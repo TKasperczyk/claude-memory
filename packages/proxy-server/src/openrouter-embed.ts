@@ -8,6 +8,11 @@ import {
 export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
 export const DEFAULT_OPENROUTER_EMBEDDING_MODEL = 'qwen/qwen3-embedding-8b'
 export const DEFAULT_OPENROUTER_TIMEOUT_MS = 10_000
+export const DEFAULT_OPENROUTER_PROVIDER = {
+  data_collection: 'deny',
+  order: ['SiliconFlow', 'DeepInfra'],
+  ignore: ['Nebius']
+} as const
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
 
@@ -119,8 +124,12 @@ async function readResponseTextWithAbort(response: Response, signal: AbortSignal
 export function buildOpenRouterProviderConfig(
   configuredProvider?: Record<string, unknown>
 ): Record<string, unknown> {
+  const base = configuredProvider ?? {
+    order: [...DEFAULT_OPENROUTER_PROVIDER.order],
+    ignore: [...DEFAULT_OPENROUTER_PROVIDER.ignore]
+  }
   return {
-    ...(configuredProvider ?? {}),
+    ...base,
     data_collection: 'deny'
   }
 }
