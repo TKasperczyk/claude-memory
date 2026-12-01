@@ -142,6 +142,38 @@ describe('anthropic-parser.ts — Claude Code /v1/messages analysis & in-place m
         }).kind
       ).toBe('noop')
     }
+
+    // Non-CLI x-app values are rejected
+    for (const badApp of ['', 'cli-other', 'web']) {
+      expect(
+        analyzeAnthropicRequest({
+          path: '/v1/messages',
+          headers: { ...baseHeaders, 'x-app': badApp },
+          body: promptBody
+        }).kind
+      ).toBe('noop')
+    }
+  })
+
+  it('accepts Claude --bg sessions (x-app: cli-bg) as main turns while still excluding subagents', () => {
+    const promptBody = makeAnthropicBody([{ role: 'user', content: 'How do I deploy?' }])
+    const bgHeaders = { ...baseHeaders, 'x-app': 'cli-bg' }
+
+    const mainRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: bgHeaders,
+      body: promptBody
+    })
+    expect(mainRes.eligible).toBe(true)
+    expect(mainRes.kind).toBe('prompt')
+
+    expect(
+      analyzeAnthropicRequest({
+        path: '/v1/messages',
+        headers: { ...bgHeaders, 'x-claude-code-agent-id': 'agent-bg-1' },
+        body: promptBody
+      }).kind
+    ).toBe('noop')
   })
 
   it('detects compaction-only headers plus x-claude-code-request-class=compaction, and marks x-claude-code-context-compacted as post-compaction main turn', () => {

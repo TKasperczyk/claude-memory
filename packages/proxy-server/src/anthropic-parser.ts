@@ -263,7 +263,7 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
   const h = normalizeHeaders(params.headers)
   const body = params.body
 
-  if (h['x-app'] !== 'cli') {
+  if (h['x-app'] !== 'cli' && h['x-app'] !== 'cli-bg') {
     return makeNoopWireResult('anthropic')
   }
   if (!/^claude-cli\/\S+/.test(h['user-agent'] ?? '')) {
