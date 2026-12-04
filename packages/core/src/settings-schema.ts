@@ -64,14 +64,14 @@ const RETRIEVAL_GROUPS = {
   },
   relations: {
     id: 'relations',
-    label: 'Relation expansion',
-    description: 'Cascade retrieval through lightweight memory links.',
+    label: 'Memory relations',
+    description: 'Bound stored relation links per memory record.',
     section: 'retrieval'
   },
-  haiku: {
-    id: 'haiku',
-    label: 'Haiku query generation',
-    description: 'Use Haiku to resolve context-dependent queries.',
+  reranker: {
+    id: 'reranker',
+    label: 'Stage-2 reranker',
+    description: 'Configure Stage-1 recall and Stage-2 Haiku listwise reranking.',
     section: 'retrieval'
   },
   query: {
@@ -166,18 +166,7 @@ export const RETRIEVAL_FIELDS: SettingsFieldDefinition<keyof RetrievalSettings>[
   {
     key: 'minScore',
     label: 'Min hybrid score',
-    description: 'Score threshold for all matches in hybrid retrieval (keyword and semantic). Only bypassed for keyword matches when embedding generation fails.',
-    step: 0.01,
-    min: 0,
-    max: 1,
-    kind: 'float',
-    default: 0.45,
-    group: RETRIEVAL_GROUPS.similarity
-  },
-  {
-    key: 'minExpandedScore',
-    label: 'Min expanded score',
-    description: 'Score floor for memories added through relation expansion.',
+    description: 'Score threshold for fallback matches when the Stage-2 reranker is unavailable.',
     step: 0.01,
     min: 0,
     max: 1,
@@ -189,17 +178,6 @@ export const RETRIEVAL_FIELDS: SettingsFieldDefinition<keyof RetrievalSettings>[
     key: 'minSemanticOnlyScore',
     label: 'Min semantic-only score',
     description: 'Score cutoff when only semantic search is used.',
-    step: 0.01,
-    min: 0,
-    max: 1,
-    kind: 'float',
-    default: 0.65,
-    group: RETRIEVAL_GROUPS.similarity
-  },
-  {
-    key: 'semanticAnchorThreshold',
-    label: 'Semantic anchor threshold',
-    description: 'Require at least one candidate to reach this cosine similarity against the cleaned raw prompt before planned semantic matches are injected. If the raw anchor fails, only qualified raw-keyword matches survive. Set to 0 to disable.',
     step: 0.01,
     min: 0,
     max: 1,
@@ -327,47 +305,6 @@ export const RETRIEVAL_FIELDS: SettingsFieldDefinition<keyof RetrievalSettings>[
     group: RETRIEVAL_GROUPS.suppression
   },
   {
-    key: 'enableRelationExpansion',
-    label: 'Enable relation expansion',
-    description: 'Expand initial retrieval hits through stored memory relations before MMR ranking.',
-    kind: 'bool',
-    default: true,
-    group: RETRIEVAL_GROUPS.relations
-  },
-  {
-    key: 'maxRelationHops',
-    label: 'Max relation hops',
-    description: 'Maximum relation hops followed from direct retrieval hits.',
-    step: 1,
-    min: 0,
-    max: 2,
-    kind: 'int',
-    default: 1,
-    group: RETRIEVAL_GROUPS.relations
-  },
-  {
-    key: 'maxRelationExpansions',
-    label: 'Max relation expansions',
-    description: 'Maximum related memories added before MMR ranking.',
-    step: 1,
-    min: 0,
-    max: 20,
-    kind: 'int',
-    default: 5,
-    group: RETRIEVAL_GROUPS.relations
-  },
-  {
-    key: 'relationHopDecay',
-    label: 'Relation hop decay',
-    description: 'Score multiplier applied per relation hop.',
-    step: 0.05,
-    min: 0.1,
-    max: 1,
-    kind: 'float',
-    default: 0.6,
-    group: RETRIEVAL_GROUPS.relations
-  },
-  {
     key: 'maxRelationsPerRecord',
     label: 'Max relations per record',
     description: 'Maximum relates_to edges retained per memory; supersedes provenance edges are not capped.',
@@ -379,57 +316,6 @@ export const RETRIEVAL_FIELDS: SettingsFieldDefinition<keyof RetrievalSettings>[
     group: RETRIEVAL_GROUPS.relations
   },
   {
-    key: 'enableEntityEdges',
-    label: 'Enable entity edges',
-    description: 'Follow shares_entity relations during relation expansion. When off, entity-overlap edges are ignored even if present.',
-    kind: 'bool',
-    default: false,
-    group: RETRIEVAL_GROUPS.relations
-  },
-  {
-    key: 'enableEntityKeywords',
-    label: 'Enable entity keywords',
-    description: 'Append entity-shaped needles extracted from the prompt (paths, hostnames, proper nouns) to keyword queries.',
-    kind: 'bool',
-    default: false,
-    group: RETRIEVAL_GROUPS.relations
-  },
-  {
-    key: 'fallbackKeywordSemanticFloor',
-    label: 'Semantic floor for fallback keywords',
-    description: 'Require non-signal candidates to meet minSemanticSimilarity. Only candidates that directly matched an error/command signal keep an exact-recall bypass.',
-    kind: 'bool',
-    default: true,
-    group: RETRIEVAL_GROUPS.similarity
-  },
-  {
-    key: 'enableHaikuRetrieval',
-    label: 'Enable Haiku retrieval',
-    description: 'Use Haiku to analyze conversation context and generate better queries.',
-    kind: 'bool',
-    default: false,
-    group: RETRIEVAL_GROUPS.haiku
-  },
-  {
-    key: 'haikuExpansionCount',
-    label: 'Haiku expansion count',
-    description: 'Number of distinct semantic query reformulations Haiku generates per retrieval. Set to 1 for the legacy single-query path.',
-    step: 1,
-    min: 1,
-    max: 8,
-    kind: 'int',
-    default: 3,
-    group: RETRIEVAL_GROUPS.haiku
-  },
-  {
-    key: 'enablePostRetrievalRerank',
-    label: 'Post-retrieval listwise reranker',
-    description: 'Flip retrieval to Stage-1 fast local high-recall (BM25 FTS + single raw embedding) followed by a Stage-2 Haiku listwise reranker and abstention gate returning 0–3 high-confidence memories.',
-    kind: 'bool',
-    default: true,
-    group: RETRIEVAL_GROUPS.haiku
-  },
-  {
     key: 'stage1MinSimilarity',
     label: 'Stage-1 recall similarity floor',
     description: 'Relaxed semantic similarity floor used by Stage-1 high-recall search before Stage-2 listwise reranking.',
@@ -438,7 +324,7 @@ export const RETRIEVAL_FIELDS: SettingsFieldDefinition<keyof RetrievalSettings>[
     max: 1,
     kind: 'float',
     default: 0.45,
-    group: RETRIEVAL_GROUPS.haiku
+    group: RETRIEVAL_GROUPS.reranker
   },
   {
     key: 'rerankCandidateLimit',
@@ -449,7 +335,7 @@ export const RETRIEVAL_FIELDS: SettingsFieldDefinition<keyof RetrievalSettings>[
     max: 40,
     kind: 'int',
     default: 18,
-    group: RETRIEVAL_GROUPS.haiku
+    group: RETRIEVAL_GROUPS.reranker
   },
   {
     key: 'rerankMaxRecords',
@@ -460,7 +346,7 @@ export const RETRIEVAL_FIELDS: SettingsFieldDefinition<keyof RetrievalSettings>[
     max: 10,
     kind: 'int',
     default: 3,
-    group: RETRIEVAL_GROUPS.haiku
+    group: RETRIEVAL_GROUPS.reranker
   },
   {
     key: 'rerankTimeoutMs',
@@ -524,21 +410,11 @@ export const RETRIEVAL_FIELDS: SettingsFieldDefinition<keyof RetrievalSettings>[
   {
     key: 'prePromptTimeoutMs',
     label: 'Pre-prompt timeout (ms)',
-    description: 'Timeout for the entire pre-prompt hook. Must exceed haikuQueryTimeoutMs with enough headroom for embedding, LanceDB search, and MMR ranking (measured ~3-4s combined with per-needle keyword scans). The Claude Code hook ceiling is 15s.',
+    description: 'Timeout for the entire pre-prompt hook including embedding, Stage-1 search, and Stage-2 listwise reranking. The Claude Code hook ceiling is 15s.',
     step: 100,
     min: 1,
     kind: 'int',
     default: 10000,
-    group: RETRIEVAL_GROUPS.timeouts
-  },
-  {
-    key: 'haikuQueryTimeoutMs',
-    label: 'Haiku query timeout (ms)',
-    description: 'Timeout for Haiku query generation. Raised from 2500 to 5000 because Haiku can take 2-3s even without transcript context, and silent timeouts fall back to the raw prompt.',
-    step: 100,
-    min: 1,
-    kind: 'int',
-    default: 5000,
     group: RETRIEVAL_GROUPS.timeouts
   }
 ]
@@ -1109,22 +985,18 @@ export type HistoricalDefaultSettings = Partial<{
  * Intentionally excluded:
  * - `autoUpdateIntervalHours: 0` (Jul 30 -> Aug 11, 2026): 0 explicitly disables
  *   automatic git pulls; dropping it could silently re-enable pulls for opt-out users.
- * - `enableHaikuRetrieval: true`: never a shipped default (always defaulted to false).
  * - Pre-schema Feb 2026 limits (`maxRecords: 5`, `maxTokens: 2000`, etc.): common
  *   intentional user customizations.
  */
 export const HISTORICAL_DEFAULT_SETTINGS: HistoricalDefaultSettings = {
   // Retrieval defaults changed in 8f8468bb (Jul 2026) and a7652e9a (v0.3.0)
   minSemanticSimilarity: [0.7],
-  semanticAnchorThreshold: [0.7],
   usageRatioWeight: [0.2],
   topicChangeThreshold: [0.3],
   recentlyInjectedWindow: [20],
   suppressionMode: ['soft'],
-  fallbackKeywordSemanticFloor: [false],
   maxSemanticQueryChars: [3000],
   prePromptTimeoutMs: [5000, 8000],
-  haikuQueryTimeoutMs: [2500],
   // Maintenance defaults changed in 4fa15b10 (Feb 2026) and 81e05d19 (Mar 2026)
   consolidationThreshold: [0.85],
   crossTypeConsolidationThreshold: [0.93],
@@ -1173,16 +1045,13 @@ export const SECTION_SETTING_KEYS: Readonly<Record<SettingsSection, ReadonlySet<
  * customize via server APIs (e.g. `PUT /v1/memory/me/settings`).
  *
  * Excludes all model overrides, maintenance cadences/batch sizes, transcript limits,
- * extra-LLM query-expansion flags, unbounded timeout/limit fields, `enableEntityKeywords`
- * (which scans the full namespace on every `/prepare`), and relation-expansion/entity-edge
- * settings (relation discovery is not wired on the server) so shared server OAuth quota
- * and memory budgets stay operator-controlled.
+ * and unbounded timeout/limit fields so shared server OAuth quota and memory budgets
+ * stay operator-controlled.
  */
 export const SERVER_USER_EDITABLE_SETTING_KEYS: ReadonlySet<keyof Settings> = new Set<keyof Settings>([
   'minSemanticSimilarity',
   'minScore',
   'minSemanticOnlyScore',
-  'semanticAnchorThreshold',
   'maxRecords',
   'maxTokens',
   'mmrLambda',
@@ -1194,8 +1063,6 @@ export const SERVER_USER_EDITABLE_SETTING_KEYS: ReadonlySet<keyof Settings> = ne
   'recentlyInjectedWindow',
   'suppressionMode',
   'suppressionPenalty',
-  'fallbackKeywordSemanticFloor',
-  'enablePostRetrievalRerank',
   'stage1MinSimilarity',
   'rerankCandidateLimit',
   'rerankMaxRecords'

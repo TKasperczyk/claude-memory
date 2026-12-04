@@ -281,7 +281,6 @@ export interface ExclusionReason {
     | 'mmr_diversity_penalty'
     | 'exceeded_max_records'
     | 'exceeded_token_budget'
-    | 'semantic_anchor_gate'
     | 'recently_injected_suppression'
     | 'rerank_abstained'
   threshold: number
@@ -301,9 +300,7 @@ export interface NearMissRecord {
 export interface RetrievalSettings {
   minSemanticSimilarity: number
   minScore: number
-  minExpandedScore: number
   minSemanticOnlyScore: number
-  semanticAnchorThreshold: number
   maxRecords: number
   maxTokens: number
   mmrLambda: number
@@ -314,27 +311,16 @@ export interface RetrievalSettings {
   recentlyInjectedWindow: number
   suppressionMode: SuppressionMode
   suppressionPenalty: number
-  enableHaikuRetrieval: boolean
-  haikuExpansionCount: number
-  enablePostRetrievalRerank: boolean
   stage1MinSimilarity: number
   rerankCandidateLimit: number
   rerankMaxRecords: number
   rerankTimeoutMs: number
   enableWarmDaemon: boolean
-  enableRelationExpansion: boolean
-  maxRelationHops: number
-  maxRelationExpansions: number
-  relationHopDecay: number
   maxRelationsPerRecord: number
-  enableEntityEdges: boolean
-  enableEntityKeywords: boolean
-  fallbackKeywordSemanticFloor: boolean
   maxKeywordQueries: number
   maxKeywordErrors: number
   maxKeywordCommands: number
   prePromptTimeoutMs: number
-  haikuQueryTimeoutMs: number
   maxSemanticQueryChars: number
   projectMatchBonus: number
 }

@@ -11,7 +11,6 @@ import {
   insertRecord
 } from '../src/lib/lancedb.js'
 import { DEFAULT_CONFIG, EMBEDDING_DIM, type Config, type DiscoveryRecord, type ErrorRecord, type CommandRecord } from '../src/lib/types.js'
-import { expandViaRelations } from '../src/lib/retrieval.js'
 import { readPrePromptTelemetry, recordPrePromptTelemetry, resetPrePromptTelemetryStores } from '../src/lib/pre-prompt-telemetry.js'
 import { buildSearchText } from '@claude-memory/core'
 
@@ -198,15 +197,6 @@ describe('Phase 2: Native LanceDB BM25 FTS, expanded search_text, and causal max
       maxTimestamp: 3000
     }, config)
     expect(vecCausal.map(r => r.record.id)).toEqual([pastRec.id])
-
-    // Relation expansion with maxTimestamp=3000 must not pull futureRec via relates_to edge
-    const expanded = await expandViaRelations(
-      [{ record: pastRec, score: 0.9, similarity: 0.9, keywordMatch: false }],
-      config,
-      { maxRelationHops: 1, maxRelationExpansions: 5, relationHopDecay: 0.6, enableEntityEdges: false },
-      { project: '/repo/k8s', maxTimestamp: 3000 }
-    )
-    expect(expanded.map(r => r.record.id)).toEqual([pastRec.id])
   })
 
   it('writes and reads structured pre-prompt telemetry JSONL events', () => {

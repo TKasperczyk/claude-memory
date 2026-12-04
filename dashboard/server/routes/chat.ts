@@ -79,7 +79,7 @@ function formatSettingsForPrompt(settings: Settings): string {
     `- minScore: ${settings.minScore}, minSemanticSimilarity: ${settings.minSemanticSimilarity}`,
     `- maxRecords: ${settings.maxRecords}, maxTokens: ${settings.maxTokens}`,
     `- semanticWeight: ${UNIFIED_SEMANTIC_WEIGHT}, mmrLambda: ${settings.mmrLambda}, keywordBonus: ${settings.keywordBonus}, projectMatchBonus: ${settings.projectMatchBonus}, usageRatioWeight: ${settings.usageRatioWeight}`,
-    `- Haiku query planning: ${settings.enableHaikuRetrieval ? 'enabled' : 'disabled'}`,
+    `- Stage-2 reranking: max ${settings.rerankMaxRecords} records from top ${settings.rerankCandidateLimit} candidates (stage1MinSimilarity: ${settings.stage1MinSimilarity})`,
   ]
   return lines.join('\n')
 }

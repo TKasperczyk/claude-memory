@@ -765,7 +765,6 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
     // Persisted settings remain untouched at defaults
     const currentSettings = adapters.settingsStore.loadSettings().settings
     expect(currentSettings.extractionModel).toBe('claude-sonnet-5-5')
-    expect(currentSettings.enableHaikuRetrieval).toBe(false)
     expect(currentSettings.autoMaintenanceIntervalHours).toBe(24)
 
     // 2. PATCH error responses redact secrets and filesystem paths
@@ -1709,7 +1708,7 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
     await adapters.store.insert(recNearMiss)
     await adapters.store.insert(recOtherProj)
 
-    const callSim = (body: unknown, apiKey?: string, llm: LlmTransport | undefined = mockLlm) =>
+    const callSim = (body: unknown, apiKey?: string, llm: LlmTransport | null = mockLlm) =>
       handleMeRoute({
         req: new Request('http://127.0.0.1/v1/memory/me/simulate', {
           method: 'POST',
@@ -1722,7 +1721,7 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
         dbPool,
         vectorCache,
         baseEmbedder,
-        llm,
+        llm: llm ?? undefined,
         clock
       })
 
@@ -1820,29 +1819,33 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
     expect(countOf('user_settings')).toBe(0)
     expect(adapters.settingsStore.loadSettings().topK).toBe(8) // unchanged default
 
-    // 5. Legacy pipeline override (enablePostRetrievalRerank: false) works without LLM & respects topK/minSemanticSimilarity
-    const legacySimRes = await callSim(
+    // 5. Stage-2 fallback without LLM works cleanly & respects topK/maxTokens budget
+    const fallbackSimRes = await callSim(
       {
         prompt: 'SQLITE_BUSY busy_timeout',
         project: 'repo:simapp',
-        settings: { enablePostRetrievalRerank: false, topK: 1, maxTokens: 20 }
+        settings: { topK: 1, maxTokens: 20 }
       },
       'sk-sim',
-      undefined
+      null
     )
-    expect(legacySimRes.status).toBe(200)
-    const legacySim = (await legacySimRes.json()) as {
+    expect(fallbackSimRes.status).toBe(200)
+    expect(llmCalls).toBe(1)
+    const fallbackSim = (await fallbackSimRes.json()) as {
       pipeline: string
+      telemetry: { rerankerCalled: boolean; rerankerFallback: boolean } | null
       results: Array<unknown>
       injectedRecords: Array<unknown>
       nearMisses: Array<{ exclusionReasons: Array<{ reason: string }> }>
     }
-    expect(legacySim.pipeline).toBe('legacy')
-    expect(legacySim.results.length).toBe(1)
-    expect(legacySim.injectedRecords.length).toBe(0)
-    expect(legacySim.nearMisses.length).toBeGreaterThanOrEqual(1)
+    expect(fallbackSim.pipeline).toBe('stage2-rerank')
+    expect(fallbackSim.telemetry?.rerankerCalled).toBe(false)
+    expect(fallbackSim.telemetry?.rerankerFallback).toBe(true)
+    expect(fallbackSim.results.length).toBeGreaterThanOrEqual(1)
+    expect(fallbackSim.injectedRecords.length).toBe(0)
+    expect(fallbackSim.nearMisses.length).toBeGreaterThanOrEqual(1)
     expect(
-      legacySim.nearMisses.some(nm =>
+      fallbackSim.nearMisses.some(nm =>
         nm.exclusionReasons.some(r => r.reason === 'exceeded_token_budget')
       )
     ).toBe(true)

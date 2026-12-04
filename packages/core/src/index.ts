@@ -191,7 +191,6 @@ export { buildExclusionReason, mergeNearMisses } from './diagnostics.js'
 
 export {
   computeEntityIdf,
-  extractEntityNeedles,
   normalizeEntities,
   normalizeEntity
 } from './entities.js'
@@ -500,15 +499,6 @@ export {
 } from './ranked-search.js'
 
 export {
-  QUERY_GENERATOR_SYSTEM_PROMPT,
-  buildQueryTool,
-  generateRetrievalQueryPlanCore,
-  type GenerateRetrievalQueryPlanOptions,
-  type RetrievalQueryPlan,
-  type RetrievalQueryPlanGenerationResult
-} from './retrieval-query-generator.js'
-
-export {
   RERANK_SYSTEM_PROMPT,
   buildRerankTool,
   rerankRetrievedCandidatesCore,
@@ -520,12 +510,8 @@ export {
   SHARED_SCOPE_MIN_SIMILARITY,
   applyMMR,
   applyRecentlyInjectedSuppression,
-  buildKeywordQueries,
   computeEmbeddingTimeoutMs,
-  expandViaRelationsCore,
   extractFallbackKeywords,
-  normalizeKeywordQueries,
-  normalizeSemanticQueries,
   retrieveContextCore,
   type CoreRetrievalDeps,
   type CoreRetrievalInput,

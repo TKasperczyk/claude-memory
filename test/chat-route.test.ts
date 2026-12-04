@@ -38,7 +38,9 @@ vi.mock('../src/lib/settings.js', () => ({
     keywordBonus: 0.1,
     projectMatchBonus: 0.1,
     usageRatioWeight: 0.1,
-    enableHaikuRetrieval: false
+    stage1MinSimilarity: 0.45,
+    rerankCandidateLimit: 18,
+    rerankMaxRecords: 3
   }))
 }))
 

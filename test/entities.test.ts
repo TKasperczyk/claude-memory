@@ -4,7 +4,6 @@ import {
   buildEmbeddingInput,
   buildExactText,
   computeEntityIdf,
-  extractEntityNeedles,
   needsEmbeddingRefresh,
   normalizeEntities,
   normalizeEntity,
@@ -71,30 +70,6 @@ describe('normalizeEntities', () => {
   })
 })
 
-describe('extractEntityNeedles', () => {
-  const PROMPT = 'Check the systemd unit on Phantom for mic_cms and look at src/lib/retrieval.ts plus the ESXi host'
-
-  it('extracts pathish tokens first, then proper nouns and compounds', () => {
-    const needles = extractEntityNeedles(PROMPT, 3)
-    expect(needles[0]).toBe('src/lib/retrieval.ts')
-    expect(needles).toContain('phantom')
-    expect(needles).toHaveLength(3)
-  })
-
-  it('ignores plain lowercase words unless present in the vocabulary', () => {
-    const withoutVocab = extractEntityNeedles('restart caddy on the apps box', 5)
-    expect(withoutVocab).toEqual([])
-
-    const withVocab = extractEntityNeedles('restart caddy on the apps box', 5, new Set(['caddy']))
-    expect(withVocab).toEqual(['caddy'])
-  })
-
-  it('respects the needle budget and returns nothing for a zero budget', () => {
-    expect(extractEntityNeedles(PROMPT, 0)).toEqual([])
-    expect(extractEntityNeedles(PROMPT, 1)).toHaveLength(1)
-  })
-})
-
 describe('computeEntityIdf', () => {
   it('is 1 near df=2, decays with df, clamped to [0, 1]', () => {
     expect(computeEntityIdf(2, 1000)).toBeCloseTo(1, 5)
@@ -148,10 +123,8 @@ describe('entities on records', () => {
 })
 
 describe('entity retrieval settings', () => {
-  it('default to disabled', () => {
+  it('caps stored relations per record', () => {
     const defaults = getDefaultRetrievalSettings()
-    expect(defaults.enableEntityEdges).toBe(false)
-    expect(defaults.enableEntityKeywords).toBe(false)
-    expect(defaults.fallbackKeywordSemanticFloor).toBe(true)
+    expect(defaults.maxRelationsPerRecord).toBe(50)
   })
 })

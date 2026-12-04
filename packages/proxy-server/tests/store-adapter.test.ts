@@ -451,7 +451,7 @@ describe('store-adapter.ts — SqliteMemoryStore & auxiliary port adapters', () 
           cwd: '/srv/web',
           project: '/srv/web',
           sessionId: 'sess-ret-1',
-          settings: { ...DEFAULT_SETTINGS, enableHaikuRetrieval: false, enablePostRetrievalRerank: false },
+          settings: DEFAULT_SETTINGS,
           injectionConfig: { maxRecords: 5, maxTokens: 2000 },
           signals: { errors: [], commands: [] }
         },

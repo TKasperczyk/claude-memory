@@ -382,7 +382,7 @@ beforeEach(() => {
     results: [],
     nearMisses: [],
     rawKeywordMatchIds: new Set(),
-    rawKeywordQualificationScores: new Map()
+    signalKeywordMatchIds: new Set()
   })
   mockedSaveSettings.mockResolvedValue(undefined)
   mockedResetSettings.mockResolvedValue(undefined)
@@ -956,7 +956,7 @@ describe('memory routes', () => {
       }],
       nearMisses: [],
       rawKeywordMatchIds: new Set(['rec-1']),
-      rawKeywordQualificationScores: new Map()
+      signalKeywordMatchIds: new Set()
     })
 
     const { app } = buildApp()

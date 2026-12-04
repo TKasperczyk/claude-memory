@@ -200,7 +200,7 @@ export type MemoryWriteStore = Pick<
   MemoryStore,
   'insert' | 'update' | 'patchMany' | 'incrementCounters' | 'batchUpdate'
 >
-export type MemoryRetrievalStore = Pick<MemoryStore, 'hybridSearch' | 'getByIds' | 'iterate'>
+export type MemoryRetrievalStore = MemorySearchStore
 export type MemoryDeprecationStore = Pick<MemoryStore, 'getById' | 'patchMany' | 'update'>
 export type MemoryIngestStore = Pick<
   MemoryStore,

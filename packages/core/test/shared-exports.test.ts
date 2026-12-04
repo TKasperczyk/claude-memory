@@ -14,7 +14,6 @@ import {
   formatPortableProjectLabel,
   formatRecordForTool,
   formatSearchResultForTool,
-  generateRetrievalQueryPlanCore,
   isCatchAllDirectory,
   isServerUserEditableSettingKey,
   lookupFailureMemoriesCore,
@@ -28,7 +27,6 @@ import {
   transformToolNameForOAuth,
   type DiscoveryRecord,
   type EmbeddingClient,
-  type LlmTransport,
   type MemoryBm25Store,
   type MemoryRetrievalStore,
   type ProcedureRecord,
@@ -231,40 +229,6 @@ describe('shared @claude-memory/core exports', () => {
     expect(searchHit.embedding).toBeUndefined()
   })
 
-  it('does not log raw or rewritten user prompts on query-plan validation failure unless debug is enabled', async () => {
-    const secretPromptText = 'SUPER_SECRET_TENANT_PROMPT_TOKEN_98765'
-    const llm: LlmTransport = {
-      complete: async () => ({
-        toolUse: {
-          name: 'emit_query_plan',
-          input: {
-            resolvedQuery: secretPromptText,
-            keywordQueries: [secretPromptText],
-            semanticQueries: []
-          }
-        },
-        usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
-      })
-    }
-
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    try {
-      const resDefault = await generateRetrievalQueryPlanCore(secretPromptText, llm)
-      expect(resDefault?.plan).toBeNull()
-      const defaultLog = warnSpy.mock.calls.map(args => args.join(' ')).join('\n')
-      expect(defaultLog).toContain('Haiku query plan failed validation')
-      expect(defaultLog).not.toContain(secretPromptText)
-
-      warnSpy.mockClear()
-      const resDebug = await generateRetrievalQueryPlanCore(secretPromptText, llm, { debug: true })
-      expect(resDebug?.plan).toBeNull()
-      const debugLog = warnSpy.mock.calls.map(args => args.join(' ')).join('\n')
-      expect(debugLog).toContain(secretPromptText)
-    } finally {
-      warnSpy.mockRestore()
-    }
-  })
-
   it('preserves top-level volatility and ttl_days columns in parseRecordFromRow', () => {
     const parsed = parseRecordFromRow({
       id: 'rec-vol-1',
@@ -387,9 +351,7 @@ describe('shared @claude-memory/core exports', () => {
       hybridSearch: async (params) => {
         if (params.signal?.aborted) throw new Error('aborted')
         return []
-      },
-      getByIds: async () => [],
-      iterate: async function* () {}
+      }
     }
     const embedder: EmbeddingClient = {
       dimensions: 2,
@@ -427,7 +389,7 @@ describe('shared @claude-memory/core exports', () => {
         cwd: '/workspace/demo',
         project: 'repo:demo',
         signals: { commands: [], errors: [] },
-        settings: { ...DEFAULT_RETRIEVAL_SETTINGS, enablePostRetrievalRerank: true },
+        settings: DEFAULT_RETRIEVAL_SETTINGS,
         injectionConfig: { maxRecords: 5, maxChars: 2000, format: 'markdown' },
         sessionId: 's1',
         signal: controller.signal,
@@ -448,7 +410,7 @@ describe('shared @claude-memory/core exports', () => {
         cwd: '/workspace/demo',
         project: 'repo:demo',
         signals: { commands: [], errors: [] },
-        settings: { ...DEFAULT_RETRIEVAL_SETTINGS, enablePostRetrievalRerank: true },
+        settings: DEFAULT_RETRIEVAL_SETTINGS,
         injectionConfig: { maxRecords: 5, maxChars: 2000, format: 'markdown' },
         sessionId: 's1',
         deadlineMs: Date.now() - 10

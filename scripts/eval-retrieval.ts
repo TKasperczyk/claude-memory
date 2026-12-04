@@ -7,10 +7,9 @@
  * prompts with status 'injected', minus bare slash commands and sub-15-char
  * noise.
  *
- * Arms (see plan): A = frozen live settings; AF = A + minExpandedScore 0.25
- * (isolates the expansion-floor effect - at the live floor of 0.45 relation
- * expansion never survives for any edge kind); B1 = AF + entity edges;
- * B2 = B1 + entity keyword needles.
+ * Arms: A = frozen live Stage-2 settings (suppression disabled); R2 = Stage-2
+ * with hard session ledger suppression, stage1MinSimilarity 0.45,
+ * rerankCandidateLimit 18, and rerankMaxRecords 3.
  *
  * Output: ~/.claude-memory/eval/replay-<runId>.jsonl (one line per prompt,
  * resumable) + replay-<runId>.meta.json (frozen arm settings for
@@ -19,7 +18,7 @@
  * Usage:
  *   npx tsx scripts/eval-retrieval.ts                     # full run, all arms
  *   npx tsx scripts/eval-retrieval.ts --limit 5           # smoke
- *   npx tsx scripts/eval-retrieval.ts --arms A,B1         # subset of arms
+ *   npx tsx scripts/eval-retrieval.ts --arms A,R2         # subset of arms
  *   npx tsx scripts/eval-retrieval.ts --prompt <key>      # single prompt
  *   npx tsx scripts/eval-retrieval.ts --run-id my-run     # named run (default: 'main')
  */
@@ -27,6 +26,7 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { isTrivialPrompt } from '../src/hooks/pre-prompt.js'
 import { countRecords, initLanceDB } from '../src/lib/lancedb.js'
 import { CLAUDE_MEMORY_ROOT } from '../src/lib/paths.js'
@@ -48,8 +48,6 @@ const MIN_PROMPT_LENGTH = 15
 const BARE_SLASH_COMMAND = /^\/\S+$/
 const TASK_NOTIFICATION_PREFIX = '<task-notification>'
 const REPLAY_TIMEOUT_MS = 120_000
-/** Workable expansion floor for the treatment arms (live floor filters everything). */
-const TREATMENT_MIN_EXPANDED_SCORE = 0.25
 
 type CorpusPrompt = {
   promptKey: string
@@ -103,40 +101,23 @@ function buildArms(): Record<string, RetrievalSettings> {
   const base: RetrievalSettings = {
     ...loadSettings(),
     enableTopicSuppression: false,
-    enableHaikuRetrieval: false,
-    enablePostRetrievalRerank: false,
-    fallbackKeywordSemanticFloor: false,
     prePromptTimeoutMs: REPLAY_TIMEOUT_MS,
-    enableEntityEdges: false,
-    enableEntityKeywords: false
+    rerankTimeoutMs: 15_000
   }
-  const floored = { ...base, minExpandedScore: TREATMENT_MIN_EXPANDED_SCORE }
-  const hardLedger = {
+  const hardLedger: RetrievalSettings = {
     ...base,
     enableTopicSuppression: true,
-    suppressionMode: 'hard' as const,
+    suppressionMode: 'hard',
     topicChangeThreshold: 0,
-    recentlyInjectedWindow: 200,
-    fallbackKeywordSemanticFloor: true
+    recentlyInjectedWindow: 200
   }
   return {
     A: base,
-    AF: floored,
-    B1: { ...floored, enableEntityEdges: true },
-    B2: { ...floored, enableEntityEdges: true, enableEntityKeywords: true },
-    // Phase 1 precision + hard ledger arm
-    P1: hardLedger,
-    // Legacy pre-retrieval Haiku arm (with Phase 1 precision & ledger)
-    H1: { ...hardLedger, enableHaikuRetrieval: true, enablePostRetrievalRerank: false },
-    // Phase 2 flipped Stage-1 BM25+embed -> Stage-2 Haiku reranker & abstention gate
     R2: {
       ...hardLedger,
-      enableHaikuRetrieval: false,
-      enablePostRetrievalRerank: true,
       stage1MinSimilarity: 0.45,
       rerankCandidateLimit: 18,
-      rerankMaxRecords: 3,
-      rerankTimeoutMs: 15_000
+      rerankMaxRecords: 3
     }
   }
 }
@@ -211,7 +192,9 @@ async function replay() {
   const injectedOnly = hasFlag('--injected-only')
   const disableCausal = hasFlag('--no-causal')
   const arms = buildArms()
-  const armNames = (argValue('--arms')?.split(',') ?? ['A', 'P1', 'H1', 'R2']).map(name => name.trim())
+  const armNames = (argValue('--arms')?.split(',') ?? Object.keys(arms))
+    .map(name => name.trim())
+    .filter(Boolean)
   for (const name of armNames) {
     if (!arms[name]) throw new Error(`Unknown arm '${name}'. Available: ${Object.keys(arms).join(', ')}`)
   }
@@ -230,6 +213,43 @@ async function replay() {
   const metaPath = evalDataPath(`replay-${runId}.meta.json`)
   const done = new Map(readJsonLines<ReplayLine>(linesPath).map(line => [line.promptKey, line]))
 
+  let existingArmSettings: Record<string, unknown> = {}
+  const resumedArms = armNames.filter(name => {
+    for (const line of done.values()) {
+      if (line.arms[name]) return true
+    }
+    return false
+  })
+  if (fs.existsSync(metaPath)) {
+    try {
+      const parsedMeta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as {
+        armSettings?: Record<string, unknown>
+      }
+      if (parsedMeta && typeof parsedMeta.armSettings === 'object' && parsedMeta.armSettings !== null) {
+        existingArmSettings = parsedMeta.armSettings
+      }
+    } catch {
+      if (resumedArms.length > 0) {
+        throw new Error(
+          `Cannot resume run '${runId}': existing metadata at ${metaPath} is unreadable. Use a fresh --run-id.`
+        )
+      }
+    }
+  }
+  for (const name of resumedArms) {
+    const saved = existingArmSettings[name]
+    if (!saved || !isDeepStrictEqual(saved, arms[name])) {
+      throw new Error(
+        `Cannot resume run '${runId}': saved arm '${name}' settings differ from current config. Use a fresh --run-id.`
+      )
+    }
+  }
+
+  const mergedArmSettings: Record<string, unknown> = { ...existingArmSettings }
+  for (const name of armNames) {
+    mergedArmSettings[name] = arms[name]
+  }
+
   fs.writeFileSync(metaPath, JSON.stringify({
     runId,
     createdAt: new Date().toISOString(),
@@ -239,7 +259,7 @@ async function replay() {
     causalEnforced: !disableCausal,
     chronologicalSessionReplay: !stateless,
     injectedOnly,
-    armSettings: arms
+    armSettings: mergedArmSettings
   }, null, 2))
 
   console.log(`[eval-replay] Table: ${evalConfig.lancedb.table} (${tableCount} records)`)

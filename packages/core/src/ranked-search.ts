@@ -66,14 +66,12 @@ export interface RankedCandidateSearchResult {
   results: HybridSearchResult[]
   nearMisses: NearMissRecord[]
   rawKeywordMatchIds: Set<string>
-  rawKeywordQualificationScores: Map<string, number>
   signalKeywordMatchIds: Set<string>
 }
 
 export interface RankedCandidateSearchOptions {
   rawKeywordQueries: string[]
   signalKeywordQueries?: string[]
-  plannedKeywordQueries?: string[]
   settings: RetrievalSettings
   project?: string
   ancestorProjects?: string[]
@@ -114,7 +112,6 @@ export async function searchRankedCandidates(
   const {
     rawKeywordQueries,
     signalKeywordQueries = [],
-    plannedKeywordQueries = [],
     settings,
     project,
     ancestorProjects = [],
@@ -135,11 +132,10 @@ export async function searchRankedCandidates(
   const resultsById = new Map<string, HybridSearchResult>()
   const rawKeywordMatchIds = new Set<string>()
   const signalKeywordMatchIds = new Set<string>()
-  const rawKeywordQualificationScores = new Map<string, number>()
   const gateScores = new Map<string, number>()
   const nearMisses = diagnostic ? new Map<string, NearMissRecord>() : null
 
-  console.error(`[claude-memory] Search scope: keywords=${rawKeywordQueries.length + plannedKeywordQueries.length}, project=${project ?? 'none'}${ancestorProjects.length ? `, ancestors=${ancestorProjects.join(',')}` : ''}`)
+  console.error(`[claude-memory] Search scope: keywords=${rawKeywordQueries.length}, project=${project ?? 'none'}${ancestorProjects.length ? `, ancestors=${ancestorProjects.join(',')}` : ''}`)
 
   const upsertResult = (item: HybridSearchResult): void => {
     const existing = resultsById.get(item.record.id)
@@ -159,8 +155,7 @@ export async function searchRankedCandidates(
 
   const keywordSearches = [
     { queries: signalKeywordQueries, raw: true, signalMatch: true },
-    { queries: nonSignalRawQueries, raw: true, signalMatch: false },
-    { queries: plannedKeywordQueries, raw: false, signalMatch: false }
+    { queries: nonSignalRawQueries, raw: true, signalMatch: false }
   ].filter(search => search.queries.length > 0)
   const keywordResultSets = await Promise.all(keywordSearches.map(async search => ({
     ...search,
@@ -265,7 +260,6 @@ export async function searchRankedCandidates(
         })
         item.similarity = Math.max(item.similarity, rawSimilarity)
       }
-      rawKeywordQualificationScores.set(item.record.id, qualificationBreakdown.relevance)
       gateScores.set(
         item.record.id,
         Math.max(rankingBreakdown.relevance, qualificationBreakdown.relevance)
@@ -305,7 +299,6 @@ export async function searchRankedCandidates(
     results: rankedResults,
     nearMisses: Array.from(nearMisses?.values() ?? []),
     rawKeywordMatchIds,
-    rawKeywordQualificationScores,
     signalKeywordMatchIds
   }
 }

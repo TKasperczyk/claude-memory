@@ -182,10 +182,7 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         vectorCache,
         clock
       })
-      // Disable Haiku query generator so Stage-2 reranker runs deterministically with 1 LLM call
       adapters.settingsStore.saveSettings({
-        enableHaikuRetrieval: false,
-        enablePostRetrievalRerank: true,
         minSemanticSimilarity: 0.4,
         minScore: 0.2
       })
@@ -341,8 +338,6 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         vectorCache
       })
       adapters.settingsStore.saveSettings({
-        enableHaikuRetrieval: false,
-        enablePostRetrievalRerank: true,
         minScore: 0.1
       })
 
@@ -457,28 +452,6 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       expect(healthyEmbedRerankFailRes.status).toBe('injected')
       expect(healthyEmbedRerankFailRes.injectedIds).toEqual(['fb-rec-1'])
       expect(healthyEmbedRerankFailRes.telemetry?.rerankerFallback).toBe(true)
-
-      // With reranker disabled (legacy path), an embedding outage must ALSO fail closed
-      // instead of injecting unverified BM25 hits.
-      adapters.settingsStore.saveSettings({ enablePostRetrievalRerank: false })
-      try {
-        const legacyOutageRes = await runPromptRetrieval({
-          namespace: 'ret_fallback_ns',
-          dbPool: pool,
-          vectorCache,
-          baseEmbedder: failingEmbedder,
-          llm: failingLlm,
-          sessionId: 'sess-fb-legacy-outage',
-          prompt: 'Error: proxy_read_timeout failed in Kubernetes Ingress NGINX',
-          turns: [],
-          cwd: '/srv/infra'
-        })
-        expect(legacyOutageRes.status).toBe('no_matches')
-        expect(legacyOutageRes.injectedIds).toEqual([])
-        expect(legacyOutageRes.telemetry?.abstainReason).toBe('embedding_unavailable')
-      } finally {
-        adapters.settingsStore.saveSettings({ enablePostRetrievalRerank: true })
-      }
 
       // Pre-aborted signal returns status: 'aborted' with 0 embed/LLM calls
       let abortedEmbedCalled = false

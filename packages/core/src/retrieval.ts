@@ -5,14 +5,13 @@ import {
 } from './context.js'
 import { buildExclusionReason, mergeNearMisses } from './diagnostics.js'
 import type { EmbeddingClient, EmbeddingVector } from './embeddings.js'
-import { ENTITY_TOKEN_PATTERN, extractEntityNeedles } from './entities.js'
+import { ENTITY_TOKEN_PATTERN } from './entities.js'
 import { recordLlmUsage } from './llm-helpers.js'
 import {
   systemClock,
   type Clock,
   type LlmTransport,
   type MemoryRetrievalStore,
-  type MemoryStore,
   type SessionSuppressionStore,
   type TokenUsageRecorder,
   type TranscriptContextProvider,
@@ -22,13 +21,8 @@ import {
   computeSmoothedUtility,
   computeUnifiedScore,
   cosineSimilarity,
-  searchRankedCandidates,
   sortByScore
 } from './ranked-search.js'
-import {
-  generateRetrievalQueryPlanCore,
-  type RetrievalQueryPlanGenerationResult
-} from './retrieval-query-generator.js'
 import {
   rerankRetrievedCandidatesCore,
   type RerankCandidatesResult
@@ -45,7 +39,6 @@ import type {
   InjectionSessionRecord,
   MemoryRecord,
   NearMissRecord,
-  RelationKind,
   RetrievalSettings,
   SuppressionMode
 } from './types.js'
@@ -70,11 +63,8 @@ const FALLBACK_SHORT_TECH_KEYWORDS = new Set([
 ])
 
 const FALLBACK_TOKEN_PATTERN = ENTITY_TOKEN_PATTERN
-const ENTITY_NEEDLE_CAP = 3
 const HOOK_EMBEDDING_TIMEOUT_MS = 4500
 const MAX_SCALED_EMBEDDING_TIMEOUT_MS = 15000
-const RETRIEVAL_POST_HAIKU_HEADROOM_MS = 2500
-const RETRIEVAL_SEARCH_HEADROOM_MS = 1000
 const STAGE1_POOL_LIMIT = 25
 const RRF_K = 60
 const RRF_TIE_EPSILON = 1e-6
@@ -125,7 +115,7 @@ export interface RetrievalRequest {
 }
 
 export interface RetrievalTelemetry {
-  pipeline: 'stage2-rerank' | 'legacy'
+  pipeline: 'stage2-rerank'
   project?: string
   stage1CandidateCount: number
   bm25HitCount: number
@@ -172,9 +162,6 @@ export interface CoreRetrievalInput {
   maxTimestamp?: number
   diagnostic?: boolean
   turns?: TranscriptContextTurn[]
-  /** Optional explicit semanticProject for searchMemories/rankedSearch */
-  semanticProject?: string
-  semanticAncestorProjects?: string[]
   /** Optional caller abort signal (e.g., HTTP request cancellation). */
   signal?: AbortSignal
   /** Optional absolute epoch-ms deadline capping retrieval and Stage-2 rerank budgets. */
@@ -189,8 +176,6 @@ export interface CoreRetrievalDeps {
   sessionStore?: SessionSuppressionStore
   tokenUsage?: TokenUsageRecorder
   transcriptProvider?: TranscriptContextProvider
-  loadEntityVocabulary?: () => Promise<ReadonlySet<string>>
-  normalizeProject?: (projectPath: string) => string
   initStore?: () => Promise<void>
   closeStore?: () => void | Promise<void>
   closeOnTimeout?: boolean
@@ -689,6 +674,7 @@ export async function runStage1Stage2Retrieval(args: {
   }
 
   let finalResults: HybridSearchResult[] = []
+  let mmrExclusions: NearMissRecord[] = []
   let rerankerCalled = false
   let rerankerAbstained = false
   let rerankerFallback = false
@@ -778,9 +764,15 @@ export async function runStage1Stage2Retrieval(args: {
               return candidate.similarity >= settings.minSemanticSimilarity && relevance >= settings.minScore
             })
           : []
-        finalResults = fallbackCandidates.length > 1
-          ? applyMMR(fallbackCandidates, settings.mmrLambda, rerankMaxRecords)
-          : fallbackCandidates.slice(0, rerankMaxRecords)
+        if (diagnostic && fallbackCandidates.length > 1) {
+          const mmrOutcome = applyMMR(fallbackCandidates, settings.mmrLambda, rerankMaxRecords, { diagnostic: true })
+          finalResults = mmrOutcome.selected
+          mmrExclusions = mmrOutcome.exclusions
+        } else {
+          finalResults = fallbackCandidates.length > 1
+            ? applyMMR(fallbackCandidates, settings.mmrLambda, rerankMaxRecords)
+            : fallbackCandidates.slice(0, rerankMaxRecords)
+        }
         if (finalResults.length === 0) {
           rerankerAbstained = true
           abstainReason = !rawPromptEmbedding ? 'embedding_unavailable' : 'reranker_fallback_empty'
@@ -828,7 +820,7 @@ export async function runStage1Stage2Retrieval(args: {
               .sort((a, b) => b.record.similarity - a.record.similarity),
             queryInfo
           },
-          mmrExclusions: []
+          mmrExclusions
         }
       : undefined
   }
@@ -840,397 +832,22 @@ async function searchMemoriesCore(
   signal?: AbortSignal,
   deadlineMs?: number
 ): Promise<SearchMemoriesResult> {
-  const clock = deps.clock ?? systemClock
   const cleanPrompt = stripNoiseWords(input.prompt)
   const settings = input.settings
-  const diagnostic = input.diagnostic === true
   const session = input.sessionId && settings.enableTopicSuppression && deps.sessionStore
     ? await deps.sessionStore.load(input.sessionId)
     : null
-  let suppressionStateVersion = session?.retrievalStateVersion ?? 0
+  const suppressionStateVersion = session?.retrievalStateVersion ?? 0
 
-  const project = input.project
-  const ancestorProjects = input.ancestorProjects ?? []
-  const linkedWorkspaces = input.linkedWorkspaces ?? []
-  const onlySharedScopes = input.onlySharedScopes ?? false
-
-  if (settings.enablePostRetrievalRerank === true) {
-    return runStage1Stage2Retrieval({
-      input,
-      cleanPrompt,
-      session,
-      suppressionStateVersion,
-      deps,
-      signal,
-      deadlineMs
-    })
-  }
-
-  const rawSemanticQuery = buildSemanticQuery(cleanPrompt, input.signals, settings)
-  const baseHaikuTimeoutMs = settings.prePromptTimeoutMs > RETRIEVAL_POST_HAIKU_HEADROOM_MS + 500
-    ? Math.min(settings.haikuQueryTimeoutMs, settings.prePromptTimeoutMs - RETRIEVAL_POST_HAIKU_HEADROOM_MS)
-    : settings.haikuQueryTimeoutMs
-  const effectiveHaikuTimeoutMs = deadlineMs !== undefined
-    ? Math.max(100, Math.min(baseHaikuTimeoutMs, Math.max(100, deadlineMs - clock.now() - RETRIEVAL_POST_HAIKU_HEADROOM_MS)))
-    : baseHaikuTimeoutMs
-
-  const baseEmbeddingTimeoutMs = computeEmbeddingTimeoutMs(settings.prePromptTimeoutMs)
-  const embeddingTimeoutMs = deadlineMs !== undefined
-    ? Math.max(100, Math.min(baseEmbeddingTimeoutMs, Math.max(100, deadlineMs - clock.now() - 250)))
-    : baseEmbeddingTimeoutMs
-  const rawEmbedPromise: Promise<{ query: string; embedding?: number[]; error?: unknown; aborted?: boolean } | null> = rawSemanticQuery
-    ? deps.embedder.embed([rawSemanticQuery], { signal, timeoutMs: embeddingTimeoutMs })
-        .then(vectors => ({ query: rawSemanticQuery, embedding: toNumberArray(vectors[0]) }))
-        .catch(error => ({ query: rawSemanticQuery, error, aborted: Boolean(signal?.aborted) }))
-    : Promise.resolve(null)
-
-  let queryPlanResult: RetrievalQueryPlanGenerationResult | null = null
-  if (settings.enableHaikuRetrieval && deps.llm) {
-    queryPlanResult = await generateRetrievalQueryPlanCore(input.prompt, deps.llm, {
-      signal,
-      timeoutMs: effectiveHaikuTimeoutMs,
-      expansionCount: settings.haikuExpansionCount,
-      turns: input.turns,
-      transcriptProvider: deps.transcriptProvider
-    })
-  }
-
-  if (queryPlanResult) {
-    recordLlmUsage({
-      recorder: deps.tokenUsage,
-      clock,
-      source: 'haiku-query',
-      model: queryPlanResult.model,
-      usage: queryPlanResult.tokenUsage,
-      sessionId: input.sessionId
-    })
-  }
-
-  const queryPlan = queryPlanResult?.plan ?? null
-  if (settings.enableHaikuRetrieval && !queryPlan) {
-    console.warn('[claude-memory] Haiku retrieval enabled but query plan generation failed; falling back to raw prompt')
-  }
-  const resolvedPrompt = queryPlan?.resolvedQuery
-    ? stripNoiseWords(queryPlan.resolvedQuery)
-    : cleanPrompt
-  const effectivePrompt = resolvedPrompt || cleanPrompt
-  const entityVocabulary = settings.enableEntityKeywords
-    ? await loadEntityVocabularyFromStore(deps)
-    : undefined
-  const signalKeywordQueries = [
-    ...input.signals.errors.slice(0, settings.maxKeywordErrors),
-    ...input.signals.commands.slice(0, settings.maxKeywordCommands)
-  ].slice(0, settings.maxKeywordQueries)
-  const rawKeywordQueries = buildKeywordQueries(input.signals, cleanPrompt, settings, entityVocabulary)
-  const plannedKeywordQueries = queryPlan
-    ? normalizeKeywordQueries(queryPlan.keywordQueries, effectivePrompt, settings, queryPlan.resolvedQuery)
-      .filter(query => !rawKeywordQueries.some(rawQuery => rawQuery.toLowerCase() === query.toLowerCase()))
-    : []
-  const keywordQueries = [...rawKeywordQueries, ...plannedKeywordQueries]
-
-  const semanticQueries = queryPlan
-    ? normalizeSemanticQueries(queryPlan.semanticQueries, input.signals, settings)
-    : normalizeSemanticQueries([buildSemanticQuery(cleanPrompt, input.signals, settings)], input.signals, settings)
-  const semanticQuery = semanticQueries.join('\n')
-
-  const embeddingQueries = Array.from(new Set([
-    ...(rawSemanticQuery ? [rawSemanticQuery] : []),
-    ...semanticQueries
-  ]))
-  const extraQueries = embeddingQueries.filter(query => query !== rawSemanticQuery)
-  const remainingMs = deadlineMs !== undefined
-    ? deadlineMs - clock.now()
-    : embeddingTimeoutMs + RETRIEVAL_SEARCH_HEADROOM_MS
-  const extraEmbedBudgetMs = Math.min(
-    embeddingTimeoutMs,
-    Math.max(0, remainingMs - RETRIEVAL_SEARCH_HEADROOM_MS)
-  )
-
-  const extraEmbedPromise = extraQueries.length > 0 && extraEmbedBudgetMs >= 300
-    ? Promise.all(extraQueries.map(async query => {
-        try {
-          const vectors = await deps.embedder.embed([query], { signal, timeoutMs: extraEmbedBudgetMs })
-          return { query, embedding: toNumberArray(vectors[0]) }
-        } catch (error) {
-          if (signal?.aborted) throw error
-          return { query, error }
-        }
-      }))
-    : Promise.resolve([])
-
-  const [rawEmbedResult, extraEmbedResults] = await Promise.all([rawEmbedPromise, extraEmbedPromise])
-  if (rawEmbedResult?.aborted || (signal?.aborted && rawEmbedResult?.error)) {
-    throw rawEmbedResult?.error ?? new Error('Retrieval aborted')
-  }
-  const embeddingResults = [
-    ...(rawEmbedResult ? [rawEmbedResult] : []),
-    ...extraEmbedResults
-  ]
-  const embeddingsByQuery = new Map<string, number[]>()
-  const embeddingErrors: unknown[] = []
-  for (const result of embeddingResults) {
-    if ('embedding' in result && result.embedding) {
-      embeddingsByQuery.set(result.query, result.embedding)
-    } else if ('error' in result) {
-      embeddingErrors.push(result.error)
-    }
-  }
-  if (embeddingErrors.length > 0) {
-    const outcome = embeddingsByQuery.size > 0 ? 'continuing with successful embeddings' : 'failing closed (embedding_unavailable)'
-    console.error(`[claude-memory] ${embeddingErrors.length}/${embeddingQueries.length} embedding request(s) failed; ${outcome}:`, embeddingErrors[0])
-  }
-  const rawPromptEmbedding = rawSemanticQuery ? embeddingsByQuery.get(rawSemanticQuery) : undefined
-  const embeddings = semanticQueries
-    .map(query => embeddingsByQuery.get(query))
-    .filter((embedding): embedding is number[] => Boolean(embedding))
-  const suppressionEmbedding = embeddings[0] ?? rawPromptEmbedding
-
-  const suppressionResolution = await resolveSuppressedIds({
-    sessionId: input.sessionId,
+  return runStage1Stage2Retrieval({
+    input,
+    cleanPrompt,
     session,
-    embedding: suppressionEmbedding,
-    settings,
-    sessionStore: deps.sessionStore,
-    skipWriteback: input.skipSuppressionWriteback === true || Boolean(signal?.aborted),
-    stateVersion: suppressionStateVersion
-  })
-  const suppressedIds = suppressionResolution.ids
-  suppressionStateVersion = suppressionResolution.stateVersion
-
-  const candidateLimit = Math.max(input.injectionConfig.maxRecords * 3, input.injectionConfig.maxRecords)
-  const searchQualifiedResult = await searchRankedCandidates({
-    rawKeywordQueries,
-    signalKeywordQueries,
-    plannedKeywordQueries,
-    settings,
-    project,
-    ancestorProjects,
-    linkedWorkspaces,
-    onlySharedScopes,
-    semanticProject: input.semanticProject,
-    semanticAncestorProjects: input.semanticAncestorProjects,
-    embeddings,
-    rawPromptEmbedding,
-    maxTimestamp: input.maxTimestamp,
-    sourceLimit: candidateLimit,
-    resultLimit: candidateLimit,
-    signal,
-    diagnostic
-  }, deps.store)
-  let results = searchQualifiedResult.results
-  const signalKeywordMatchIds = searchQualifiedResult.signalKeywordMatchIds ?? new Set<string>()
-  const searchNearMisses = diagnostic ? new Map<string, NearMissRecord>() : null
-  if (diagnostic && searchNearMisses) {
-    mergeNearMisses(searchNearMisses, searchQualifiedResult.nearMisses)
-  }
-
-  const hasAnyEmbedding = Boolean(rawPromptEmbedding || embeddings.length > 0)
-  const embeddingUnavailable =
-    settings.fallbackKeywordSemanticFloor !== false && embeddingQueries.length > 0 && !hasAnyEmbedding
-  if (embeddingUnavailable) {
-    if (diagnostic && searchNearMisses) {
-      for (const result of results) {
-        searchNearMisses.set(result.record.id, {
-          record: result,
-          exclusionReasons: [buildExclusionReason('similarity_below_threshold', settings.minSemanticSimilarity, 0)]
-        })
-      }
-    }
-    results = []
-  } else if (settings.fallbackKeywordSemanticFloor && hasAnyEmbedding && settings.minSemanticSimilarity > 0) {
-    const floored = results.filter(result =>
-      result.similarity >= settings.minSemanticSimilarity
-      || signalKeywordMatchIds.has(result.record.id)
-    )
-    if (diagnostic && searchNearMisses) {
-      for (const result of results) {
-        if (!floored.includes(result)) {
-          searchNearMisses.set(result.record.id, {
-            record: result,
-            exclusionReasons: [buildExclusionReason('similarity_below_threshold', settings.minSemanticSimilarity, result.similarity)]
-          })
-        }
-      }
-    }
-    results = floored
-  }
-
-  if (diagnostic && searchNearMisses) {
-    for (const result of results) {
-      searchNearMisses.delete(result.record.id)
-    }
-  }
-
-  if ((rawPromptEmbedding || embeddings.length > 0) && results.length > 0 && settings.semanticAnchorThreshold > 0) {
-    const rawSimilarities = new Map<string, number>()
-    let maxRawSimilarity = 0
-    if (rawPromptEmbedding) {
-      for (const result of results) {
-        const candidateEmbedding = result.record.embedding
-        const similarity = candidateEmbedding && candidateEmbedding.length > 0
-          ? cosineSimilarity(rawPromptEmbedding, candidateEmbedding)
-          : 0
-        rawSimilarities.set(result.record.id, similarity)
-        maxRawSimilarity = Math.max(maxRawSimilarity, similarity)
-      }
-    }
-
-    if (!rawPromptEmbedding || maxRawSimilarity < settings.semanticAnchorThreshold) {
-      const rawKeywordMatchIds = searchQualifiedResult.rawKeywordMatchIds ?? new Set<string>()
-      const rawKeywordQualificationScores = searchQualifiedResult.rawKeywordQualificationScores ?? new Map<string, number>()
-      const survivors = results.filter(result =>
-        (
-          signalKeywordMatchIds.has(result.record.id)
-          || (
-            rawKeywordMatchIds.has(result.record.id)
-            && (rawKeywordQualificationScores.get(result.record.id) ?? 0) >= settings.minScore
-            && (!settings.fallbackKeywordSemanticFloor || (rawSimilarities.get(result.record.id) ?? 0) >= settings.minSemanticSimilarity)
-          )
-        )
-        && (
-          (Boolean(project) && result.record.project === project)
-          || (result.record.project ? ancestorProjects.includes(result.record.project) : false)
-          || (result.record.project ? linkedWorkspaces.includes(result.record.project) : false)
-          || result.record.scope === 'global'
-          || result.record.scope === 'environment'
-        )
-      )
-      const suppressed = results.filter(result => !survivors.includes(result))
-      const suppressedCount = suppressed.length
-      const survivorCount = survivors.length
-      const outcome = survivorCount > 0
-        ? `keeping ${survivorCount} keyword survivor${survivorCount === 1 ? '' : 's'}; ${suppressedCount} candidate${suppressedCount === 1 ? '' : 's'} suppressed`
-        : `injecting nothing (${suppressedCount} candidate${suppressedCount === 1 ? '' : 's'} suppressed)`
-      const anchorDetail = rawPromptEmbedding
-        ? `max raw-prompt similarity ${maxRawSimilarity.toFixed(3)} < threshold ${settings.semanticAnchorThreshold.toFixed(3)}`
-        : 'raw-prompt embedding unavailable while expanded embeddings succeeded'
-      console.error(`[claude-memory] Semantic anchor gate: ${anchorDetail}; ${outcome}`)
-      if (diagnostic && searchNearMisses) {
-        for (const result of suppressed) {
-          searchNearMisses.set(result.record.id, {
-            record: result,
-            exclusionReasons: [buildExclusionReason(
-              'semantic_anchor_gate',
-              settings.semanticAnchorThreshold,
-              rawSimilarities.get(result.record.id) ?? 0
-            )]
-          })
-        }
-      }
-      results = survivors
-    }
-  }
-
-  if (results.length > 0 && settings.enableRelationExpansion) {
-    results = await expandViaRelationsCore(results, deps.store, settings, {
-      project,
-      ancestorProjects,
-      linkedWorkspaces,
-      onlySharedScopes,
-      maxTimestamp: input.maxTimestamp,
-      normalizeProject: deps.normalizeProject
-    })
-    if (settings.minExpandedScore > 0) {
-      if (diagnostic && searchNearMisses) {
-        for (const result of results) {
-          if (result.via && result.score < settings.minExpandedScore) {
-            searchNearMisses.set(result.record.id, {
-              record: result,
-              exclusionReasons: [buildExclusionReason('score_below_threshold', settings.minExpandedScore, result.score)]
-            })
-          }
-        }
-      }
-      results = results.filter(result => !result.via || result.score >= settings.minExpandedScore)
-    }
-  }
-
-  let suppressionExclusions: NearMissRecord[] = []
-  if (suppressedIds.size > 0) {
-    const suppressionResult = applyRecentlyInjectedSuppression(results, suppressedIds, settings)
-    results = suppressionResult.results
-    suppressionExclusions = suppressionResult.exclusions
-    if (diagnostic && searchNearMisses) {
-      mergeNearMisses(searchNearMisses, suppressionExclusions)
-    }
-  }
-
-  const queryInfo: DiagnosticQueryInfo | undefined = diagnostic
-    ? {
-        semanticQuery: semanticQuery || '',
-        keywordQueries,
-        effectivePrompt,
-        haikuUsed: queryPlan !== null
-      }
-    : undefined
-
-  const searchDiagnostics = diagnostic
-    ? {
-        qualified: results,
-        nearMisses: Array.from(searchNearMisses?.values() ?? [])
-          .sort((a, b) => b.record.similarity - a.record.similarity),
-        queryInfo
-      }
-    : undefined
-
-  let mmrExclusions: NearMissRecord[] = []
-  let finalResults = results
-  if (results.length > 1) {
-    if (diagnostic) {
-      const mmrResult = applyMMR(results, settings.mmrLambda, input.injectionConfig.maxRecords, { diagnostic: true })
-      if (mmrResult.selected.length !== results.length) {
-        console.error(`[claude-memory] MMR reranked ${results.length} -> ${mmrResult.selected.length} results`)
-      }
-      finalResults = mmrResult.selected
-      mmrExclusions = mmrResult.exclusions
-    } else {
-      const diverseResults = applyMMR(results, settings.mmrLambda, input.injectionConfig.maxRecords)
-      if (diverseResults.length !== results.length) {
-        console.error(`[claude-memory] MMR reranked ${results.length} -> ${diverseResults.length} results`)
-      }
-      finalResults = diverseResults
-    }
-  }
-
-  return {
-    results: finalResults,
-    promptEmbedding: suppressionEmbedding,
     suppressionStateVersion,
-    stage1Candidates: searchQualifiedResult.results,
-    telemetry: {
-      pipeline: 'legacy',
-      project,
-      stage1CandidateCount: searchQualifiedResult.results.length,
-      bm25HitCount: searchQualifiedResult.results.filter(r => r.keywordMatch).length,
-      vectorHitCount: searchQualifiedResult.results.filter(r => r.similarity > 0).length,
-      suppressedCount: suppressionExclusions.length,
-      rerankerCalled: false,
-      rerankerAbstained: finalResults.length === 0,
-      rerankerFallback: false,
-      ...(embeddingUnavailable ? { abstainReason: 'embedding_unavailable' } : {})
-    },
-    diagnostics: diagnostic
-      ? {
-          search: searchDiagnostics ?? { qualified: [], nearMisses: [] },
-          mmrExclusions
-        }
-      : undefined
-  }
-}
-
-async function loadEntityVocabularyFromStore(deps: CoreRetrievalDeps): Promise<ReadonlySet<string>> {
-  if (deps.loadEntityVocabulary) {
-    return deps.loadEntityVocabulary()
-  }
-  const vocabulary = new Set<string>()
-  try {
-    for await (const record of deps.store.iterate({ filter: { excludeDeprecated: true } })) {
-      for (const entity of record.entities ?? []) vocabulary.add(entity)
-    }
-  } catch (error) {
-    console.error('[claude-memory] Entity vocabulary load failed; needles fall back to shape heuristics:', error)
-  }
-  return vocabulary
+    deps,
+    signal,
+    deadlineMs
+  })
 }
 
 async function updateRetrievalPromptState(
@@ -1365,181 +982,6 @@ export function applyRecentlyInjectedSuppression(
     results: mode === 'soft' ? sortByScore(results) : results,
     exclusions
   }
-}
-
-type RelationExpansionCandidate = {
-  targetId: string
-  parent: HybridSearchResult
-  kind: RelationKind
-  hop: number
-  rootScore: number
-  rootSimilarity: number
-  cumulativeWeight: number
-  score: number
-  similarity: number
-}
-
-type RelationExpansionFrontierEntry = {
-  result: HybridSearchResult
-  rootScore: number
-  rootSimilarity: number
-  cumulativeWeight: number
-}
-
-export async function expandViaRelationsCore(
-  initialResults: HybridSearchResult[],
-  store: Pick<MemoryStore, 'getByIds'>,
-  settings: Pick<RetrievalSettings, 'maxRelationHops' | 'maxRelationExpansions' | 'relationHopDecay' | 'enableEntityEdges'>,
-  scope?: {
-    project?: string
-    ancestorProjects?: string[]
-    linkedWorkspaces?: string[]
-    onlySharedScopes?: boolean
-    maxTimestamp?: number
-    normalizeProject?: (projectPath: string) => string
-  }
-): Promise<HybridSearchResult[]> {
-  const maxHops = Math.max(0, Math.trunc(settings.maxRelationHops))
-  const maxExpansions = Math.max(0, Math.trunc(settings.maxRelationExpansions))
-  const hopDecay = Math.min(1, Math.max(0.1, settings.relationHopDecay))
-  if (initialResults.length === 0 || maxHops <= 0 || maxExpansions <= 0) return initialResults
-
-  const normalizeProject = scope?.normalizeProject ?? ((p: string) => p)
-
-  const byId = new Map<string, HybridSearchResult>()
-  for (const result of initialResults) {
-    byId.set(result.record.id, result)
-  }
-
-  let frontier: RelationExpansionFrontierEntry[] = initialResults.map(result => ({
-    result,
-    rootScore: result.score,
-    rootSimilarity: result.similarity,
-    cumulativeWeight: 1
-  }))
-  const expanded: HybridSearchResult[] = []
-
-  const canonicalScopeProject = scope?.project ? normalizeProject(scope.project) : undefined
-  const canonicalAncestorProjects = scope?.ancestorProjects
-    ? new Set(scope.ancestorProjects.map(ancestor => normalizeProject(ancestor)))
-    : undefined
-  const canonicalLinkedWorkspaces = scope?.linkedWorkspaces
-    ? new Set(scope.linkedWorkspaces.map(workspace => normalizeProject(workspace)))
-    : undefined
-
-  for (let hop = 1; hop <= maxHops && expanded.length < maxExpansions; hop += 1) {
-    const candidatesById = new Map<string, RelationExpansionCandidate>()
-
-    for (const parent of frontier) {
-      for (const relation of parent.result.record.relations ?? []) {
-        if (!relation.targetId || relation.weight <= 0) continue
-        if (relation.kind === 'shares_entity' && !settings.enableEntityEdges) continue
-        if (byId.has(relation.targetId)) continue
-
-        const decay = Math.pow(hopDecay, hop)
-        const cumulativeWeight = parent.cumulativeWeight * relation.weight
-        const score = parent.rootScore * cumulativeWeight * decay
-        if (score <= 0) continue
-
-        const candidate: RelationExpansionCandidate = {
-          targetId: relation.targetId,
-          parent: parent.result,
-          kind: relation.kind,
-          hop,
-          rootScore: parent.rootScore,
-          rootSimilarity: parent.rootSimilarity,
-          cumulativeWeight,
-          score,
-          similarity: Math.max(0, Math.min(1, parent.rootSimilarity * cumulativeWeight * decay))
-        }
-        const existing = candidatesById.get(relation.targetId)
-        if (!existing || candidate.score > existing.score) {
-          candidatesById.set(relation.targetId, candidate)
-        }
-      }
-    }
-
-    if (candidatesById.size === 0) break
-
-    let fetchedRecords: MemoryRecord[]
-    try {
-      fetchedRecords = await store.getByIds([...candidatesById.keys()], { includeEmbeddings: true })
-    } catch (error) {
-      console.error('[claude-memory] Relation expansion lookup failed:', error)
-      break
-    }
-
-    const recordsById = new Map(fetchedRecords.map(record => [record.id, record]))
-    const nextFrontier: RelationExpansionFrontierEntry[] = []
-    const candidates = Array.from(candidatesById.values())
-      .sort((a, b) => {
-        if (b.score !== a.score) return b.score - a.score
-        return a.targetId.localeCompare(b.targetId)
-      })
-
-    for (const candidate of candidates) {
-      if (expanded.length >= maxExpansions) break
-      if (byId.has(candidate.targetId)) continue
-
-      const record = recordsById.get(candidate.targetId)
-      if (!record || record.deprecated) continue
-      if (
-        typeof scope?.maxTimestamp === 'number'
-        && Number.isFinite(scope.maxTimestamp)
-        && typeof record.timestamp === 'number'
-        && record.timestamp >= scope.maxTimestamp
-      ) {
-        continue
-      }
-      if (canonicalScopeProject) {
-        if (record.scope !== 'global' && record.scope !== 'environment' && record.project) {
-          const canonicalRecordProject = normalizeProject(record.project)
-          const canonicalParentProject = candidate.parent.record.scope !== 'global'
-            && candidate.parent.record.scope !== 'environment'
-            && candidate.parent.record.project
-            ? normalizeProject(candidate.parent.record.project)
-            : undefined
-          if (
-            canonicalRecordProject !== canonicalScopeProject
-            && !(canonicalAncestorProjects?.has(canonicalRecordProject))
-            && !(canonicalLinkedWorkspaces?.has(canonicalRecordProject))
-            && canonicalParentProject !== canonicalRecordProject
-          ) {
-            continue
-          }
-        }
-      } else if (scope?.onlySharedScopes) {
-        if (record.scope !== 'global' && record.scope !== 'environment') {
-          continue
-        }
-      }
-
-      const result: HybridSearchResult = {
-        record,
-        score: candidate.score,
-        similarity: candidate.similarity,
-        keywordMatch: false,
-        via: {
-          parentId: candidate.parent.record.id,
-          kind: candidate.kind,
-          hop: candidate.hop
-        }
-      }
-      byId.set(record.id, result)
-      expanded.push(result)
-      nextFrontier.push({
-        result,
-        rootScore: candidate.rootScore,
-        rootSimilarity: candidate.rootSimilarity,
-        cumulativeWeight: candidate.cumulativeWeight
-      })
-    }
-
-    frontier = nextFrontier
-    if (frontier.length === 0) break
-  }
-
-  return [...initialResults, ...expanded]
 }
 
 export type MMRDiagnosticResult = {
@@ -1761,123 +1203,6 @@ export function extractFallbackKeywords(cleanPrompt: string, maxKeywords = Numbe
   }
 
   return keywords
-}
-
-export function normalizeKeywordQueries(
-  queries: string[],
-  fallback: string,
-  settings: Pick<RetrievalSettings, 'maxKeywordQueries'>,
-  resolvedQuery?: string
-): string[] {
-  const rawMax = settings.maxKeywordQueries
-  if (Number.isNaN(rawMax) || rawMax <= 0) return []
-  const maxQueries = rawMax === Number.POSITIVE_INFINITY
-    ? Number.POSITIVE_INFINITY
-    : Math.floor(rawMax)
-  if (maxQueries <= 0) return []
-
-  const trimmed = queries.map(query => query.trim()).filter(query => query.length > 0)
-  const seenLower = new Set<string>()
-  const deduped: string[] = []
-
-  for (const entry of trimmed) {
-    const key = entry.toLowerCase()
-    if (seenLower.has(key)) continue
-    deduped.push(entry)
-    seenLower.add(key)
-  }
-
-  const resolvedTokens = (resolvedQuery || '').split(/\s+/).map(w => w.replace(/[^\w]/g, ''))
-  const properNouns = new Set(
-    resolvedTokens.filter(w => w.length >= 2 && /^[A-Z]/.test(w)).map(w => w.toLowerCase())
-  )
-  const result: string[] = []
-  for (const query of deduped) {
-    result.push(query)
-    const words = query.split(/\s+/)
-    if (words.length < 2) continue
-    for (const word of words) {
-      const lower = word.toLowerCase()
-      if (lower.length >= 2 && properNouns.has(lower) && !seenLower.has(lower)) {
-        result.push(lower)
-        seenLower.add(lower)
-      }
-    }
-  }
-
-  if (result.length === 0 && fallback.trim()) {
-    result.push(...extractFallbackKeywords(fallback, maxQueries))
-  }
-
-  if (result.length <= maxQueries) return result
-  return result.slice(0, maxQueries)
-}
-
-export function normalizeSemanticQuery(
-  semanticQuery: string,
-  _signals: ContextSignals,
-  settings: Pick<RetrievalSettings, 'maxSemanticQueryChars'>
-): string {
-  const trimmed = semanticQuery.trim()
-  if (!trimmed) return ''
-  return truncateText(trimmed, settings.maxSemanticQueryChars)
-}
-
-export function normalizeSemanticQueries(
-  semanticQueries: string[],
-  signals: ContextSignals,
-  settings: Pick<RetrievalSettings, 'maxSemanticQueryChars'>
-): string[] {
-  const seen = new Set<string>()
-  const normalized: string[] = []
-  for (const query of semanticQueries) {
-    const entry = normalizeSemanticQuery(query, signals, settings)
-    if (!entry) continue
-    const key = entry.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    normalized.push(entry)
-  }
-  return normalized
-}
-
-export function buildKeywordQueries(
-  signals: ContextSignals,
-  cleanPrompt: string,
-  settings: Pick<RetrievalSettings, 'maxKeywordErrors' | 'maxKeywordCommands' | 'maxKeywordQueries' | 'enableEntityKeywords'>,
-  entityVocabulary?: ReadonlySet<string>
-): string[] {
-  const maxQueries = Number.isFinite(settings.maxKeywordQueries) && settings.maxKeywordQueries > 0
-    ? Math.floor(settings.maxKeywordQueries)
-    : 0
-  if (maxQueries === 0) return []
-
-  const maxErrors = Number.isFinite(settings.maxKeywordErrors) && settings.maxKeywordErrors > 0
-    ? Math.floor(settings.maxKeywordErrors)
-    : 0
-  const maxCommands = Number.isFinite(settings.maxKeywordCommands) && settings.maxKeywordCommands > 0
-    ? Math.floor(settings.maxKeywordCommands)
-    : 0
-  const errorQueries = signals.errors.slice(0, maxErrors)
-  const commandQueries = signals.commands.slice(0, maxCommands)
-  const queries = [...errorQueries, ...commandQueries]
-
-  if (queries.length === 0 && cleanPrompt.trim()) {
-    queries.push(...extractFallbackKeywords(cleanPrompt, maxQueries))
-  }
-
-  const base = queries.length <= maxQueries
-    ? queries
-    : queries.slice(0, maxQueries)
-  if (!settings.enableEntityKeywords) return base
-
-  const seen = new Set(base.map(query => query.toLowerCase()))
-  for (const needle of extractEntityNeedles(cleanPrompt, ENTITY_NEEDLE_CAP, entityVocabulary)) {
-    if (seen.has(needle)) continue
-    seen.add(needle)
-    base.push(needle)
-  }
-  return base
 }
 
 export function buildSemanticQuery(

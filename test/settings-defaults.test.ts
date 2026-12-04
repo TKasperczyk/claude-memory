@@ -9,10 +9,10 @@ import { validateSettingValue } from '../src/lib/settings.js'
 describe('retrieval and maintenance setting defaults', () => {
   it('uses the empirically selected semantic thresholds and query cap', () => {
     expect(DEFAULT_RETRIEVAL_SETTINGS.minSemanticSimilarity).toBe(0.65)
-    expect(DEFAULT_RETRIEVAL_SETTINGS.semanticAnchorThreshold).toBe(0.65)
+    expect(DEFAULT_RETRIEVAL_SETTINGS.stage1MinSimilarity).toBe(0.45)
     expect(DEFAULT_RETRIEVAL_SETTINGS.maxSemanticQueryChars).toBe(1200)
-    expect(RETRIEVAL_FIELDS.find(field => field.key === 'semanticAnchorThreshold')?.description).toContain(
-      'qualified raw-keyword matches survive'
+    expect(RETRIEVAL_FIELDS.find(field => field.key === 'stage1MinSimilarity')?.description).toContain(
+      'Stage-1 high-recall search'
     )
   })
 

@@ -325,7 +325,7 @@ function commitFreshInjectionAndFormat(params: {
         cwd: effectiveCwd ?? ctx.cwd ?? null,
         kind,
         status: 'injected',
-        pipeline: pipeline ?? telemetry?.pipeline ?? (kind === 'failure' ? 'failure-bm25' : 'legacy'),
+        pipeline: pipeline ?? telemetry?.pipeline ?? (kind === 'failure' ? 'failure-bm25' : 'stage2-rerank'),
         triggerPreview: triggerPreview ?? promptText ?? '',
         ...(kind === 'prompt' && promptText !== undefined
           ? { firstPromptCandidate: promptText }

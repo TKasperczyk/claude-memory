@@ -47,38 +47,21 @@ Five types of extractable knowledge:
 
 ## Retrieval Pipeline
 
-When a user prompt arrives, the pre-prompt hook runs this pipeline:
+When a user prompt arrives, the pre-prompt hook runs a two-stage pipeline:
 
-1. **Query planning** — Extracts keyword queries from the prompt (error messages, commands, key terms). Optionally uses Haiku for smarter query generation.
-2. **Keyword search** — Runs multiple keyword queries against LanceDB (text match, no embeddings)
-3. **Semantic search** — Embeds the prompt and finds similar vectors. Drops results below `minSemanticSimilarity`.
-4. **Unified scoring** — All candidates are re-scored:
-   ```
-   similarityScale = min(similarity / minSemanticSimilarity, 1)
-   score = similarity × semanticWeight
-         + (keywordMatch ? keywordBonus × similarityScale : 0)
-         + usageRatio × usageRatioWeight
-         + (projectMatch ? projectMatchBonus : 0)
-   ```
-   - `similarity`: cosine similarity (0–1), computed for all candidates including keyword matches
-   - `semanticWeight`: fixed weighting for the semantic contribution
-   - `keywordBonus`: configured boost for keyword matches, scaled by similarity up to the `minSemanticSimilarity` threshold; if that threshold is disabled, the full bonus applies
-   - `usageRatio`: usageCount / retrievalCount, clamped and weighted by the configured `usageRatioWeight`
-   - `projectMatchBonus`: configured flat boost when a record's project exactly matches the active project
-5. **Score filtering** — Drops candidates below `minScore` (default 0.45)
-6. **MMR reranking** — Maximal Marginal Relevance balances relevance vs diversity:
-   ```
-   mmr = lambda × relevance − (1 − lambda) × maxSimilarityToAlreadySelected
-   ```
-   `mmrLambda` = 0.7 means 70% relevance, 30% diversity penalty
-7. **Token budgeting** — Caps output at `maxRecords` and `maxTokens`
+1. **Stage-1 hybrid recall** - Combines vector similarity search (embedding the raw prompt with threshold `stage1MinSimilarity`) and BM25 keyword search (extracted error/command signals plus fallback keywords), scoped to the active project plus `global`/`environment` memories.
+2. **Unified scoring & session suppression** - Scores candidates using semantic similarity, keyword match bonus, smoothed usage ratio (`usageRatioWeight`), and `projectMatchBonus`, then applies session-level topic suppression (`enableTopicSuppression`, `suppressionMode`, `suppressionPenalty`, `recentlyInjectedWindow`).
+3. **Stage-2 LLM reranking** - Sends the top `rerankCandidateLimit` candidates (with recent transcript turns when available) to the reranker model (`rerankModel`, bounded by `rerankTimeoutMs`), which selects up to `rerankMaxRecords` relevant memories or abstains when none apply.
+4. **MMR fallback** - If the reranker is unavailable or times out, falls back to filtering candidates by `minSemanticSimilarity` and `minScore` and running Maximal Marginal Relevance (`mmrLambda`) to balance relevance vs diversity.
+5. **Token budgeting** - Caps injected output at `maxRecords` and `maxTokens`.
 
 **Why a memory might be missed:**
-- Cosine similarity too low → increase `maxSemanticQueryChars` or rephrase
-- Below `minScore` → lower the threshold or check if the memory content actually matches
-- MMR-deduplicated → another similar memory was preferred. Raise `mmrLambda` toward 1.0 to favor relevance over diversity
-- Filtered by project scope → memory is project-scoped but user is in a different project
-- Deprecated → memory was marked deprecated by maintenance
+- Stage-1 cosine similarity below `stage1MinSimilarity` -> lower `stage1MinSimilarity` or rephrase
+- Stage-2 reranker abstained -> the reranker judged the candidate not actionable for the prompt (`rerank_abstained`)
+- Suppressed in session -> memory was recently injected (`enableTopicSuppression` / `recentlyInjectedWindow`)
+- Fallback threshold or MMR -> when reranking falls back, candidates below `minSemanticSimilarity`/`minScore` or duplicates under `mmrLambda` are dropped
+- Filtered by project scope -> memory is project-scoped but user is in a different project
+- Deprecated -> memory was marked deprecated by maintenance
 
 ## Usage Tracking
 
@@ -117,7 +100,7 @@ When a user prompt arrives, the pre-prompt hook runs this pipeline:
 3. Delete the others, or suggest running consolidation maintenance
 
 **Tuning retrieval**
-- Too few results: lower `minScore`, lower `minSemanticSimilarity`, increase `maxRecords`
+- Too few results: lower `stage1MinSimilarity`, raise `rerankCandidateLimit` or `rerankMaxRecords`, or increase `maxRecords`
 - Too many irrelevant results: raise `minScore`, raise `minSemanticSimilarity`
 - Results too similar: lower `mmrLambda` (increases diversity penalty, filters out near-duplicates)
 - Good memories ranked low: increase `usageRatioWeight` to boost well-rated memories

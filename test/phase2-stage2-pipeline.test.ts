@@ -63,8 +63,6 @@ function makeRec(id: string, what: string, vecVal: number): MemoryRecord {
 
 const STAGE2_SETTINGS: RetrievalSettings = {
   ...DEFAULT_SETTINGS,
-  enablePostRetrievalRerank: true,
-  enableHaikuRetrieval: true, // must be skipped when enablePostRetrievalRerank is true
   stage1MinSimilarity: 0.45,
   rerankCandidateLimit: 18,
   rerankMaxRecords: 3,

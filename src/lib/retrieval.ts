@@ -3,17 +3,12 @@ import {
   CONTEXT_PREAMBLE,
   applyMMR,
   applyRecentlyInjectedSuppression,
-  buildKeywordQueries,
   computeEmbeddingTimeoutMs,
   computeUnifiedScore,
   cosineSimilarity,
-  expandViaRelationsCore,
   extractFallbackKeywords,
-  normalizeKeywordQueries,
-  normalizeSemanticQueries,
   retrieveContextCore,
   systemClock,
-  type HybridSearchResult,
   type RetrievalDiagnostics,
   type RetrievalRequest,
   type RetrievalResult,
@@ -32,7 +27,7 @@ import {
   createLocalTokenUsageRecorder,
   createLocalTranscriptProvider
 } from './core-adapters.js'
-import { closeLanceDB, initLanceDB, iterateRecords } from './lancedb.js'
+import { closeLanceDB, initLanceDB } from './lancedb.js'
 import { canonicalizePath } from './paths.js'
 import { isStrictCatchAllRoot, resolveRetrievalScope } from './scope-attribution.js'
 import { loadSettings } from './settings.js'
@@ -42,13 +37,10 @@ export {
   UNIFIED_SEMANTIC_WEIGHT,
   applyMMR,
   applyRecentlyInjectedSuppression,
-  buildKeywordQueries,
   computeEmbeddingTimeoutMs,
   computeUnifiedScore,
   cosineSimilarity,
   extractFallbackKeywords,
-  normalizeKeywordQueries,
-  normalizeSemanticQueries,
   type RetrievalDiagnostics,
   type RetrievalRequest,
   type RetrievalResult,
@@ -76,37 +68,6 @@ function applySettingsToConfig(config: Config, settings: RetrievalSettings): Con
       maxTokens: settings.maxTokens
     }
   }
-}
-
-const entityVocabularyCache = new Map<string, ReadonlySet<string>>()
-
-async function loadEntityVocabulary(config: Config): Promise<ReadonlySet<string>> {
-  const key = `${config.lancedb.directory}::${config.lancedb.table}`
-  const cached = entityVocabularyCache.get(key)
-  if (cached) return cached
-
-  const vocabulary = new Set<string>()
-  try {
-    for await (const record of iterateRecords({ filter: 'deprecated = false' }, config)) {
-      for (const entity of record.entities ?? []) vocabulary.add(entity)
-    }
-  } catch (error) {
-    console.error('[claude-memory] Entity vocabulary load failed; needles fall back to shape heuristics:', error)
-  }
-  entityVocabularyCache.set(key, vocabulary)
-  return vocabulary
-}
-
-export async function expandViaRelations(
-  initialResults: HybridSearchResult[],
-  config: Config,
-  settings: Pick<RetrievalSettings, 'maxRelationHops' | 'maxRelationExpansions' | 'relationHopDecay' | 'enableEntityEdges'>,
-  scope?: { project?: string; ancestorProjects?: string[]; linkedWorkspaces?: string[]; onlySharedScopes?: boolean; maxTimestamp?: number }
-): Promise<HybridSearchResult[]> {
-  return expandViaRelationsCore(initialResults, createLanceDbMemoryStore(config), settings, {
-    ...scope,
-    normalizeProject: canonicalizePath
-  })
 }
 
 /**
@@ -166,8 +127,6 @@ export async function retrieveContext(
       sessionStore: createLocalSessionSuppressionStore(tableName, runtimeConfig.embeddings.dimensions),
       tokenUsage: createLocalTokenUsageRecorder(tableName),
       transcriptProvider: createLocalTranscriptProvider(input.transcriptPath),
-      loadEntityVocabulary: () => loadEntityVocabulary(runtimeConfig),
-      normalizeProject: canonicalizePath,
       initStore: () => initLanceDB(runtimeConfig),
       closeStore: () => closeLanceDB(),
       closeOnTimeout: options.closeOnTimeout === true,

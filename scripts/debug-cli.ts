@@ -370,7 +370,7 @@ async function cmdStats(): Promise<void> {
 async function cmdSearch(args: string[]): Promise<void> {
   const query = args[0]
   if (!query) {
-    console.error(`${c.red}Usage:${c.reset} pnpm debug search <query> [--cwd <path>] [--no-haiku] [--max-records <n>] [--min-score <n>] [--mmr-lambda <n>]`)
+    console.error(`${c.red}Usage:${c.reset} pnpm debug search <query> [--cwd <path>] [--max-records <n>] [--min-score <n>] [--mmr-lambda <n>]`)
     process.exit(1)
   }
 
@@ -378,9 +378,6 @@ async function cmdSearch(args: string[]): Promise<void> {
   const cwd = flagStr('cwd', process.cwd())!
   const settingsOverride: Partial<RetrievalSettings> = {}
 
-  if (flagBool('haiku') === false) {
-    settingsOverride.enableHaikuRetrieval = false
-  }
   const maxRecords = flagNum('max-records')
   if (maxRecords !== undefined) settingsOverride.maxRecords = maxRecords
   const minScore = flagNum('min-score')
@@ -1547,7 +1544,6 @@ ${c.cyan}Global Options:${c.reset}
 
 ${c.cyan}Search Options:${c.reset}
   --cwd <path>              Working directory (default: cwd)
-  --no-haiku                Disable Haiku query planning
   --max-records <n>         Override maxRecords setting
   --min-score <n>           Override minScore setting
   --mmr-lambda <n>          Override mmrLambda setting

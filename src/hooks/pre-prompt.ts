@@ -321,7 +321,7 @@ export async function main(runtimeOverrides: Partial<PrePromptRuntime> = {}): Pr
     }
     const tel = result.telemetry
     const baseTelemetry = {
-      pipeline: tel?.pipeline ?? (settings.enablePostRetrievalRerank ? 'stage2-rerank' : 'legacy'),
+      pipeline: tel?.pipeline ?? 'stage2-rerank',
       project: tel?.project ?? projectRoot,
       errorSignalCount: result.signals.errors.length,
       commandSignalCount: result.signals.commands.length,

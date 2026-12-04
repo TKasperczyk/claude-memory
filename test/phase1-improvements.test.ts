@@ -45,12 +45,11 @@ describe('Phase 1 architectural improvements', () => {
     expect(AUTO_MAINTENANCE_OPERATIONS).toContain('stale-check')
   })
 
-  it('uses Phase 1 defaults for hard compaction ledger, fallback floor, smoothed nudge, and Sonnet maintenance model', () => {
+  it('uses Phase 1 defaults for hard compaction ledger, smoothed nudge, and Sonnet maintenance model', () => {
     const defaults = getDefaultSettings()
     expect(defaults.suppressionMode).toBe('hard')
     expect(defaults.topicChangeThreshold).toBe(0)
     expect(defaults.recentlyInjectedWindow).toBe(200)
-    expect(defaults.fallbackKeywordSemanticFloor).toBe(true)
     expect(defaults.usageRatioWeight).toBeLessThanOrEqual(0.1)
     expect(defaults.maintenanceModel).toBe('claude-sonnet-5-5')
     expect(defaults.currentnessNoChangeBackoffDays).toBe(90)

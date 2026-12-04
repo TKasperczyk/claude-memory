@@ -1234,6 +1234,13 @@ describe('analytics write paths — end-to-end integration', () => {
     const llm: LlmTransport = {
       async complete(req) {
         const toolName = req.tools?.[0]?.name ?? ''
+        if (toolName === 'emit_reranked_memories') {
+          return {
+            toolUse: { name: toolName, input: { selectedIndices: [0] } },
+            usage: { inputTokens: 80, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
+        }
         if (toolName.includes('record')) {
           extractionLlmEntered()
           await extractionLlmGate
@@ -1288,7 +1295,6 @@ describe('analytics write paths — end-to-end integration', () => {
         clock
       })
       adapters.settingsStore.saveSettings({
-        enablePostRetrievalRerank: false,
         extractionMinTokens: 1
       })
 

@@ -84,7 +84,6 @@ describe('sparse settings persistence and legacy v1->v2 migration', () => {
 
       // Guardrail checks: never drop deliberate opt-outs or common user customizations.
       expect(isHistoricalDefault('autoUpdateIntervalHours', 0)).toBe(false)
-      expect(isHistoricalDefault('enableHaikuRetrieval', true)).toBe(false)
       expect(isHistoricalDefault('maxRecords', 5)).toBe(false)
       expect(isHistoricalDefault('maxTokens', 2000)).toBe(false)
       expect(isHistoricalDefault('extractionModel', 'claude-opus-5-5')).toBe(false)
@@ -285,13 +284,13 @@ describe('sparse settings persistence and legacy v1->v2 migration', () => {
         // Obsolete removed keys (should be dropped)
         discoveryMaxAgeDays: 180,
         contradictionBatchSize: 15,
+        enableHaikuRetrieval: true,
         // Invalid value (should be dropped)
         staleDays: -10,
         // Genuine user customizations (must be preserved!)
         extractionModel: 'claude-opus-5-5',
         maxRecords: 5,
-        autoUpdateIntervalHours: 0,
-        enableHaikuRetrieval: true
+        autoUpdateIntervalHours: 0
       }
       const originalRaw = JSON.stringify(legacyPayload, null, 2)
       fs.writeFileSync(settingsPath, originalRaw, 'utf-8')
@@ -310,7 +309,6 @@ describe('sparse settings persistence and legacy v1->v2 migration', () => {
       expect(effectiveBeforeMigration.extractionModel).toBe('claude-opus-5-5')
       expect(effectiveBeforeMigration.maxRecords).toBe(5)
       expect(effectiveBeforeMigration.autoUpdateIntervalHours).toBe(0)
-      expect(effectiveBeforeMigration.enableHaikuRetrieval).toBe(true)
       expect(fs.readFileSync(settingsPath, 'utf-8')).toBe(originalRaw)
       expect(fs.existsSync(`${settingsPath}.bak-pre-v2`)).toBe(false)
 
@@ -321,7 +319,6 @@ describe('sparse settings persistence and legacy v1->v2 migration', () => {
       expect(dryRun.toVersion).toBe(CURRENT_SETTINGS_VERSION)
       expect(dryRun.keptKeys).toEqual([
         'maxRecords',
-        'enableHaikuRetrieval',
         'autoUpdateIntervalHours',
         'extractionModel'
       ])
@@ -342,7 +339,6 @@ describe('sparse settings persistence and legacy v1->v2 migration', () => {
       expect(migratedDisk).toEqual({
         settingsVersion: CURRENT_SETTINGS_VERSION,
         maxRecords: 5,
-        enableHaikuRetrieval: true,
         autoUpdateIntervalHours: 0,
         extractionModel: 'claude-opus-5-5'
       })

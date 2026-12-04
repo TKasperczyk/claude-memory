@@ -16,7 +16,6 @@ vi.mock('../src/lib/token-usage-events.js', () => ({
 
 import { createAnthropicClient } from '../src/lib/anthropic.js'
 import { rerankRetrievedCandidates } from '../src/lib/retrieval-reranker.js'
-import { generateRetrievalQueryPlan } from '../src/lib/retrieval-query-generator.js'
 import { reconcileIncomingRecord } from '../src/lib/write-reconciliation.js'
 import {
   closeLanceDB,
@@ -48,17 +47,6 @@ describe('Bug #6a: slow/hanging createAnthropicClient is bounded by core timeout
         keywordMatch: true
       }],
       maxRecords: 3,
-      timeoutMs: 40
-    })
-
-    expect(result).toBeNull()
-    expect(Date.now() - start).toBeLessThan(500)
-    expect(mockedCreateAnthropicClient).toHaveBeenCalledTimes(1)
-  })
-
-  it('bounds generateRetrievalQueryPlan when createAnthropicClient hangs', async () => {
-    const start = Date.now()
-    const result = await generateRetrievalQueryPlan('how do we deploy?', undefined, {
       timeoutMs: 40
     })
 

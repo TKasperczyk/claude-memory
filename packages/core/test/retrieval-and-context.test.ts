@@ -7,10 +7,7 @@ import {
   computeSmoothedUtility,
   computeUnifiedScore,
   cosineSimilarity,
-  expandViaRelationsCore,
   extractFallbackKeywords,
-  normalizeKeywordQueries,
-  buildKeywordQueries,
   retrieveContextCore,
   type DiscoveryRecord,
   type EmbeddingClient,
@@ -34,7 +31,7 @@ function makeDiscovery(id: string, what: string, embedding: number[], overrides:
   }
 }
 
-describe('retrieval scoring, MMR, suppression, relation expansion & context', () => {
+describe('retrieval scoring, MMR, suppression & context', () => {
   it('computes unified scores, smoothed utility, and cosine similarity', () => {
     const rec = makeDiscovery('r1', 'Use WAL mode', [1, 0], { retrievalCount: 10, usageCount: 5 })
     const utility = computeSmoothedUtility(rec)
@@ -82,27 +79,6 @@ describe('retrieval scoring, MMR, suppression, relation expansion & context', ()
     expect(soft.results.find(x => x.record.id === 'a')?.score).toBeCloseTo(0.45, 5)
   })
 
-  it('expands relations across hops respecting decay and max expansions', async () => {
-    const root = makeDiscovery('root', 'Root fact', [1, 0], {
-      relations: [{ targetId: 'child', kind: 'relates_to', weight: 0.8, updatedAt: '2026-01-01T00:00:00Z' }]
-    })
-    const child = makeDiscovery('child', 'Related fact', [0, 1])
-
-    const store = {
-      getByIds: async (ids: string[]) => (ids.includes('child') ? [child] : [])
-    } as unknown as MemoryStore
-
-    const expanded = await expandViaRelationsCore(
-      [{ record: root, score: 1.0, similarity: 0.9, keywordMatch: false }],
-      store,
-      { maxRelationHops: 1, maxRelationExpansions: 3, relationHopDecay: 0.5, enableEntityEdges: true },
-      { project: '/workspace/repo' }
-    )
-    expect(expanded.map(r => r.record.id)).toEqual(['root', 'child'])
-    expect(expanded[1].score).toBeCloseTo(0.4, 5)
-    expect(expanded[1].via?.parentId).toBe('root')
-  })
-
   it('runs Stage-1 -> Stage-2 rerank pipeline with mock Store, Embedder, and LlmTransport', async () => {
     const r1 = makeDiscovery('11111111-1111-1111-1111-111111111111', 'LanceDB uses Arrow IPC buffers', [1, 0])
     const r2 = makeDiscovery('22222222-2222-2222-2222-222222222222', 'Vite proxy forwards /api to port 3001', [0, 1])
@@ -132,8 +108,6 @@ describe('retrieval scoring, MMR, suppression, relation expansion & context', ()
 
     const settings: RetrievalSettings = {
       ...DEFAULT_RETRIEVAL_SETTINGS,
-      enablePostRetrievalRerank: true,
-      enableRelationExpansion: false,
       enableTopicSuppression: false
     }
 
@@ -210,8 +184,6 @@ describe('retrieval scoring, MMR, suppression, relation expansion & context', ()
 
     const settings: RetrievalSettings = {
       ...DEFAULT_RETRIEVAL_SETTINGS,
-      enablePostRetrievalRerank: true,
-      enableRelationExpansion: false,
       enableTopicSuppression: false
     }
 
@@ -262,8 +234,6 @@ describe('retrieval scoring, MMR, suppression, relation expansion & context', ()
 
     const settings: RetrievalSettings = {
       ...DEFAULT_RETRIEVAL_SETTINGS,
-      enablePostRetrievalRerank: true,
-      enableRelationExpansion: false,
       enableTopicSuppression: false
     }
 
@@ -327,8 +297,6 @@ describe('retrieval scoring, MMR, suppression, relation expansion & context', ()
 
     const settings: RetrievalSettings = {
       ...DEFAULT_RETRIEVAL_SETTINGS,
-      enablePostRetrievalRerank: true,
-      enableRelationExpansion: false,
       enableTopicSuppression: false
     }
 
@@ -440,8 +408,6 @@ describe('retrieval scoring, MMR, suppression, relation expansion & context', ()
 
     const settings: RetrievalSettings = {
       ...DEFAULT_RETRIEVAL_SETTINGS,
-      enablePostRetrievalRerank: true,
-      enableRelationExpansion: false,
       enableTopicSuppression: false,
       rerankMaxRecords: 2
     }
@@ -467,101 +433,7 @@ describe('retrieval scoring, MMR, suppression, relation expansion & context', ()
     expect(result.injectedRecords).toHaveLength(2)
   })
 
-  it('blocks project-scoped targets and env -> project -> global multi-hop leaks when onlySharedScopes is true', async () => {
-    const envSeed = makeDiscovery('env-seed', 'Shared environment fact', [1, 0], {
-      scope: 'environment',
-      project: '',
-      relations: [
-        { targetId: 'proj-secret', kind: 'relates_to', weight: 0.95, updatedAt: '2026-01-01T00:00:00Z' },
-        { targetId: 'global-direct', kind: 'relates_to', weight: 0.9, updatedAt: '2026-01-01T00:00:00Z' },
-        { targetId: 'env-direct', kind: 'relates_to', weight: 0.85, updatedAt: '2026-01-01T00:00:00Z' }
-      ]
-    })
-    const projSecret = makeDiscovery('proj-secret', 'SECRET_PROJECT_FACT', [0, 1], {
-      scope: 'project',
-      project: 'repo:secret-app',
-      relations: [
-        { targetId: 'global-via-proj', kind: 'relates_to', weight: 0.99, updatedAt: '2026-01-01T00:00:00Z' }
-      ]
-    })
-    const globalDirect = makeDiscovery('global-direct', 'Direct global fact', [0, 1], {
-      scope: 'global',
-      project: ''
-    })
-    const envDirect = makeDiscovery('env-direct', 'Direct environment fact', [0, 1], {
-      scope: 'environment',
-      project: ''
-    })
-    const globalViaProj = makeDiscovery('global-via-proj', 'Global reachable only through project', [0, 1], {
-      scope: 'global',
-      project: ''
-    })
-
-    const allById = new Map<string, DiscoveryRecord>([
-      [envSeed.id, envSeed],
-      [projSecret.id, projSecret],
-      [globalDirect.id, globalDirect],
-      [envDirect.id, envDirect],
-      [globalViaProj.id, globalViaProj]
-    ])
-
-    const store = {
-      hybridSearch: async (params: { keywordWeight: number }) =>
-        params.keywordWeight > 0
-          ? []
-          : [{ record: envSeed, score: 0.95, similarity: 0.95, keywordMatch: false }],
-      getByIds: async (ids: string[]) =>
-        ids.map(id => allById.get(id)).filter((r): r is DiscoveryRecord => Boolean(r)),
-      iterate: async function* () {}
-    } as unknown as MemoryStore
-
-    // Direct expandViaRelationsCore check (2 hops so env -> project -> global would leak without filtering)
-    const expanded = await expandViaRelationsCore(
-      [{ record: envSeed, score: 0.95, similarity: 0.95, keywordMatch: false }],
-      store,
-      { maxRelationHops: 2, maxRelationExpansions: 10, relationHopDecay: 0.8, enableEntityEdges: true },
-      { project: undefined, onlySharedScopes: true }
-    )
-    expect(expanded.map(r => r.record.id)).toEqual(['env-seed', 'global-direct', 'env-direct'])
-
-    // End-to-end legacy retrieveContextCore with onlySharedScopes: true, project: undefined
-    const embedder: EmbeddingClient = {
-      dimensions: 2,
-      embed: async texts => texts.map(() => [1, 0])
-    }
-    const settings: RetrievalSettings = {
-      ...DEFAULT_RETRIEVAL_SETTINGS,
-      enablePostRetrievalRerank: false,
-      enableRelationExpansion: true,
-      enableTopicSuppression: false,
-      maxRelationHops: 2,
-      maxRelationExpansions: 10,
-      relationHopDecay: 0.8
-    }
-
-    const res = await retrieveContextCore(
-      {
-        prompt: 'Check environment tooling configuration in /var/tmp/work',
-        cwd: '/var/tmp/work',
-        project: undefined,
-        onlySharedScopes: true,
-        signals: { errors: [], commands: [] },
-        settings,
-        injectionConfig: { maxRecords: 10, maxTokens: 4000 }
-      },
-      { store, embedder, clock: { now: () => 1_700_000_060_000 } }
-    )
-
-    const injectedIds = res.injectedRecords.map(r => r.id)
-    expect(injectedIds).toContain('env-seed')
-    expect(injectedIds).toContain('global-direct')
-    expect(injectedIds).toContain('env-direct')
-    expect(injectedIds).not.toContain('proj-secret')
-    expect(injectedIds).not.toContain('global-via-proj')
-    expect(res.context).not.toContain('SECRET_PROJECT_FACT')
-  })
-
-  it('guards applyMMR, extractFallbackKeywords, normalizeKeywordQueries, and buildKeywordQueries against NaN and <= 0 bounds', () => {
+  it('guards applyMMR and extractFallbackKeywords against NaN and <= 0 bounds', () => {
     const rec = makeDiscovery('mmr-b-1', 'Alpha fact', [1, 0])
     const candidates: HybridSearchResult[] = [
       { record: rec, similarity: 0.9, keywordMatch: false, score: 0.9 }
@@ -578,47 +450,8 @@ describe('retrieval scoring, MMR, suppression, relation expansion & context', ()
 
     for (const badMax of [Number.NaN, 0, -1, 0.5]) {
       expect(extractFallbackKeywords('alpha beta gamma', badMax)).toEqual([])
-      expect(normalizeKeywordQueries(['alpha', 'beta', 'gamma'], 'fallback', { maxKeywordQueries: badMax })).toEqual([])
     }
     expect(extractFallbackKeywords('alpha beta gamma').length).toBeGreaterThan(0)
-
-    expect(
-      buildKeywordQueries(
-        { errors: ['ENOENT'], commands: ['bun test'] },
-        'fallback query',
-        { maxKeywordErrors: -1, maxKeywordCommands: Number.NaN, maxKeywordQueries: 3, enableEntityKeywords: false }
-      )
-    ).toEqual(['fallback', 'query'])
-
-    for (const badMax of [-1, 0, Number.NaN, Number.POSITIVE_INFINITY, 0.5]) {
-      for (const enableEntityKeywords of [false, true]) {
-        expect(
-          buildKeywordQueries(
-            { errors: ['ENOENT', 'EACCES'], commands: ['bun test'] },
-            'debug failing foo_bar in src/retrieval.ts',
-            {
-              maxKeywordErrors: 2,
-              maxKeywordCommands: 2,
-              maxKeywordQueries: badMax,
-              enableEntityKeywords
-            }
-          )
-        ).toEqual([])
-      }
-    }
-
-    const boundedWithEntity = buildKeywordQueries(
-      { errors: ['ENOENT', 'EACCES'], commands: ['bun test'] },
-      'debug failing foo_bar in src/retrieval.ts',
-      {
-        maxKeywordErrors: 2,
-        maxKeywordCommands: 2,
-        maxKeywordQueries: 2,
-        enableEntityKeywords: true
-      }
-    )
-    expect(boundedWithEntity.slice(0, 2)).toEqual(['ENOENT', 'EACCES'])
-    expect(boundedWithEntity).toContain('src/retrieval.ts')
   })
 
   it('fails closed when prompt embedding is unavailable and enforces >= 0.55 similarity floor on shared scopes', async () => {
@@ -645,9 +478,7 @@ describe('retrieval scoring, MMR, suppression, relation expansion & context', ()
 
     const settings: RetrievalSettings = {
       ...DEFAULT_RETRIEVAL_SETTINGS,
-      enablePostRetrievalRerank: true,
       stage1MinSimilarity: 0.45,
-      enableRelationExpansion: false,
       enableTopicSuppression: false
     }
 
@@ -749,5 +580,58 @@ describe('retrieval scoring, MMR, suppression, relation expansion & context', ()
     expect(resNoEmbed.injectedRecords).toEqual([])
     expect(resNoEmbed.telemetry?.rerankerAbstained).toBe(true)
     expect(resNoEmbed.telemetry?.abstainReason).toBe('embedding_unavailable')
+  })
+
+  it('reports mmr_diversity_penalty exclusions during diagnostic Stage-2 fallback', async () => {
+    const a = makeDiscovery('a', 'First fact', [1, 0, 0])
+    const b = makeDiscovery('b', 'Near duplicate of first', [0.99, 0.14, 0])
+    const c = makeDiscovery('c', 'Distinct orthogonal fact', [0, 0, 1])
+
+    const store: MemoryStore = {
+      hybridSearch: async (params: { keywordWeight: number; diagnostic?: boolean }) => {
+        if (params.keywordWeight > 0) {
+          return params.diagnostic ? { qualified: [], nearMisses: [] } : []
+        }
+        const hits: HybridSearchResult[] = [
+          { record: a, score: 0.9, similarity: 0.9, keywordMatch: false },
+          { record: b, score: 0.88, similarity: 0.88, keywordMatch: false },
+          { record: c, score: 0.8, similarity: 0.8, keywordMatch: false }
+        ]
+        return params.diagnostic ? { qualified: hits, nearMisses: [] } : hits
+      }
+    } as unknown as MemoryStore
+
+    const res = await retrieveContextCore(
+      {
+        prompt: 'Explain the database concurrency design',
+        cwd: '/workspace/repo',
+        project: '/workspace/repo',
+        signals: { errors: [], commands: [] },
+        settings: {
+          ...DEFAULT_RETRIEVAL_SETTINGS,
+          enableTopicSuppression: false,
+          mmrLambda: 0.5,
+          rerankMaxRecords: 2,
+          minSemanticSimilarity: 0.65,
+          minScore: 0.45
+        },
+        injectionConfig: { maxRecords: 5, maxTokens: 2000 },
+        diagnostic: true
+      },
+      {
+        store,
+        embedder: { dimensions: 3, embed: async texts => texts.map(() => [1, 0, 0]) }
+      }
+    )
+
+    expect(res.telemetry?.rerankerCalled).toBe(false)
+    expect(res.telemetry?.rerankerFallback).toBe(true)
+    expect(res.results.map(r => r.record.id)).toEqual(['a', 'c'])
+    expect(
+      res.diagnostics?.context.exclusions.some(
+        nm => nm.record.record.id === 'b'
+          && nm.exclusionReasons.some(r => r.reason === 'mmr_diversity_penalty')
+      )
+    ).toBe(true)
   })
 })

@@ -47,42 +47,6 @@ export function normalizeEntities(values: unknown, max = MAX_ENTITIES_PER_RECORD
   return entities
 }
 
-export function extractEntityNeedles(
-  cleanPrompt: string,
-  maxNeedles: number,
-  vocabulary?: ReadonlySet<string>
-): string[] {
-  if (maxNeedles <= 0) return []
-  const tokens = cleanPrompt.normalize('NFC').match(ENTITY_TOKEN_PATTERN) ?? []
-  const tiers: string[][] = [[], [], [], [], []]
-  const seen = new Set<string>()
-
-  for (const token of tokens) {
-    const entity = normalizeEntity(token)
-    if (!entity || seen.has(entity)) continue
-
-    const tokenLength = Array.from(token).length
-    const isPathish = /[/:\\]/.test(token) || /\.[A-Za-z0-9]/.test(token)
-    const isAcronym = tokenLength >= 3 && /^\p{Lu}[\p{Lu}\p{N}_+-]+$/u.test(token)
-    const isProperNoun = tokenLength >= 3 && /^\p{Lu}/u.test(token)
-    const isCompound = /\p{L}[-_]\p{L}/u.test(token)
-    const hasDigit = /\d/.test(token)
-
-    let tier: number
-    if (isPathish) tier = 0
-    else if (isAcronym || isProperNoun) tier = 1
-    else if (isCompound) tier = 2
-    else if (hasDigit) tier = 3
-    else if (vocabulary?.has(entity)) tier = 4
-    else continue
-
-    seen.add(entity)
-    tiers[tier].push(entity)
-  }
-
-  return tiers.flat().slice(0, maxNeedles)
-}
-
 export function computeEntityIdf(df: number, corpusSize: number): number {
   if (df <= 0 || corpusSize <= 2 || df >= corpusSize) return 0
   const idf = Math.log(corpusSize / df) / Math.log(corpusSize / 2)

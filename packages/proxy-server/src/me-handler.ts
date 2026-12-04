@@ -791,7 +791,7 @@ async function handlePostSimulate(rt: MeRouteRuntime): Promise<Response> {
   }
 
   const signals = extractSignalsFromPrompt(prompt)
-  const defaultPipeline = effectiveSettings.enablePostRetrievalRerank ? 'stage2-rerank' : 'legacy'
+  const defaultPipeline = 'stage2-rerank'
 
   try {
     const result = await retrieveContextCore(

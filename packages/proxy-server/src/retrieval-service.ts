@@ -207,7 +207,6 @@ export function buildRetrievalCoreDeps(params: BuildRetrievalCoreDepsParams): Co
     clock: params.clock,
     ...(params.sessionStore ? { sessionStore: params.sessionStore } : {}),
     ...(params.tokenUsage ? { tokenUsage: params.tokenUsage } : {}),
-    normalizeProject: (p: string) => normalizePortableProject(p).project || p,
     contextPreamble: SERVER_CONTEXT_PREAMBLE,
     formatProjectLabel: formatPortableProjectLabel
   }
@@ -395,7 +394,7 @@ export async function runPromptRetrieval(
     }
   }
 
-  const defaultPipeline = persisted.settings.enablePostRetrievalRerank ? 'stage2-rerank' : 'legacy'
+  const defaultPipeline = 'stage2-rerank'
 
   const nowBeforeSearch = clock.now()
   if (effectiveDeadlineMs !== undefined && nowBeforeSearch >= effectiveDeadlineMs) {
