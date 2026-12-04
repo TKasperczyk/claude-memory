@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'bun:test'
 import {
   DEFAULT_SERVER_EMBEDDING_DIM,
+  MAX_ERROR_TOOL_RESULT_CHARS,
   MAX_TOOL_INPUT_CHARS,
   MAX_TOOL_RESULT_CHARS,
   NEW_EVENTS_BOUNDARY_MARKER,
@@ -3124,6 +3125,211 @@ describe('session-observer.ts — async observer, triggers, reconciliation & rat
       const runsRes = listExtractionRuns(pool.getDb('obs_cadence_ns'), 'obs_cadence_ns', { limit: 10 })
       const reasons = runsRes.runs.map(r => r.flushReason)
       expect(reasons).toEqual(['compaction', 'marathon', 'marathon'])
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('records positive-only verdicts on marathon/partial windows, never stamps false unhelpful on trimmed or post-prune resumed turns, and rejects invalid helpfulMemoryIds', async () => {
+    // Error tool_result gets MAX_ERROR_TOOL_RESULT_CHARS while normal gets MAX_TOOL_RESULT_CHARS,
+    // and standalone AGENTS.md / Varde directive wrappers contribute 0 measured chars.
+    expect(
+      measureEventsChars([
+        { type: 'user', text: '# AGENTS.md instructions\n\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>' },
+        { type: 'tool_result', name: 'Bash', isError: true, outputText: 'e'.repeat(20_000) },
+        { type: 'tool_result', name: 'Bash', isError: false, outputText: 'o'.repeat(20_000) }
+      ])
+    ).toBe(MAX_ERROR_TOOL_RESULT_CHARS + MAX_TOOL_RESULT_CHARS)
+
+    const root = makeTempDir()
+    let now = 60_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    const adapters = createNamespaceAdapters({
+      namespace: 'obs_verdict_defer_ns',
+      dbPool: pool,
+      vectorCache,
+      embedder: makeEmbedder(),
+      clock
+    })
+
+    const seedMem = async (id: string, what: string, basis: number) => {
+      const rec: DiscoveryRecord = {
+        id,
+        type: 'discovery',
+        what,
+        where: 'codex-plugin/config.ts',
+        evidence: 'verified',
+        confidence: 'verified',
+        scope: 'project',
+        project: 'repo:varde',
+        timestamp: now,
+        retrievalCount: 0,
+        usageCount: 0,
+        embedding: unitBasis(basis)
+      }
+      await adapters.store.insert(rec)
+    }
+    await seedMem('mem-early-helpful', 'Use readReleaseFile for non-secret binding files', 3)
+    await seedMem('mem-still-unused', 'Check second config path later', 4)
+    await seedMem('mem-resumed-short', 'Post-prune newly injected memory', 5)
+    await seedMem('mem-invalid-a', 'Single-chunk memory A', 6)
+    await seedMem('mem-invalid-b', 'Single-chunk memory B', 7)
+
+    const llmCalls: Array<{ tool: string; prompt: string }> = []
+    let nextHelpfulPayload: unknown = ['mem-early-helpful']
+    let includeHelpfulField = true
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest) {
+        const toolName = req.tools?.[0]?.name ?? ''
+        const prompt = req.messages[0]?.content ?? ''
+        llmCalls.push({ tool: toolName, prompt })
+        return {
+          toolUse: {
+            name: 'emit_records',
+            input: includeHelpfulField
+              ? { records: [], helpfulMemoryIds: nextHelpfulPayload }
+              : { records: [] }
+          },
+          usage: { inputTokens: 100, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      clock
+    })
+
+    try {
+      const db = pool.getDb('obs_verdict_defer_ns')
+      const injStore = new SessionInjectionStore({ clock })
+      const observerStore = new SqliteSessionObserverStore({
+        namespace: 'obs_verdict_defer_ns',
+        dbPool: pool,
+        clock
+      })
+
+      const injectForSession = async (sessionId: string, prompt: string, memoryIds: string[]) => {
+        const ctx = await injStore.prepareTurn({
+          db,
+          provider: 'anthropic',
+          path: '/v1/messages',
+          headers: {
+            'x-app': 'cli',
+            'user-agent': 'claude-cli/2.1.336',
+            'x-claude-code-session-id': sessionId
+          },
+          sessionId,
+          rawBody: JSON.stringify({
+            stream: true,
+            tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+            system: [{ type: 'text', text: '<env>Primary working directory: /srv/varde</env>' }],
+            messages: [{ role: 'user', content: prompt }]
+          }),
+          nowMs: now
+        })
+        injStore.commitInjection({
+          db,
+          ctx,
+          injectedText: '<prior-knowledge>injected facts</prior-knowledge>',
+          memoryIds,
+          kind: 'prompt',
+          nowMs: now
+        })
+      }
+
+      const getAutoVerdict = (sessionId: string, memoryId: string): string | null =>
+        db
+          .query<{ auto_verdict: string | null }, [string, string]>(
+            "SELECT auto_verdict FROM session_memory_verdicts WHERE session_id = ? AND provider = 'anthropic' AND memory_id = ?"
+          )
+          .get(sessionId, memoryId)?.auto_verdict ?? null
+
+      // 1. 8-turn marathon flush: Turn 1 used mem-early-helpful, mem-still-unused not yet used.
+      //    Marathon immediately persists mem-early-helpful=helpful (before overlap trim drops Turn 1!)
+      //    and leaves mem-still-unused UNSET (never false unhelpful).
+      await injectForSession('sess-marathon-8', 'Implement phase 1 optimization', ['mem-early-helpful', 'mem-still-unused'])
+      const eightTurns = Array.from({ length: 8 }, (_, idx) => ([
+        { type: 'user' as const, text: `Turn ${idx + 1}: working through varde files ${'x'.repeat(120)}`, timestampMs: now + idx * 20 },
+        { type: 'assistant' as const, text: `Completed step ${idx + 1} ${'y'.repeat(120)}`, timestampMs: now + idx * 20 + 10 }
+      ])).flat()
+      observerStore.appendEvents({
+        sessionId: 'sess-marathon-8',
+        provider: 'anthropic',
+        project: 'repo:varde',
+        cwd: '/srv/varde',
+        events: eightTurns,
+        nowMs: now + 200
+      })
+
+      nextHelpfulPayload = ['mem-early-helpful']
+      await observer.flushSession('obs_verdict_defer_ns', 'sess-marathon-8', 'marathon', { provider: 'anthropic' })
+      expect(llmCalls).toHaveLength(1)
+      expect(getAutoVerdict('sess-marathon-8', 'mem-early-helpful')).toBe('helpful')
+      expect(getAutoVerdict('sess-marathon-8', 'mem-still-unused')).toBeNull()
+      expect((await adapters.store.getById('mem-early-helpful'))?.usageCount).toBe(1)
+      expect((await adapters.store.getById('mem-still-unused'))?.usageCount).toBe(0)
+
+      // Subsequent idle flush with 0 new turns makes 0 extra LLM calls and leaves mem-still-unused unset
+      // (never stamps unhelpful on a trimmed 5-turn overlap window!).
+      await observer.flushSession('obs_verdict_defer_ns', 'sess-marathon-8', 'idle', { provider: 'anthropic' })
+      expect(llmCalls).toHaveLength(1)
+      expect(getAutoVerdict('sess-marathon-8', 'mem-still-unused')).toBeNull()
+
+      // 2. Resumed session after idle prune (extractedHighWater > 0) with short "hi" + newly injected memory
+      //    must skip LLM (< extractionMinTokens) and leave mem-resumed-short UNSET.
+      now += 1_000_000
+      expect(observerStore.pruneIdleSessionRetainingWatermark('sess-marathon-8', now, 'anthropic')).toBe(true)
+      now += 10_000
+      await injectForSession('sess-marathon-8', 'hi', ['mem-resumed-short'])
+      observerStore.appendEvents({
+        sessionId: 'sess-marathon-8',
+        provider: 'anthropic',
+        project: 'repo:varde',
+        cwd: '/srv/varde',
+        events: [{ type: 'user', text: 'hi', timestampMs: now }],
+        nowMs: now
+      })
+      await observer.flushSession('obs_verdict_defer_ns', 'sess-marathon-8', 'idle', { provider: 'anthropic' })
+      expect(llmCalls).toHaveLength(1)
+      expect(getAutoVerdict('sess-marathon-8', 'mem-resumed-short')).toBeNull()
+
+      // 3. Single-chunk terminal flush with invalid helpfulMemoryIds (['unknown-only'], [123], omitted)
+      //    leaves verdicts UNSET; mixed valid + unknown credits valid positive without stamping other
+      //    unrated memory unhelpful.
+      await injectForSession('sess-invalid-ids', 'Investigate config loading', ['mem-invalid-a', 'mem-invalid-b'])
+      observerStore.appendEvents({
+        sessionId: 'sess-invalid-ids',
+        provider: 'anthropic',
+        project: 'repo:varde',
+        cwd: '/srv/varde',
+        events: [{ type: 'user', text: 'Investigate config loading thoroughly ' + 'z'.repeat(600), timestampMs: now }],
+        nowMs: now
+      })
+
+      nextHelpfulPayload = ['unknown-only-id']
+      await observer.flushSession('obs_verdict_defer_ns', 'sess-invalid-ids', 'idle', { provider: 'anthropic' })
+      expect(getAutoVerdict('sess-invalid-ids', 'mem-invalid-a')).toBeNull()
+      expect(getAutoVerdict('sess-invalid-ids', 'mem-invalid-b')).toBeNull()
+
+      // Mixed valid + unknown ID credits mem-invalid-a=helpful while leaving mem-invalid-b unset (not unhelpful)
+      observerStore.appendEvents({
+        sessionId: 'sess-invalid-ids',
+        provider: 'anthropic',
+        events: [{ type: 'assistant', text: 'Follow-up details ' + 'q'.repeat(600), timestampMs: now + 50 }],
+        nowMs: now + 50
+      })
+      nextHelpfulPayload = ['mem-invalid-a', 'truncated-b']
+      await observer.flushSession('obs_verdict_defer_ns', 'sess-invalid-ids', 'idle', { provider: 'anthropic' })
+      expect(getAutoVerdict('sess-invalid-ids', 'mem-invalid-a')).toBe('helpful')
+      expect(getAutoVerdict('sess-invalid-ids', 'mem-invalid-b')).toBeNull()
     } finally {
       await observer.stop()
       pool.closeAll()

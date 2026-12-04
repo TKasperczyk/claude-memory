@@ -220,18 +220,25 @@ export async function extractSessionDelta(
     observerStore.markRetrievalCounted(sessionId, snapshotMemoryCount, effectiveProvider)
   }
 
+  const persisted = new SqliteSettingsStore({
+    namespace,
+    dbPool,
+    clock
+  }).loadSettings()
+
+  const extractionMaxTokens = clampModelMaxTokens(
+    persisted.settings.extractionModel,
+    DEFAULT_EXTRACTION_MAX_TOKENS
+  )
+
+  const isTerminalReason = reason === 'idle' || reason === 'compaction'
+
   if (newEvents.length === 0 || substantiveNewCount === 0) {
     await reconcileRetrievalCount().catch(error => {
       logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
     })
     return { ok: true, skipped: true }
   }
-
-  const persisted = new SqliteSettingsStore({
-    namespace,
-    dbPool,
-    clock
-  }).loadSettings()
 
   if (!persisted.autoExtract) {
     await reconcileRetrievalCount().catch(error => {
@@ -293,10 +300,6 @@ export async function extractSessionDelta(
     : session.cwd
       ? normalizePortableProject(session.cwd).project
       : ''
-  const extractionMaxTokens = clampModelMaxTokens(
-    persisted.settings.extractionModel,
-    DEFAULT_EXTRACTION_MAX_TOKENS
-  )
 
   let extractResult!: Awaited<ReturnType<typeof extractRecordsCore>>
   let accumulatedExtractUsage = emptyTokenUsage()
@@ -314,6 +317,7 @@ export async function extractSessionDelta(
           cwd: session.cwd ?? '',
           project: normalizedSessionProject || undefined,
           injectedMemories: unratedMemories,
+          rateUsefulness: unratedMemories.length > 0,
           isIncremental,
           overlapEventCount,
           maxTranscriptChars: persisted.settings.maxTranscriptChars
@@ -430,16 +434,37 @@ export async function extractSessionDelta(
     logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
   })
 
+  // Negative (`unhelpful`) verdicts require a complete single-chunk terminal view of the
+  // session (`idle` or `compaction`) with no earlier turns trimmed/pruned away. Partial,
+  // marathon, split, and post-trim chunks record verified positive `helpful` hits immediately
+  // (before overlap trimming can drop earlier turns) and leave non-selected memories unset.
+  const canRecordNegatives =
+    isTerminalReason
+    && lastExtractedIdx === 0
+    && startIdx === 0
+    && windowEndIdx >= snapshotEventsLength
+    && session.extractedHighWater === 0
+
   if (unratedMemories.length > 0 && !isAborted()) {
     try {
       const allowedIds = new Set(unratedMemories.map(m => m.id))
       let rawHelpfulIds: string[] = []
       let ratedSucceeded = false
+      let hadUnknownIds = false
 
       if (extractResult.usefulnessRated === true) {
         rawHelpfulIds = extractResult.helpfulMemoryIds ?? []
         ratedSucceeded = true
-      } else if (extractResult.error?.kind !== 'api_error' && extractResult.error?.kind !== 'no_auth') {
+        hadUnknownIds = extractResult.usefulnessHadUnknownIds === true
+      } else if (
+        isTerminalReason
+        && extractResult.error
+        && extractResult.error.kind !== 'api_error'
+        && extractResult.error.kind !== 'no_auth'
+      ) {
+        // Only fall back to a dedicated rating call when emit_records itself failed to parse
+        // or hit max_tokens on a terminal flush. If emit_records succeeded without a valid
+        // helpfulMemoryIds array, leave verdicts unset rather than guessing `unhelpful`.
         const rating = await rateInjectedMemoriesCore(transcript, unratedMemories, {
           llm,
           model: persisted.settings.extractionModel,
@@ -450,8 +475,11 @@ export async function extractSessionDelta(
           runId
         })
         totalTokenUsage = addTokenUsage(totalTokenUsage, rating.tokenUsage)
-        rawHelpfulIds = rating.helpfulIds
-        ratedSucceeded = true
+        if (rating.rated) {
+          rawHelpfulIds = rating.helpfulIds
+          ratedSucceeded = true
+          hadUnknownIds = rating.hadUnknownIds === true
+        }
       }
 
       if (ratedSucceeded && !dbPool.isClosed()) {
@@ -459,23 +487,34 @@ export async function extractSessionDelta(
         const helpfulIds = new Set(
           rawHelpfulIds.filter(id => typeof id === 'string' && allowedIds.has(id))
         )
-        applyAutoSessionVerdicts({
-          db: dbPool.getDb(namespace),
-          store: adapters.store,
-          sessionId,
-          provider: effectiveProvider,
-          project: session.project,
-          cwd: session.cwd,
-          memories: unratedMemories,
-          helpfulIds,
-          ratedAt
-        })
-        observerStore.markMemoriesRated(
-          sessionId,
-          unratedMemories.map(m => m.id),
-          { countedMemoryCount: snapshotMemoryCount, ratedMemoryCount: snapshotMemoryCount },
-          effectiveProvider
-        )
+        const allowNegatives = canRecordNegatives && !hadUnknownIds
+        const memoriesToRate = allowNegatives
+          ? unratedMemories
+          : unratedMemories.filter(m => helpfulIds.has(m.id))
+
+        if (memoriesToRate.length > 0) {
+          applyAutoSessionVerdicts({
+            db: dbPool.getDb(namespace),
+            store: adapters.store,
+            sessionId,
+            provider: effectiveProvider,
+            project: session.project,
+            cwd: session.cwd,
+            memories: memoriesToRate,
+            helpfulIds,
+            ratedAt
+          })
+          const nextRatedCount =
+            allowNegatives || memoriesToRate.length === unratedMemories.length
+              ? snapshotMemoryCount
+              : ratedMemoryCount
+          observerStore.markMemoriesRated(
+            sessionId,
+            memoriesToRate.map(m => m.id),
+            { countedMemoryCount: snapshotMemoryCount, ratedMemoryCount: nextRatedCount },
+            effectiveProvider
+          )
+        }
       }
     } catch (error) {
       if (!isAborted()) {

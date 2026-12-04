@@ -77,7 +77,7 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
     expect(cosineSimilarity(result[1], makeVector(1024, i => (i === 5 ? 3 : 0.1)))).toBeCloseTo(1, 5)
   })
 
-  it('defaults OpenRouter provider routing to SiliconFlow/DeepInfra, ignores Nebius, and denies data collection', async () => {
+  it('defaults OpenRouter provider routing to DeepInfra/SiliconFlow, ignores Nebius, and denies data collection', async () => {
     let capturedProvider: unknown
 
     const embedder = createOpenRouterEmbedder({
@@ -95,7 +95,7 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
     await embedder.embed(['hello'])
     expect(capturedProvider).toEqual({
       data_collection: 'deny',
-      order: ['SiliconFlow', 'DeepInfra'],
+      order: ['DeepInfra', 'SiliconFlow'],
       ignore: ['Nebius']
     })
 
@@ -105,7 +105,7 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
     ;(cfg.ignore as string[]).push('Another')
     expect(DEFAULT_OPENROUTER_PROVIDER).toEqual({
       data_collection: 'deny',
-      order: ['SiliconFlow', 'DeepInfra'],
+      order: ['DeepInfra', 'SiliconFlow'],
       ignore: ['Nebius']
     })
   })

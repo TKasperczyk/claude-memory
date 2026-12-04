@@ -417,6 +417,7 @@ export {
   extractGitRemoteSlug,
   formatPortableProjectLabel,
   isCatchAllDirectory,
+  isEphemeralWorktreePath,
   normalizePortableProject,
   type PortableProject
 } from './project-id.js'
@@ -537,22 +538,27 @@ export {
 } from './retrieval.js'
 
 export {
+  MAX_ERROR_TOOL_RESULT_CHARS,
   MAX_TOOL_INPUT_CHARS,
   MAX_TOOL_RESULT_CHARS,
   NEW_EVENTS_BOUNDARY_MARKER,
   buildExtractionSystemPrompt,
   buildMemoryWriteHintSection,
   coerceExtractionResult,
+  compactToolResultForExtraction,
   extractRecordsCore,
   formatTranscript,
   parsePromptTooLong,
   rateInjectedMemoriesCore,
   sanitizeExtractionFailure,
+  stripStandaloneWrappersForView,
+  validateHelpfulIdsInput,
   type CoerceExtractionOptions,
   type ExtractRecordsDeps,
   type ExtractRecordsResult,
   type ExtractionContext,
   type ExtractionSystemPromptOptions,
+  type HelpfulIdsValidation,
   type RateInjectedMemoriesDeps
 } from './extract.js'
 

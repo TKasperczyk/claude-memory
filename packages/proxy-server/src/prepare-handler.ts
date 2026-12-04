@@ -1,6 +1,7 @@
 import {
   formatRecordSnippet,
   isPlainObject,
+  stripStandaloneWrappersForView,
   type Clock,
   type EmbeddingClient,
   type LlmTransport,
@@ -149,6 +150,7 @@ function resolveEffectiveProjectContext(params: {
   provider: WireProvider
   sessionId: string
   cwd: string | undefined
+  projectSlug: string | undefined
   portableProject: { scope: 'project' | 'environment'; project: string }
   dbPool: NamespaceDbPool
   clock: Clock
@@ -161,22 +163,31 @@ function resolveEffectiveProjectContext(params: {
   let effectiveProject = params.portableProject.project || undefined
   let onlySharedScopes = params.portableProject.scope === 'environment'
 
-  if (!effectiveProject && !effectiveCwd && params.sessionId) {
+  if (!effectiveProject && !effectiveCwd && (params.sessionId || params.projectSlug)) {
     const sessionObserver = new SqliteSessionObserverStore({
       namespace: params.namespace,
       dbPool: params.dbPool,
       clock: params.clock
     })
-    const sessionMeta = sessionObserver.getActiveSessionProject(
-      params.sessionId,
-      params.provider
-    )
-    if (sessionMeta?.project) {
-      effectiveProject = sessionMeta.project
-      onlySharedScopes = false
+    if (params.sessionId) {
+      const sessionMeta = sessionObserver.getActiveSessionProject(
+        params.sessionId,
+        params.provider
+      )
+      if (sessionMeta?.project) {
+        effectiveProject = sessionMeta.project
+        onlySharedScopes = false
+      }
+      if (!effectiveCwd && sessionMeta?.cwd) {
+        effectiveCwd = sessionMeta.cwd
+      }
     }
-    if (!effectiveCwd && sessionMeta?.cwd) {
-      effectiveCwd = sessionMeta.cwd
+    if (!effectiveProject && params.projectSlug) {
+      const verifiedProject = sessionObserver.resolveVerifiedProjectBySlug(params.projectSlug)
+      if (verifiedProject) {
+        effectiveProject = verifiedProject
+        onlySharedScopes = false
+      }
     }
   }
 
@@ -503,6 +514,7 @@ export async function handlePrepareRoute(
       provider,
       sessionId: ctx.sessionId,
       cwd: ctx.cwd,
+      projectSlug: ctx.wire?.projectSlug,
       portableProject: ctx.portableProject,
       dbPool,
       clock
@@ -593,10 +605,21 @@ export async function handlePrepareRoute(
         provider,
         sessionId: ctx.sessionId,
         cwd: ctx.cwd,
+        projectSlug: ctx.wire?.projectSlug,
         portableProject: ctx.portableProject,
         dbPool,
         clock
       })
+
+    // Derive cleaned retrieval query/context AFTER prepareTurn computed prompt anchors
+    // so wrapper stripping never changes anchor hashes or replay behavior.
+    const retrievalPrompt = stripStandaloneWrappersForView(ctx.prompt.cleanText)
+    const retrievalTurns = ctx.prompt.turns
+      .map(turn => ({
+        user: stripStandaloneWrappersForView(turn.user),
+        ...(turn.assistant !== undefined ? { assistant: turn.assistant } : {})
+      }))
+      .filter(turn => turn.user.length > 0 || (turn.assistant?.length ?? 0) > 0)
 
     const ret = await runPromptRetrieval({
       namespace,
@@ -607,8 +630,8 @@ export async function handlePrepareRoute(
       llm,
       sessionId: ctx.sessionId,
       provider,
-      prompt: ctx.prompt.cleanText,
-      turns: ctx.prompt.turns,
+      prompt: retrievalPrompt,
+      turns: retrievalTurns,
       cwd: effectiveCwd,
       project: effectiveProject,
       onlySharedScopes,
@@ -632,11 +655,11 @@ export async function handlePrepareRoute(
         scoredResults: ret.results,
         settings: ret.settings,
         expectedRetrievalStateVersion: ret.suppressionWritebackVersion,
-        promptText: ctx.prompt.cleanText,
+        promptText: retrievalPrompt || ctx.prompt.cleanText,
         effectiveProject,
         effectiveCwd,
         pipeline: ret.pipeline ?? ret.telemetry?.pipeline,
-        triggerPreview: ctx.prompt.cleanText,
+        triggerPreview: retrievalPrompt || ctx.prompt.cleanText,
         telemetry: ret.telemetry,
         durationMs: ret.durationMs,
         namespace,
@@ -660,8 +683,8 @@ export async function handlePrepareRoute(
           kind: 'prompt',
           status: ret.status,
           pipeline: ret.pipeline ?? ret.telemetry?.pipeline ?? 'short-circuit',
-          triggerPreview: ctx.prompt.cleanText,
-          firstPromptCandidate: ctx.prompt.cleanText,
+          triggerPreview: retrievalPrompt || ctx.prompt.cleanText,
+          firstPromptCandidate: retrievalPrompt || ctx.prompt.cleanText,
           abstainReason: ret.abstainReason ?? ret.telemetry?.abstainReason ?? null,
           telemetry: ret.telemetry,
           injectedCount: 0,

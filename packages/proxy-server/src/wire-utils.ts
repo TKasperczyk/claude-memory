@@ -1,4 +1,7 @@
 import {
+  MAX_ERROR_TOOL_RESULT_CHARS,
+  MAX_TOOL_RESULT_CHARS,
+  compactToolResultForExtraction,
   isPlainObject,
   normalizePortableProject,
   sha256Hex,
@@ -381,12 +384,52 @@ export function detectPostCompactionFromWire(
   return isAnthropicPostCompactionHeaders(normalizeHeaders(headers))
 }
 
+const CODEX_JS_EXEC_COMPLETED_RE = /^\s*Script completed\b/i
+const CODEX_HEADER_ZERO_EXIT_RE =
+  /(?:^|\n)\s*(?:Exit code:|Process exited with code|Command exited with code)\s*0(?:\s|$)/i
+const CODEX_HEADER_NONZERO_EXIT_RE =
+  /(?:^|\n)\s*(?:Exit code:|Process exited with code|Command exited with code)\s*-?[1-9]\d*(?:\s|$)/i
+const MAX_CODEX_JSON_ENVELOPE_CHARS = 262_144
+
 export function isCodexErrorOutputText(outText: string): boolean {
   if (!outText) return false
-  return (
-    /(?:^|\n)\s*Exit code:\s*[1-9]\d*/i.test(outText)
-    || /"exit_code"\s*:\s*[1-9]\d*/.test(outText)
-  )
+  const trimmed = outText.trim()
+  if (!trimmed) return false
+
+  // Codex's JS `exec` wrapper reports `Script completed ...` when the outer invocation
+  // succeeded; nested JSON/log output inside stdout (e.g. write_stdin polling or test output)
+  // must not trigger a shell failure classification.
+  if (CODEX_JS_EXEC_COMPLETED_RE.test(trimmed)) {
+    return false
+  }
+
+  // Whole-output JSON envelopes (e.g. exec_command returning `{"exit_code":127,...}`).
+  if (
+    trimmed.length <= MAX_CODEX_JSON_ENVELOPE_CHARS
+    && trimmed.startsWith('{')
+    && trimmed.endsWith('}')
+  ) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (isPlainObject(parsed) && typeof parsed.exit_code === 'number' && Number.isFinite(parsed.exit_code)) {
+        return parsed.exit_code !== 0
+      }
+    } catch {
+      // Not a valid single JSON object; fall through to runner header inspection.
+    }
+  }
+
+  // Inspect only the runner metadata header before `Output:` (capped to first 6 lines)
+  // so arbitrary stdout lines mentioning "Exit code: 1" cannot cause false positives.
+  const outputMarkerIdx = trimmed.search(/(?:^|\n)Output:\s*(?:\n|$)/i)
+  const headerSlice = outputMarkerIdx >= 0
+    ? trimmed.slice(0, outputMarkerIdx)
+    : trimmed.split(/\r?\n/, 6).join('\n')
+
+  if (CODEX_HEADER_ZERO_EXIT_RE.test(headerSlice)) {
+    return false
+  }
+  return CODEX_HEADER_NONZERO_EXIT_RE.test(headerSlice)
 }
 
 export function codexOutputFailed(item: Record<string, unknown>, outText: string): boolean {
@@ -510,6 +553,12 @@ export function sanitizeCompactText(raw: string, maxChars: number): string {
   return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned
 }
 
+function sanitizeCompactToolResultText(raw: string, isError: boolean): string {
+  if (!raw) return ''
+  const cleaned = stripInjectedAndMachineText(raw).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+  return compactToolResultForExtraction(cleaned, { isError })
+}
+
 function sanitizeCompactValue(value: unknown, depth = 0): unknown {
   if (typeof value === 'string') {
     const stripped = value.replace(BASE64_DATA_URI_RE, '[base64-omitted]')
@@ -577,23 +626,34 @@ function compactAnthropicMessages(messages: unknown): Array<Record<string, unkno
           input: sanitizeCompactToolInput(block.input ?? {})
         })
       } else if (block.type === 'tool_result') {
+        const isError = block.is_error === true
+        const maxToolChars = isError ? MAX_ERROR_TOOL_RESULT_CHARS : MAX_TOOL_RESULT_CHARS
         let content: unknown = ''
         if (typeof block.content === 'string') {
-          content = sanitizeCompactText(block.content, COMPACT_MAX_TEXT_CHARS)
+          content = sanitizeCompactToolResultText(block.content, isError)
         } else if (Array.isArray(block.content)) {
-          const textParts: Array<{ type: 'text'; text: string }> = []
+          const cleanedParts: Array<{ type: 'text'; text: string }> = []
+          let totalLen = 0
           for (const part of block.content) {
             if (isPlainObject(part) && part.type === 'text' && typeof part.text === 'string') {
-              const text = sanitizeCompactText(part.text, COMPACT_MAX_TEXT_CHARS)
-              if (text) textParts.push({ type: 'text', text })
+              const cleaned = stripInjectedAndMachineText(part.text).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+              if (cleaned) {
+                cleanedParts.push({ type: 'text', text: cleaned })
+                totalLen += cleaned.length
+              }
             }
           }
-          content = textParts
+          if (totalLen > maxToolChars && cleanedParts.length > 0) {
+            const joined = cleanedParts.map(p => p.text).join('\n')
+            content = [{ type: 'text', text: compactToolResultForExtraction(joined, { isError, maxChars: maxToolChars }) }]
+          } else {
+            content = cleanedParts
+          }
         }
         blocks.push({
           type: 'tool_result',
           ...(typeof block.tool_use_id === 'string' ? { tool_use_id: block.tool_use_id } : {}),
-          ...(block.is_error === true ? { is_error: true } : {}),
+          ...(isError ? { is_error: true } : {}),
           content
         })
       }
@@ -625,27 +685,49 @@ function compactCodexInput(input: unknown): Array<Record<string, unknown>> {
       continue
     }
     if (type === 'function_call_output' || type === 'custom_tool_call_output') {
-      let output: unknown = ''
+      // Derive error status and error-aware compaction from the COMPLETE raw output
+      // BEFORE clipping so oversized JSON envelopes (with trailing exit_code) and
+      // diagnostic tails are preserved intact while keeping the 256-char cursor prefix unchanged.
+      let rawCleanParts: Array<{ type: string; text: string }> | null = null
+      let fullCleanText = ''
       if (typeof item.output === 'string') {
-        output = sanitizeCompactText(item.output, COMPACT_MAX_TEXT_CHARS)
+        fullCleanText = stripInjectedAndMachineText(item.output).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
       } else if (Array.isArray(item.output)) {
-        const parts: Array<{ type: string; text: string }> = []
+        rawCleanParts = []
         for (const p of item.output) {
           if (
             isPlainObject(p)
             && (p.type === 'input_text' || p.type === 'output_text' || p.type === 'text')
             && typeof p.text === 'string'
           ) {
-            const text = sanitizeCompactText(p.text, COMPACT_MAX_TEXT_CHARS)
-            if (text) parts.push({ type: p.type, text })
+            const cleaned = stripInjectedAndMachineText(p.text).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+            if (cleaned) rawCleanParts.push({ type: p.type, text: cleaned })
           }
         }
-        output = parts
+        fullCleanText = rawCleanParts.map(p => p.text).join('\n')
       }
+
+      const isError = codexOutputFailed(item, fullCleanText)
+      const maxToolChars = isError ? MAX_ERROR_TOOL_RESULT_CHARS : MAX_TOOL_RESULT_CHARS
+      let output: unknown = ''
+      if (typeof item.output === 'string') {
+        output = compactToolResultForExtraction(fullCleanText, { isError, maxChars: maxToolChars })
+      } else if (rawCleanParts !== null) {
+        if (fullCleanText.length > maxToolChars && rawCleanParts.length > 0) {
+          output = [{
+            type: rawCleanParts[0]!.type,
+            text: compactToolResultForExtraction(fullCleanText, { isError, maxChars: maxToolChars })
+          }]
+        } else {
+          output = rawCleanParts
+        }
+      }
+
       out.push({
         type,
         ...(typeof item.call_id === 'string' ? { call_id: item.call_id } : {}),
-        ...(item.is_error === true ? { is_error: true } : {}),
+        ...(isError ? { is_error: true } : {}),
+        snapshot_is_error: isError,
         output
       })
       continue
@@ -760,7 +842,7 @@ function compactGeminiContents(contents: unknown): Array<Record<string, unknown>
             name,
             ...(id ? { id } : {}),
             response: {
-              output: sanitizeCompactText(outputText, COMPACT_MAX_TEXT_CHARS),
+              output: sanitizeCompactToolResultText(outputText, isError),
               ...(isError ? { isError } : {})
             }
           }

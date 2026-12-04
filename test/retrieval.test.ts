@@ -735,7 +735,7 @@ describe('MMR re-ranking', () => {
       DEFAULT_CONFIG,
       {
         projectRoot: PROJECT_ROOT,
-        settingsOverride: { maxRecords: 2, minScore: 0.05 }
+        settingsOverride: { maxRecords: 2, minScore: 0.05, fallbackKeywordSemanticFloor: false }
       }
     )
 
@@ -1117,7 +1117,7 @@ describe('Unified scoring', () => {
     expect(result.results[0].score).toBeGreaterThan(result.results[1].score)
   })
 
-  it('falls back to original keyword scores when embedding generation fails', async () => {
+  it('fails closed on embedding outage by default and falls back to keyword scores only when fallbackKeywordSemanticFloor is disabled', async () => {
     mockedEmbed.mockRejectedValue(new Error('Embedding service down'))
 
     const kwResult = makeResult('kw', [1, 0], 1.0, 0)
@@ -1127,16 +1127,22 @@ describe('Unified scoring', () => {
       return []
     })
 
-    const result = await retrieveContext(
+    const failClosed = await retrieveContext(
       { prompt: 'keyword only fallback', cwd: PROJECT_ROOT },
       DEFAULT_CONFIG,
       { projectRoot: PROJECT_ROOT }
     )
+    expect(failClosed.results).toHaveLength(0)
+    expect(failClosed.telemetry?.abstainReason).toBe('embedding_unavailable')
 
-    // Should still return the keyword match with original scoring
-    expect(result.results).toHaveLength(1)
-    expect(result.results[0].record.id).toBe('kw')
-    expect(result.results[0].score).toBeGreaterThanOrEqual(1.0)
+    const explicitOptOut = await retrieveContext(
+      { prompt: 'keyword only fallback', cwd: PROJECT_ROOT },
+      DEFAULT_CONFIG,
+      { projectRoot: PROJECT_ROOT, settingsOverride: { fallbackKeywordSemanticFloor: false } }
+    )
+    expect(explicitOptOut.results).toHaveLength(1)
+    expect(explicitOptOut.results[0].record.id).toBe('kw')
+    expect(explicitOptOut.results[0].score).toBeGreaterThanOrEqual(1.0)
   })
 })
 

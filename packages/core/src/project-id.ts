@@ -6,6 +6,9 @@ export interface PortableProject {
 }
 
 const POSIX_CATCH_ALL_EXACT = new Set(['/', '/root', '/home', '/Users', '~'])
+const CLAUDE_WORKTREE_SEGMENT_RE = /\/\.claude\/worktrees\/[^/]+(?:\/.*)?$/
+const EPHEMERAL_SWARM_WORKTREE_RE =
+  /(?:^|\/)(?:\.cache\/)?(?:codex-swarm|claude-swarm|antigravity-swarm)(?:\/worktrees|-worktrees)\/[0-9a-f]{6,}(?:\/.*)?$/i
 
 /**
  * Pure string path normalization (POSIX + Windows drive paths + `~` home-relative),
@@ -120,6 +123,13 @@ export function extractGitRemoteSlug(text: string): string | null {
   return null
 }
 
+export function isEphemeralWorktreePath(dirPath?: string | null): boolean {
+  if (typeof dirPath !== 'string') return false
+  const cleaned = cleanPath(dirPath)
+  if (!cleaned) return false
+  return EPHEMERAL_SWARM_WORKTREE_RE.test(cleaned)
+}
+
 export function normalizePortableProject(
   dirPath?: string | null,
   hints?: { text?: string }
@@ -143,7 +153,41 @@ export function normalizePortableProject(
     }
   }
 
-  const segments = cleaned.split('/').filter(Boolean)
+  const remoteSlug = hints?.text ? extractGitRemoteSlug(hints.text) : null
+
+  if (EPHEMERAL_SWARM_WORKTREE_RE.test(cleaned)) {
+    if (remoteSlug) {
+      const repoName = remoteSlug.split('/').filter(Boolean).pop()
+      if (repoName) {
+        return {
+          scope: 'project',
+          project: `repo:${repoName}`,
+          cwd: cleaned,
+          remoteSlug
+        }
+      }
+    }
+    return {
+      scope: 'environment',
+      project: '',
+      cwd: cleaned
+    }
+  }
+
+  // Unwrap `.claude/worktrees/<name>` (and any subdirectory under it) back to the enclosing repo.
+  const effectivePath = CLAUDE_WORKTREE_SEGMENT_RE.test(cleaned)
+    ? cleaned.replace(CLAUDE_WORKTREE_SEGMENT_RE, '')
+    : cleaned
+
+  if (!effectivePath || isCatchAllDirectory(effectivePath)) {
+    return {
+      scope: 'environment',
+      project: '',
+      cwd: cleaned
+    }
+  }
+
+  const segments = effectivePath.split('/').filter(Boolean)
   const basename = segments[segments.length - 1]
   if (!basename) {
     return {
@@ -152,8 +196,6 @@ export function normalizePortableProject(
       cwd: cleaned
     }
   }
-
-  const remoteSlug = hints?.text ? extractGitRemoteSlug(hints.text) : null
 
   return {
     scope: 'project',

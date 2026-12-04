@@ -29,8 +29,10 @@ Choose EXACTLY ONE action:
 
 Rules:
 - Prefer NOOP when INCOMING is just a paraphrase of an existing neighbor with no durable new information.
-- Prefer SUPERSEDE over ADD whenever keeping both records would confuse future sessions with conflicting facts.
-- Prefer UPDATE when enriching an existing same-type record (keep neighbor's identity and usage history).
+- Neighbors may have a different record type (e.g. discovery vs warning, error, or procedure). If INCOMING restates the same root cause, constraint, or fix already covered by a neighbor of ANY type with no durable new evidence, prefer NOOP (or UPDATE the existing neighbor with any missing concrete detail) rather than ADD.
+- Prefer SUPERSEDE over ADD whenever keeping both records would confuse future sessions with conflicting facts - especially when INCOMING brings stronger verified evidence (or a later finding from the same session, marked sameSession: true) that refutes or corrects an earlier inferred hypothesis neighbor.
+- Respect scope boundaries: a repo-specific exception should not supersede a cross-project environment or global fact that remains valid elsewhere.
+- Prefer UPDATE when enriching an existing record (keep neighbor's identity and usage history).
 - Output ONLY via the tool "${TOOL_NAME}" exactly once.`
 
 export type WriteReconciliationAction = 'ADD' | 'NOOP' | 'UPDATE' | 'SUPERSEDE'
@@ -82,46 +84,54 @@ export function buildReconcileTool(maxNeighborIndex: number): CoreToolDefinition
   }
 }
 
-export function describeRecordForReconcile(record: MemoryRecord): string {
+export function describeRecordForReconcile(
+  record: MemoryRecord,
+  options?: { incomingSessionId?: string }
+): string {
   const snippet = formatRecordSnippet(record) ?? ''
   const fields: Record<string, unknown> = {
     type: record.type,
     scope: record.scope ?? 'project',
     ...(record.project ? { project: record.project } : {}),
     ...(record.volatility ? { volatility: record.volatility } : {}),
-    ...(record.ttlDays ? { ttlDays: record.ttlDays } : {})
+    ...(record.ttlDays ? { ttlDays: record.ttlDays } : {}),
+    ...(options?.incomingSessionId && record.sourceSessionId === options.incomingSessionId
+      ? { sameSession: true }
+      : {}),
+    ...(record.type === 'discovery' ? { confidence: record.confidence } : {}),
+    ...(record.type === 'warning' ? { severity: record.severity } : {}),
+    ...(record.type === 'command' ? { outcome: record.outcome } : {}),
+    ...(record.type === 'error' ? { errorType: record.errorType } : {}),
+    ...(record.sourceExcerpt ? { sourceExcerpt: truncateText(record.sourceExcerpt, 160) } : {})
   }
   switch (record.type) {
     case 'command':
-      fields.command = record.command
-      fields.outcome = record.outcome
-      fields.intent = record.context?.intent
-      if (record.resolution) fields.resolution = record.resolution
+      if (record.command) fields.command = truncateText(record.command, 240)
+      if (record.context?.intent) fields.intent = truncateText(record.context.intent, 160)
+      if (record.resolution) fields.resolution = truncateText(record.resolution, 240)
       break
     case 'error':
-      fields.errorText = record.errorText
-      fields.errorType = record.errorType
-      if (record.cause) fields.cause = record.cause
-      fields.resolution = record.resolution
+      if (record.errorText) fields.errorText = truncateText(record.errorText, 240)
+      if (record.cause) fields.cause = truncateText(record.cause, 180)
+      if (record.resolution) fields.resolution = truncateText(record.resolution, 240)
       break
     case 'discovery':
-      fields.what = record.what
-      fields.where = record.where
-      fields.evidence = record.evidence
+      if (record.what) fields.what = truncateText(record.what, 280)
+      if (record.where) fields.where = truncateText(record.where, 140)
+      if (record.evidence) fields.evidence = truncateText(record.evidence, 220)
       break
     case 'procedure':
-      fields.name = record.name
-      fields.steps = record.steps
-      if (record.verification) fields.verification = record.verification
+      if (record.name) fields.name = truncateText(record.name, 160)
+      if (Array.isArray(record.steps)) fields.steps = record.steps.slice(0, 6).map(step => truncateText(step, 80))
+      if (record.verification) fields.verification = truncateText(record.verification, 160)
       break
     case 'warning':
-      fields.avoid = record.avoid
-      fields.useInstead = record.useInstead
-      fields.reason = record.reason
-      fields.severity = record.severity
+      if (record.avoid) fields.avoid = truncateText(record.avoid, 240)
+      if (record.useInstead) fields.useInstead = truncateText(record.useInstead, 240)
+      if (record.reason) fields.reason = truncateText(record.reason, 220)
       break
   }
-  return truncateText(JSON.stringify(fields) || snippet, 900)
+  return truncateText(JSON.stringify(fields) || snippet, 1200)
 }
 
 export function sanitizeMergedUpdates(target: MemoryRecord, raw: unknown): Partial<MemoryRecord> | undefined {
@@ -211,8 +221,9 @@ export async function reconcileIncomingRecordCore(
 
   try {
     const wrapped = await withTimeout(async (signal) => {
+      const incomingSessionId = incoming.sourceSessionId ?? deps.sessionId
       const neighborBlock = neighbors.map((n, idx) =>
-        `[${idx}] (sim=${n.similarity.toFixed(3)}, id=${n.record.id.slice(0, 8)}, used=${n.record.usageCount ?? 0}) ${describeRecordForReconcile(n.record)}`
+        `[${idx}] (sim=${n.similarity.toFixed(3)}, id=${n.record.id.slice(0, 8)}, used=${n.record.usageCount ?? 0}) ${describeRecordForReconcile(n.record, { incomingSessionId })}`
       ).join('\n')
 
       const userPrompt = `INCOMING:\n${describeRecordForReconcile(incoming)}\n\nNEIGHBORS:\n${neighborBlock}`

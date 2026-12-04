@@ -15,6 +15,7 @@ import { ProxyConfigError, loadProxyServerConfig } from '../src/config.js'
 import * as proxyServerEntry from '../src/index.js'
 import { SERVER_CONTEXT_PREAMBLE } from '../src/retrieval-service.js'
 import { createSidecarServer, sanitizeErrorMessage, type MemorySidecarServer } from '../src/server.js'
+import { SqliteSessionObserverStore } from '../src/sqlite-sessions.js'
 import { createNamespaceAdapters } from '../src/store-adapter.js'
 import { DEFAULT_WIRE_PATHS, type WireProvider } from '../src/wire-types.js'
 import {
@@ -3427,5 +3428,325 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
       server.observer.flushSession = origFlush
       console.error = origConsoleError
     }
+  })
+
+  it('strips standalone wrappers only for retrieval while preserving byte-identical Turn-1 replay anchors, verified slug resolution, Tool loaded replay, and clean JS exec envelopes', async () => {
+    const tmpDir = makeTempDir()
+    const dbDir = path.join(tmpDir, 'data')
+    fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 })
+
+    const embeddedQueries: string[] = []
+    const rerankPrompts: string[] = []
+    const llm: LlmTransport = {
+      async complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
+        const toolName = req.tools?.[0]?.name
+        if (toolName === 'emit_reranked_memories') {
+          rerankPrompts.push(req.messages.map(m => m.content).join('\n'))
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+        return {
+          text: 'ok',
+          usage: { inputTokens: 5, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+        }
+      }
+    }
+
+    const cfg = {
+      ...loadProxyServerConfig({
+        MEMORY_DATA_DIR: dbDir,
+        MEMORY_HOST: '127.0.0.1',
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        OPENROUTER_API_KEY: 'sk-or-server-test',
+        MEMORY_SESSION_IDLE_MS: '600000',
+        MEMORY_IDLE_SWEEP_INTERVAL_MS: '600000',
+        MEMORY_MAINTENANCE_INITIAL_DELAY_MS: '600000',
+        MEMORY_MAINTENANCE_INTERVAL_MS: '600000'
+      }),
+      port: 0
+    }
+
+    const server = createSidecarServer(cfg, {
+      llm,
+      baseEmbedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          embeddedQueries.push(...texts)
+          return texts.map(t => new Float32Array(unitBasis(t.includes('codex') ? 11 : 10)))
+        }
+      }
+    })
+    runningServers.push(server)
+    await server.start()
+    const baseUrl = `http://127.0.0.1:${server.port}`
+
+    let seedBasis = 10
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_wrapper_replay',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(seedBasis)))
+        }
+      }
+    })
+
+    await adapters.store.insert({
+      id: 'mem-varde-socket',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:varde',
+      what: 'Varde daemon socket must be 0600 inside runtime dir',
+      where: 'src/daemon.ts',
+      evidence: 'Verified on systemd restart',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    seedBasis = 11
+    await adapters.store.insert({
+      id: 'mem-codex-anchor',
+      type: 'discovery',
+      scope: 'project',
+      project: 'repo:work',
+      what: 'Codex sandbox runner logs stdout cleanly inside Script completed JSON',
+      where: 'src/runner.ts',
+      evidence: 'Verified on sandbox worker',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+
+    // 1a. Anthropic Turn 1 WITHOUT a verified DB slug mapping stays on shared scope even if
+    //     messages[0] contains a CLAUDE.md reminder claiming /mnt/Programming/varde.
+    const ccHeaders = { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.336' }
+    const ccSystem = [
+      {
+        type: 'text',
+        text: 'You have a persistent file-based memory at `/home/luthriel/.claude/projects/-mnt-Programming-varde/memory/`.'
+      }
+    ]
+    const ccTurn1UserMessage = {
+      role: 'user',
+      content: [
+        {
+          type: 'text',
+          text: '<system-reminder>\nContents of /mnt/Programming/varde/CLAUDE.md (project instructions, checked into the codebase):\n# Varde\n</system-reminder>'
+        },
+        {
+          type: 'text',
+          text: '[Varde standing directives]\n> Always keep summaries concise.\n[/Varde standing directives]\n\nFix systemd socket permissions for varde daemon'
+        }
+      ]
+    }
+    const ccTurn1Body = JSON.stringify({
+      model: 'claude-opus-5-5',
+      stream: true,
+      tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+      system: ccSystem,
+      metadata: { user_id: JSON.stringify({ session_id: 'sess-wrapper-unseen' }) },
+      messages: [ccTurn1UserMessage]
+    })
+    const ccUnseen = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wrapper_replay',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: ccHeaders,
+      sessionId: 'sess-wrapper-unseen',
+      body: ccTurn1Body
+    })
+    expect(ccUnseen.status).toBe(204)
+    embeddedQueries.length = 0
+    rerankPrompts.length = 0
+
+    // 1b. Seed a previously verified (cwd, project) entry in session_history for repo:varde
+    //     and also seed an ambiguous slug pair (ai-proxy vs ai_proxy) to verify collision safety.
+    const db = server.dbPool.getDb('ns_wrapper_replay')
+    db.run(
+      `INSERT INTO session_history (session_id, provider, project, cwd, created_at, last_activity_at)
+       VALUES ('sess-prev-varde', 'anthropic', 'repo:varde', '/mnt/Programming/varde', 500, 600),
+              ('sess-prev-col1', 'anthropic', 'repo:ai-proxy', '/mnt/Programming/ai-proxy', 500, 600),
+              ('sess-prev-col2', 'anthropic', 'repo:ai_proxy', '/mnt/Programming/ai_proxy', 500, 600)`
+    )
+    const obsStore = new SqliteSessionObserverStore({
+      namespace: 'ns_wrapper_replay',
+      dbPool: server.dbPool
+    })
+    expect(obsStore.resolveVerifiedProjectBySlug('-mnt-Programming-varde')).toBe('repo:varde')
+    expect(obsStore.resolveVerifiedProjectBySlug('-mnt-Programming-varde--claude-worktrees-wt1')).toBe('repo:varde')
+    expect(obsStore.resolveVerifiedProjectBySlug('-mnt-Programming-ai-proxy')).toBeUndefined()
+
+    const ccTurn1VerifiedBody = JSON.stringify({
+      model: 'claude-opus-5-5',
+      stream: true,
+      tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+      system: ccSystem,
+      metadata: { user_id: JSON.stringify({ session_id: 'sess-wrapper-cc' }) },
+      messages: [ccTurn1UserMessage]
+    })
+    const ccT1 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wrapper_replay',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: ccHeaders,
+      sessionId: 'sess-wrapper-cc',
+      body: ccTurn1VerifiedBody
+    })
+    expect(ccT1.status).toBe(200)
+    expect(ccT1.modified).toBe(true)
+    expect(ccT1.kind).toBe('prompt')
+    expect(ccT1.injectedIds).toEqual(['mem-varde-socket'])
+    expect(embeddedQueries).toEqual(['Fix systemd socket permissions for varde daemon'])
+    expect(rerankPrompts[0]).toContain('Fix systemd socket permissions for varde daemon')
+    expect(rerankPrompts[0]).not.toContain('Varde standing directives')
+    expect(rerankPrompts[0]).not.toContain('Always keep summaries concise')
+
+    // Turn 2: mixed [tool_result, { type: "text", text: "Tool loaded." }] must classify as replay
+    // and replay Turn 1's serialized prefix byte-identically without extra embed/rerank calls
+    const ccTurn2Body = JSON.stringify({
+      model: 'claude-opus-5-5',
+      stream: true,
+      tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+      system: ccSystem,
+      metadata: { user_id: JSON.stringify({ session_id: 'sess-wrapper-cc' }) },
+      messages: [
+        ccTurn1UserMessage,
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu_1', name: 'ToolSearch', input: { query: 'select:Read' } }]
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'toolu_1', content: 'Loaded Read' },
+            { type: 'text', text: 'Tool loaded.' }
+          ]
+        }
+      ]
+    })
+    const ccT2 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wrapper_replay',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: ccHeaders,
+      sessionId: 'sess-wrapper-cc',
+      body: ccTurn2Body
+    })
+    expect(ccT2.status).toBe(200)
+    expect(ccT2.modified).toBe(true)
+    expect(ccT2.kind).toBe('replay')
+    expect(embeddedQueries).toHaveLength(1)
+    expect(rerankPrompts).toHaveLength(1)
+    if (typeof ccT1.body !== 'string' || typeof ccT2.body !== 'string') {
+      throw new Error('Expected string bodies for Anthropic Turn 1 and Turn 2')
+    }
+    expect(ccT2.body.startsWith(`${ccT1.body.slice(0, -2)},`)).toBe(true)
+    expect(JSON.parse(ccT2.body).messages[0]).toEqual(JSON.parse(ccT1.body).messages[0])
+
+    const ccEpoch = db
+      .query<{ compaction_epoch: number }, [string]>(
+        "SELECT compaction_epoch FROM active_sessions WHERE session_id = ? AND provider = 'anthropic'"
+      )
+      .get('sess-wrapper-cc')
+    expect(ccEpoch?.compaction_epoch ?? 0).toBe(0)
+
+    // 2. Codex Turn 1: AGENTS.md + <INSTRUCTIONS> (prior turn) and <permissions instructions> (current prompt)
+    //    are stripped from retrieval/rerank while Turn 2 replay remains byte-identical
+    embeddedQueries.length = 0
+    rerankPrompts.length = 0
+    const cxHeaders = {
+      'x-codex-turn-metadata': JSON.stringify({ request_kind: 'turn', agent_name: '/root' })
+    }
+    const cxTurn1Input = [
+      {
+        type: 'message',
+        role: 'user',
+        content: [
+          {
+            type: 'input_text',
+            text: '# AGENTS.md instructions for /srv/code/work\n\n<INSTRUCTIONS>\nGlobal shared rules\n</INSTRUCTIONS>'
+          }
+        ]
+      },
+      {
+        type: 'message',
+        role: 'user',
+        content: [
+          {
+            type: 'input_text',
+            text: '<permissions instructions>\nFilesystem sandbox policy\n</permissions instructions>\n<environment_context>\n<cwd>/srv/code/work</cwd>\n</environment_context>\nInspect codex runner stdout handling'
+          }
+        ]
+      }
+    ]
+    const cxT1 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wrapper_replay',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: cxHeaders,
+      sessionId: 'sess-wrapper-cx',
+      body: JSON.stringify({
+        model: 'gpt-5.4',
+        store: false,
+        instructions: 'Codex base instructions',
+        prompt_cache_key: 'sess-wrapper-cx',
+        input: cxTurn1Input
+      })
+    })
+    expect(cxT1.status).toBe(200)
+    expect(cxT1.modified).toBe(true)
+    expect(cxT1.kind).toBe('prompt')
+    expect(cxT1.injectedIds).toEqual(['mem-codex-anchor'])
+    expect(embeddedQueries).toEqual(['Inspect codex runner stdout handling'])
+    expect(rerankPrompts[0]).toContain('Inspect codex runner stdout handling')
+    expect(rerankPrompts[0]).not.toContain('AGENTS.md instructions')
+    expect(rerankPrompts[0]).not.toContain('Global shared rules')
+    expect(rerankPrompts[0]).not.toContain('Filesystem sandbox policy')
+
+    // Turn 2 Codex: JS exec tool output mentioning "exit code 1" in stdout must classify as replay
+    // (not failure lookup) and preserve Turn 1's serialized input prefix byte-identically
+    const cxTurn2Input = [
+      ...cxTurn1Input,
+      { type: 'function_call', call_id: 'call_js_1', name: 'js_repl', arguments: '{}' },
+      {
+        type: 'function_call_output',
+        call_id: 'call_js_1',
+        output: 'Script completed (wall time 0.1s)\n{"stdout":"test expected exit code 1","exit_code":0}'
+      }
+    ]
+    const cxT2 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wrapper_replay',
+      provider: 'openai',
+      path: '/codex/responses',
+      headers: cxHeaders,
+      sessionId: 'sess-wrapper-cx',
+      body: JSON.stringify({
+        model: 'gpt-5.4',
+        store: false,
+        instructions: 'Codex base instructions',
+        prompt_cache_key: 'sess-wrapper-cx',
+        input: cxTurn2Input
+      })
+    })
+    expect(cxT2.status).toBe(200)
+    expect(cxT2.modified).toBe(true)
+    expect(cxT2.kind).toBe('replay')
+    expect(embeddedQueries).toHaveLength(1)
+    expect(rerankPrompts).toHaveLength(1)
+    if (typeof cxT1.body !== 'string' || typeof cxT2.body !== 'string') {
+      throw new Error('Expected string bodies for Codex Turn 1 and Turn 2')
+    }
+    expect(cxT2.body.startsWith(`${cxT1.body.slice(0, -2)},`)).toBe(true)
+    expect(JSON.parse(cxT2.body).input.slice(0, cxTurn1Input.length)).toEqual(JSON.parse(cxT1.body).input)
+
+    const cxEpoch = db
+      .query<{ compaction_epoch: number }, [string]>(
+        "SELECT compaction_epoch FROM active_sessions WHERE session_id = ? AND provider = 'openai'"
+      )
+      .get('sess-wrapper-cx')
+    expect(cxEpoch?.compaction_epoch ?? 0).toBe(0)
   })
 })

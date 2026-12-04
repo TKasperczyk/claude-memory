@@ -3,6 +3,7 @@ import {
   extractGitRemoteSlug,
   formatPortableProjectLabel,
   isCatchAllDirectory,
+  isEphemeralWorktreePath,
   normalizePortableProject
 } from '@claude-memory/core'
 
@@ -160,5 +161,62 @@ describe('portable project normalization (@claude-memory/core)', () => {
     expect(formatPortableProjectLabel('/tmp/scratch')).toBe('')
     expect(formatPortableProjectLabel('/Users/alice/Downloads')).toBe('')
     expect(formatPortableProjectLabel('/Users/alice/code/my-app')).toBe('my-app')
+  })
+
+  it('unwraps .claude/worktrees/<name> to enclosing repo and avoids repo:<hash> for ephemeral swarm worktrees', () => {
+    expect(
+      normalizePortableProject('/mnt/Programming/varde/.claude/worktrees/showcase-video')
+    ).toEqual({
+      scope: 'project',
+      project: 'repo:varde',
+      cwd: '/mnt/Programming/varde/.claude/worktrees/showcase-video'
+    })
+    expect(
+      normalizePortableProject('/mnt/Programming/varde/.claude/worktrees/showcase-video/backend')
+    ).toEqual({
+      scope: 'project',
+      project: 'repo:varde',
+      cwd: '/mnt/Programming/varde/.claude/worktrees/showcase-video/backend'
+    })
+
+    expect(isEphemeralWorktreePath('/home/luthriel/.cache/codex-swarm/worktrees/e28bf565')).toBe(true)
+    expect(isEphemeralWorktreePath('/home/luthriel/.cache/antigravity-swarm/worktrees/1234abcd')).toBe(true)
+    expect(isEphemeralWorktreePath('/tmp/codex-swarm-worktrees/2e0141e9')).toBe(true)
+    expect(isEphemeralWorktreePath('/mnt/Programming/varde')).toBe(false)
+
+    // Without git remote hint, ephemeral swarm worktrees never invent repo:<hash>
+    expect(
+      normalizePortableProject('/home/luthriel/.cache/codex-swarm/worktrees/e28bf565')
+    ).toEqual({
+      scope: 'environment',
+      project: '',
+      cwd: '/home/luthriel/.cache/codex-swarm/worktrees/e28bf565'
+    })
+    expect(
+      normalizePortableProject('/home/luthriel/.cache/antigravity-swarm/worktrees/1234abcd')
+    ).toEqual({
+      scope: 'environment',
+      project: '',
+      cwd: '/home/luthriel/.cache/antigravity-swarm/worktrees/1234abcd'
+    })
+    expect(
+      normalizePortableProject('/tmp/codex-swarm-worktrees/2e0141e9')
+    ).toEqual({
+      scope: 'environment',
+      project: '',
+      cwd: '/tmp/codex-swarm-worktrees/2e0141e9'
+    })
+
+    // With explicit git remote hint, maps to canonical repo:<name>
+    expect(
+      normalizePortableProject('/home/luthriel/.cache/codex-swarm/worktrees/e28bf565', {
+        text: 'git@github.com:org/cortex.git'
+      })
+    ).toEqual({
+      scope: 'project',
+      project: 'repo:cortex',
+      cwd: '/home/luthriel/.cache/codex-swarm/worktrees/e28bf565',
+      remoteSlug: 'git:github.com/org/cortex'
+    })
   })
 })

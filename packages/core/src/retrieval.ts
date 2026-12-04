@@ -770,19 +770,20 @@ export async function runStage1Stage2Retrieval(args: {
         }
       } else {
         rerankerFallback = true
-        const fallbackCandidates = remaining.filter(candidate => {
-          if (signalBm25Ids.has(candidate.record.id)) return true
-          if (!rawPromptEmbedding) return false
-          const entry = merged.get(candidate.record.id)
-          const relevance = entry?.relevance ?? candidate.score
-          return candidate.similarity >= settings.minSemanticSimilarity && relevance >= settings.minScore
-        })
+        const fallbackCandidates = rawPromptEmbedding
+          ? remaining.filter(candidate => {
+              if (signalBm25Ids.has(candidate.record.id)) return true
+              const entry = merged.get(candidate.record.id)
+              const relevance = entry?.relevance ?? candidate.score
+              return candidate.similarity >= settings.minSemanticSimilarity && relevance >= settings.minScore
+            })
+          : []
         finalResults = fallbackCandidates.length > 1
           ? applyMMR(fallbackCandidates, settings.mmrLambda, rerankMaxRecords)
           : fallbackCandidates.slice(0, rerankMaxRecords)
         if (finalResults.length === 0) {
           rerankerAbstained = true
-          abstainReason = 'reranker_fallback_empty'
+          abstainReason = !rawPromptEmbedding ? 'embedding_unavailable' : 'reranker_fallback_empty'
         }
       }
     }
@@ -975,7 +976,7 @@ async function searchMemoriesCore(
     }
   }
   if (embeddingErrors.length > 0) {
-    const outcome = embeddingsByQuery.size > 0 ? 'continuing with successful embeddings' : 'falling back to keyword-only search'
+    const outcome = embeddingsByQuery.size > 0 ? 'continuing with successful embeddings' : 'failing closed (embedding_unavailable)'
     console.error(`[claude-memory] ${embeddingErrors.length}/${embeddingQueries.length} embedding request(s) failed; ${outcome}:`, embeddingErrors[0])
   }
   const rawPromptEmbedding = rawSemanticQuery ? embeddingsByQuery.get(rawSemanticQuery) : undefined
@@ -1024,7 +1025,19 @@ async function searchMemoriesCore(
   }
 
   const hasAnyEmbedding = Boolean(rawPromptEmbedding || embeddings.length > 0)
-  if (settings.fallbackKeywordSemanticFloor && hasAnyEmbedding && settings.minSemanticSimilarity > 0) {
+  const embeddingUnavailable =
+    settings.fallbackKeywordSemanticFloor !== false && embeddingQueries.length > 0 && !hasAnyEmbedding
+  if (embeddingUnavailable) {
+    if (diagnostic && searchNearMisses) {
+      for (const result of results) {
+        searchNearMisses.set(result.record.id, {
+          record: result,
+          exclusionReasons: [buildExclusionReason('similarity_below_threshold', settings.minSemanticSimilarity, 0)]
+        })
+      }
+    }
+    results = []
+  } else if (settings.fallbackKeywordSemanticFloor && hasAnyEmbedding && settings.minSemanticSimilarity > 0) {
     const floored = results.filter(result =>
       result.similarity >= settings.minSemanticSimilarity
       || signalKeywordMatchIds.has(result.record.id)
@@ -1193,7 +1206,8 @@ async function searchMemoriesCore(
       suppressedCount: suppressionExclusions.length,
       rerankerCalled: false,
       rerankerAbstained: finalResults.length === 0,
-      rerankerFallback: false
+      rerankerFallback: false,
+      ...(embeddingUnavailable ? { abstainReason: 'embedding_unavailable' } : {})
     },
     diagnostics: diagnostic
       ? {

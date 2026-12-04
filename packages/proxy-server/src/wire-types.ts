@@ -47,6 +47,7 @@ export interface ParsedWireRequest {
   previousResponseId?: string
   sessionId: string | null
   cwd?: string
+  projectSlug?: string
   portableProject: PortableProject
   prompt?: ParsedPromptInfo
   failure?: ParsedFailureInfo

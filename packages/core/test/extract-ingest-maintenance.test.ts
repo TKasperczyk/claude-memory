@@ -1,10 +1,13 @@
 import { createHash } from 'crypto'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  MAX_ERROR_TOOL_RESULT_CHARS,
+  MAX_TOOL_RESULT_CHARS,
   NEW_EVENTS_BOUNDARY_MARKER,
   buildCacheControl,
   buildUpdates,
   coerceExtractionResult,
+  compactToolResultForExtraction,
   extractRecordsCore,
   formatTranscript,
   getRecordSchemaOneOf,
@@ -16,10 +19,12 @@ import {
   reconcileIncomingRecordCore,
   sanitizeRecordUpdates,
   sha256Hex,
+  stripStandaloneWrappersForView,
   truncateSnippet,
   truncateText,
   truncateTextWithMarker,
   truncateWithTail,
+  validateHelpfulIdsInput,
   type CommandRecord,
   type DiscoveryRecord,
   type EmbeddingClient,
@@ -28,6 +33,7 @@ import {
   type MemoryStore,
   type ProcedureRecord
 } from '../src/index.js'
+import { describeRecordForReconcile } from '../src/write-reconciliation.js'
 
 describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest', () => {
   it('computes pure-TS SHA-256 identically to Node crypto across ASCII, UTF-8, and multi-block strings', () => {
@@ -729,5 +735,162 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     const markerNoTail = truncateTextWithMarker('abcdef', 3, { tailLength: 0, marker: '...' })
     expect(markerNoTail).toBe('abc...')
     expect(truncateTextWithMarker('abcdef', 3, { tailLength: -5, marker: '...' })).toBe('abc...')
+  })
+
+  it('strips standalone Codex/Varde wrappers, preserves diagnostic middle lines in bulky tool results, guards unresolved swarm worktrees, and enriches reconciliation context', async () => {
+    // 1. Wrapper stripping for derived views (never truncates unclosed tags or real prose)
+    const agentsOnly = '# AGENTS.md instructions for /srv/repo\n\n<INSTRUCTIONS>\nShared rules\n</INSTRUCTIONS>'
+    expect(stripStandaloneWrappersForView(agentsOnly)).toBe('')
+
+    const withDirectives =
+      'Check why usage patterns failed\n\n[Varde standing directives]\n> Apply standing directive "Preferred builder" (builder):\n> Use Sol\n[/Varde standing directives]'
+    expect(stripStandaloneWrappersForView(withDirectives)).toBe('Check why usage patterns failed')
+
+    const proseMention = 'Please update my standing directive for AGENTS.md instructions and keep <instructions> unclosed'
+    expect(stripStandaloneWrappersForView(proseMention)).toBe(proseMention)
+
+    const inlineXmlProse = 'Configure <instructions>run nightly</instructions> in the job manifest'
+    expect(stripStandaloneWrappersForView(inlineXmlProse)).toBe(inlineXmlProse)
+
+    // 2. Bulky tool output compaction preserves middle diagnostic lines & tail
+    const noiseLine = 'normal log line with routine filler output '.repeat(4)
+    const middleDiag = 'codex-plugin update.lock THROWS permission denied mode 660 on readReleaseFile'
+    const bulky = [
+      'HEADER_START',
+      ...Array.from({ length: 40 }, () => noiseLine),
+      middleDiag,
+      ...Array.from({ length: 40 }, () => noiseLine),
+      'TAIL_SUMMARY_END'
+    ].join('\n')
+    expect(bulky.length).toBeGreaterThan(MAX_TOOL_RESULT_CHARS * 2)
+    const compactOk = compactToolResultForExtraction(bulky, { isError: false })
+    expect(compactOk.length).toBeLessThanOrEqual(MAX_TOOL_RESULT_CHARS)
+    expect(compactOk).toContain('HEADER_START')
+    expect(compactOk).toContain(middleDiag)
+    expect(compactOk).toContain('TAIL_SUMMARY_END')
+
+    const compactErr = compactToolResultForExtraction(bulky, { isError: true })
+    expect(compactErr.length).toBeLessThanOrEqual(MAX_ERROR_TOOL_RESULT_CHARS)
+    expect(compactErr.length).toBeGreaterThan(compactOk.length)
+
+    // formatTranscript drops standalone AGENTS.md user events cleanly
+    const formatted = formatTranscript(
+      [
+        { type: 'user', text: agentsOnly },
+        { type: 'user', text: withDirectives }
+      ],
+      100_000
+    )
+    expect(formatted).not.toContain('Shared rules')
+    expect(formatted).not.toContain('[Varde standing directives]')
+    expect(formatted).toContain('Check why usage patterns failed')
+
+    // 3. Unresolved ephemeral swarm worktree omits project-scoped candidates instead of promoting to environment
+    const swarmCoerced = coerceExtractionResult(
+      {
+        records: [
+          {
+            type: 'discovery',
+            what: 'Repo-only detail',
+            where: 'api.py',
+            evidence: 'read file',
+            confidence: 'verified',
+            scope: 'project',
+            sourceExcerpt: 'api.py'
+          },
+          {
+            type: 'warning',
+            avoid: 'Global/env pitfall',
+            useInstead: 'Safer host flag',
+            reason: 'Cross-project host constraint',
+            severity: 'warning',
+            scope: 'environment',
+            sourceExcerpt: 'host check'
+          }
+        ]
+      },
+      { sessionId: 's-wt', cwd: '/home/luthriel/.cache/codex-swarm/worktrees/e28bf565', project: '' }
+    )
+    expect(swarmCoerced).toHaveLength(1)
+    expect(swarmCoerced[0].scope).toBe('environment')
+    expect(swarmCoerced[0].type).toBe('warning')
+
+    // 4. Helpful IDs validation & inferIntent wrapper stripping
+    const allowed = new Set(['m1', 'm2'])
+    expect(validateHelpfulIdsInput([], allowed)).toEqual({ valid: true, helpfulIds: [], hadUnknownIds: false })
+    expect(validateHelpfulIdsInput([123], allowed)).toEqual({ valid: false, helpfulIds: [], hadUnknownIds: false })
+    expect(validateHelpfulIdsInput(['unknown-only'], allowed)).toEqual({ valid: false, helpfulIds: [], hadUnknownIds: true })
+    expect(validateHelpfulIdsInput(['m1', 'unknown-extra'], allowed)).toEqual({ valid: true, helpfulIds: ['m1'], hadUnknownIds: true })
+
+    let capturedExtractPrompt = ''
+    const llmOmitsHelpful: LlmTransport = {
+      async complete(req) {
+        capturedExtractPrompt = req.messages[0]?.content ?? ''
+        return {
+          toolUse: { name: 'emit_records', input: { records: [], helpfulMemoryIds: ['unknown-only'] } },
+          usage: { inputTokens: 100, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+    const omitted = await extractRecordsCore(
+      {
+        messages: [
+          { role: 'user', text: 'Fix real production outage' },
+          { role: 'user', text: agentsOnly }
+        ],
+        events: [
+          { type: 'user', text: 'Fix real production outage' },
+          { type: 'user', text: agentsOnly }
+        ],
+        toolCalls: [],
+        toolResults: [],
+        parseErrors: 0
+      },
+      { sessionId: 's-omit', cwd: '/srv/app', project: 'repo:app', injectedMemories: [{ id: 'm1', snippet: 'tip', injectedAt: 10 }] },
+      { llm: llmOmitsHelpful, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+    )
+    expect(omitted.usefulnessRated).toBeUndefined()
+    // inferIntent skipped standalone AGENTS.md message and kept real user message
+    expect(capturedExtractPrompt).toContain('Fix real production outage')
+    expect(capturedExtractPrompt).not.toContain('Shared rules')
+
+    const nonStringStandalone = await rateInjectedMemoriesCore(
+      { messages: [{ role: 'user', text: 'hello' }], events: [{ type: 'user', text: 'hello' }], toolCalls: [], toolResults: [], parseErrors: 0 },
+      [{ id: 'm1', snippet: 'tip', injectedAt: 10 }],
+      {
+        llm: {
+          async complete() {
+            return {
+              toolUse: { name: 'emit_usefulness', input: { helpfulIds: [123] } },
+              usage: { inputTokens: 20, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+              stopReason: 'tool_use'
+            }
+          }
+        },
+        model: 'claude-sonnet-5-5',
+        maxTokens: 1000
+      }
+    )
+    expect(nonStringStandalone.rated).toBe(false)
+
+    // 5. Reconciliation neighbor description preserves confidence, sourceExcerpt, and sameSession
+    //    even when `what` is 900+ chars long.
+    const neighbor: DiscoveryRecord = {
+      id: 'd-neigh',
+      type: 'discovery',
+      what: 'Inferred cause of empty stdout: ' + 'long detail '.repeat(80),
+      where: 'children.ts',
+      evidence: 'probe log',
+      confidence: 'inferred',
+      sourceExcerpt: 'stdout was empty',
+      sourceSessionId: 'sess-same',
+      scope: 'environment',
+      project: ''
+    }
+    const desc = describeRecordForReconcile(neighbor, { incomingSessionId: 'sess-same' })
+    expect(desc).toContain('"confidence":"inferred"')
+    expect(desc).toContain('"sameSession":true')
+    expect(desc).toContain('"sourceExcerpt":"stdout was empty"')
   })
 })

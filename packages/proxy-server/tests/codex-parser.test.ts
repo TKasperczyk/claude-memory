@@ -3,6 +3,7 @@ import {
   analyzeCodexRequest,
   applyCodexAnchor
 } from '../src/codex-parser.js'
+import { extractEventsFromObservePayload } from '../src/session-wire-mapper.js'
 import { extractCompactObserveSnapshot } from '../src/wire-utils.js'
 
 function makeCodexBody(
@@ -446,5 +447,113 @@ describe('codex-parser.ts — Codex /codex/responses & /compact analysis & in-pl
     expect(serialized).not.toContain('hidden reasoning')
     expect(serialized).toContain('Investigate flaky test')
     expect(serialized).toContain('bun test')
+  })
+
+  it('ignores nested exit_code/Exit code inside successful Codex JS exec runs while preserving real shell/JSON failures', () => {
+    const jsExecOk = makeCodexBody([
+      {
+        type: 'custom_tool_call',
+        call_id: 'call_js_1',
+        name: 'exec',
+        input: 'const r = await Promise.allSettled([tools.write_stdin({ session_id: 1, chars: "" })]); text(r);'
+      },
+      {
+        type: 'custom_tool_call_output',
+        call_id: 'call_js_1',
+        output: 'Script completed\nWall time 0.2 seconds\nOutput:\n[{"status":"fulfilled","value":{"exit_code":1,"output":"Exit code: 1\\nfail"}}]'
+      }
+    ])
+    expect(analyzeCodexRequest({ path: '/codex/responses', headers: baseHeaders, body: jsExecOk }).kind).toBe('replay')
+
+    const headerZeroWithBodyExit = makeCodexBody([
+      {
+        type: 'function_call',
+        call_id: 'call_sh_zero',
+        name: 'shell_command',
+        arguments: JSON.stringify({ command: 'cat test.log' })
+      },
+      {
+        type: 'function_call_output',
+        call_id: 'call_sh_zero',
+        output: 'Chunk ID: abc\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nExit code: 1\n"exit_code": 2'
+      }
+    ])
+    expect(
+      analyzeCodexRequest({ path: '/codex/responses', headers: baseHeaders, body: headerZeroWithBodyExit }).kind
+    ).toBe('replay')
+
+    const realRunnerFail = makeCodexBody([
+      {
+        type: 'function_call',
+        call_id: 'call_sh_nonzero',
+        name: 'shell_command',
+        arguments: JSON.stringify({ command: 'bun test' })
+      },
+      {
+        type: 'function_call_output',
+        call_id: 'call_sh_nonzero',
+        output: 'Chunk ID: xyz\nWall time: 0.3 seconds\nProcess exited with code 1\nOutput:\nAssertionError'
+      }
+    ])
+    expect(
+      analyzeCodexRequest({ path: '/codex/responses', headers: baseHeaders, body: realRunnerFail }).kind
+    ).toBe('failure')
+
+    const jsExecExplicitError = makeCodexBody([
+      {
+        type: 'custom_tool_call',
+        call_id: 'call_js_err',
+        name: 'exec',
+        input: 'throw new Error("boom")'
+      },
+      {
+        type: 'custom_tool_call_output',
+        call_id: 'call_js_err',
+        is_error: true,
+        output: 'Script completed\nError: boom'
+      }
+    ])
+    expect(
+      analyzeCodexRequest({ path: '/codex/responses', headers: baseHeaders, body: jsExecExplicitError }).kind
+    ).toBe('failure')
+
+    // Oversized 61k-char failing JSON envelope must preserve isError=true, middle diagnostics,
+    // and final tail through extractCompactObserveSnapshot -> extractObserveEvents.
+    const filler = 'routine stdout line without failures\n'.repeat(1_000)
+    const bigFailJson = JSON.stringify({
+      output: `HEAD_MARKER\n${filler}ERROR: EACCES permission denied on /run/varde.sock\n${filler}FINAL_TAIL_TOKEN`,
+      exit_code: 1
+    })
+    expect(bigFailJson.length).toBeGreaterThan(60_000)
+    const bigFailBody = makeCodexBody([
+      {
+        type: 'function_call',
+        call_id: 'call_big_json_fail',
+        name: 'shell_command',
+        arguments: JSON.stringify({ command: 'check-daemon' })
+      },
+      {
+        type: 'function_call_output',
+        call_id: 'call_big_json_fail',
+        output: bigFailJson
+      }
+    ])
+    const analyzedBigFail = analyzeCodexRequest({ path: '/codex/responses', headers: baseHeaders, body: bigFailBody })
+    expect(analyzedBigFail.kind).toBe('failure')
+    const bigSnap = extractCompactObserveSnapshot(analyzedBigFail, bigFailBody, '/codex/responses')
+    expect(bigSnap).not.toBeNull()
+    const observed = extractEventsFromObservePayload(
+      { provider: 'openai', path: '/codex/responses', sessionId: 'sess-cx-1', namespace: 'ns' },
+      { existingEventCount: 0, nowMs: 1000, snapshot: bigSnap }
+    )
+    const toolRes = observed.events.find(e => e.type === 'tool_result')
+    expect(toolRes?.type).toBe('tool_result')
+    if (toolRes?.type === 'tool_result') {
+      expect(toolRes.isError).toBe(true)
+      expect(toolRes.outputText).toContain('HEAD_MARKER')
+      expect(toolRes.outputText).toContain('EACCES permission denied')
+      expect(toolRes.outputText).toContain('FINAL_TAIL_TOKEN')
+      expect(toolRes.outputText).toContain('"exit_code":1')
+    }
   })
 })

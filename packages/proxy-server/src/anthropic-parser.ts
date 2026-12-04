@@ -43,6 +43,9 @@ const ANTHROPIC_PRIMARY_CWD_LINE_RE =
 const ANTHROPIC_FALLBACK_CWD_LINE_RE =
   /^[ \t]*(?:[-*•][ \t]+)?(?:Current[ \t]+)?working directory:[ \t]*([^\r\n]+?)[ \t]*\r?$/im
 const ANTHROPIC_ENVIRONMENT_HEADING_RE = /^[ \t]*#[ \t]+Environment\b/im
+const ANTHROPIC_SYSTEM_MEMORY_SLUG_RE =
+  /persistent (?:file-based|auto) memory(?: directory)? at `?[^\r\n`]*\/\.claude\/projects\/([A-Za-z0-9._-]+)\/memory\/?`?/i
+const ANTHROPIC_TOOL_LOADED_ONLY_RE = /^(?:Tool loaded\.?(?:\s+|$))+$/i
 const PLAUSIBLE_CWD_PATH_RE = /^(?:\/|~(?:\/|$)|[A-Za-z]:[\\/])/
 const ANTHROPIC_TEXT_BLOCK_TYPES: ReadonlySet<string> = new Set(['text'])
 
@@ -246,6 +249,23 @@ export function extractAnthropicCwd(systemText: string, messages?: unknown[]): s
   return undefined
 }
 
+export function encodeClaudeProjectSlug(dirPath: string): string {
+  const normalized = dirPath.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  return normalized.replace(/[^A-Za-z0-9]/g, '-')
+}
+
+/**
+ * Extracts Claude Code's trusted `.claude/projects/<slug>/memory/` project slug from
+ * `body.system` (never from user-supplied messages). Used by `/prepare` to resolve a
+ * previously verified `(cwd, project)` mapping when Turn 1 omits `# Environment`.
+ */
+export function extractAnthropicSystemMemorySlug(systemText: string): string | undefined {
+  if (!systemText) return undefined
+  const slugMatch = ANTHROPIC_SYSTEM_MEMORY_SLUG_RE.exec(systemText)
+  const slug = slugMatch?.[1]?.trim()
+  return slug || undefined
+}
+
 export function extractAnthropicToolCommand(input: unknown): string {
   if (isPlainObject(input) && typeof input.command === 'string') {
     return input.command
@@ -317,6 +337,7 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
   const cwd = extractAnthropicCwd(systemText, messages)
   const envText = extractAnthropicEnvBlock(systemText)
   const portableProject = normalizePortableProject(cwd, envText ? { text: envText } : undefined)
+  const projectSlug = !cwd ? extractAnthropicSystemMemorySlug(systemText) : undefined
 
   const nonSystemMessages = messages.filter(m => !(isPlainObject(m) && m.role === 'system'))
   const itemCount = nonSystemMessages.length
@@ -419,6 +440,7 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     isDeltaMode: false as const,
     sessionId: resolvedSessionId,
     ...(cwd ? { cwd } : {}),
+    ...(projectSlug ? { projectSlug } : {}),
     portableProject,
     anchorsInRequest: collector.anchorsInRequest,
     anchorTargets: collector.anchorTargets,
@@ -456,6 +478,14 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
           anchorKey: `tool:${toolUseId}`
         }
         return { ...baseEligible, kind: 'failure', failure }
+      }
+
+      // Claude Code ToolSearch returns `[tool_result, { type: "text", text: "Tool loaded." }]`.
+      // Classify mixed tool-result envelopes without genuine human prompt text as replay so
+      // synthetic tool-loading notices never trigger prompt retrieval while preserving real
+      // accompanying user steering text and all collected anchors.
+      if (!lastPromptInfo || ANTHROPIC_TOOL_LOADED_ONLY_RE.test(lastPromptInfo.cleanText.trim())) {
+        return { ...baseEligible, kind: 'replay' }
       }
     }
   }

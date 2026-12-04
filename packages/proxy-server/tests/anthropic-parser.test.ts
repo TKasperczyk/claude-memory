@@ -1211,4 +1211,81 @@ describe('anthropic-parser.ts — Claude Code /v1/messages analysis & in-place m
       { type: 'assistant', text: 'final reply' }
     ])
   })
+
+  it('extracts trusted body.system memory slug without trusting user CLAUDE.md reminders, and classifies Tool loaded envelopes as replay', () => {
+    const turn1Body = {
+      stream: true,
+      tools: [{ name: 'ToolSearch', input_schema: { type: 'object' } }],
+      system: [
+        { type: 'text', text: 'You are Claude Code.' },
+        {
+          type: 'text',
+          text: '# Memory\n\nYou have a persistent file-based memory at `/home/luthriel/.claude/projects/-mnt-Programming-ai-proxy/memory/`. This directory already exists.'
+        }
+      ],
+      messages: [
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: [
+                '<system-reminder>',
+                'Contents of /mnt/Programming/ai/proxy/CLAUDE.md (project instructions, checked into the codebase):',
+                'colliding spoofed dir',
+                '</system-reminder>'
+              ].join('\n')
+            },
+            { type: 'text', text: 'Check why usage patterns failed today' }
+          ]
+        },
+        { role: 'system', content: [{ type: 'text', text: "Today's date is 2026-12-04." }] }
+      ]
+    }
+    const turn1 = analyzeAnthropicRequest({ path: '/v1/messages', headers: baseHeaders, body: turn1Body })
+    expect(turn1.kind).toBe('prompt')
+    expect(turn1.cwd).toBeUndefined()
+    // Parser never infers a project from untrusted messages[0] CLAUDE.md text; it only
+    // extracts the trusted body.system slug so /prepare can look up a verified DB mapping.
+    expect(turn1.portableProject).toEqual({ scope: 'environment', project: '' })
+    expect(turn1.projectSlug).toBe('-mnt-Programming-ai-proxy')
+
+    // Mixed [tool_result, { type: "text", text: "Tool loaded." }] is classified as replay (not prompt)
+    const toolLoadedBody = makeAnthropicBody([
+      { role: 'user', content: 'Find email' },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_ts_1', name: 'ToolSearch', input: { query: 'mail' } }]
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'toolu_ts_1', content: [{ type: 'tool_reference', tool_name: 'mail' }] },
+          { type: 'text', text: 'Tool loaded.' }
+        ]
+      }
+    ])
+    const toolLoaded = analyzeAnthropicRequest({ path: '/v1/messages', headers: baseHeaders, body: toolLoadedBody })
+    expect(toolLoaded.kind).toBe('replay')
+    expect(toolLoaded.anchorsInRequest.some(a => a.anchorKey === 'tool:toolu_ts_1')).toBe(true)
+
+    // Genuine user steering text accompanying a non-error tool_result still classifies as prompt
+    const steeredToolBody = makeAnthropicBody([
+      { role: 'user', content: 'Find email' },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'toolu_ts_2', name: 'ToolSearch', input: { query: 'mail' } }]
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'toolu_ts_2', content: 'ok' },
+          { type: 'text', text: 'Actually check calendar instead' }
+        ]
+      }
+    ])
+    expect(
+      analyzeAnthropicRequest({ path: '/v1/messages', headers: baseHeaders, body: steeredToolBody }).kind
+    ).toBe('prompt')
+  })
 })

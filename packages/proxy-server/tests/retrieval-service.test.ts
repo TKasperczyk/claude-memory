@@ -390,7 +390,8 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       expect(res.telemetry?.rerankerAbstained).toBe(true)
       expect(res.telemetry?.abstainReason).toBe('embedding_unavailable')
 
-      // Exact error/command signal hits still pass fail-closed when embeddings are unavailable
+      // Fail-closed in unreranked fallback too: when BOTH embeddings fail and Haiku cannot
+      // judge, never inject unverified FTS OR signal-BM25 matches.
       const signalRes = await runPromptRetrieval({
         namespace: 'ret_fallback_ns',
         dbPool: pool,
@@ -402,9 +403,82 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         turns: [],
         cwd: '/srv/infra'
       })
-      expect(signalRes.status).toBe('injected')
-      expect(signalRes.injectedIds).toEqual(['fb-rec-1'])
+      expect(signalRes.status).toBe('no_matches')
+      expect(signalRes.injectedIds).toEqual([])
       expect(signalRes.telemetry?.rerankerFallback).toBe(true)
+      expect(signalRes.telemetry?.rerankerAbstained).toBe(true)
+      expect(signalRes.telemetry?.abstainReason).toBe('embedding_unavailable')
+
+      // When Haiku IS available during an embedding outage, a valid Haiku selection on
+      // exact signal-BM25 hits is still honored.
+      const rerankedSignalRes = await runPromptRetrieval({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: failingEmbedder,
+        llm: {
+          async complete() {
+            return {
+              toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+              usage: { inputTokens: 80, outputTokens: 15, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+              stopReason: 'tool_use'
+            }
+          }
+        },
+        sessionId: 'sess-fb-signal-reranked',
+        prompt: 'Error: proxy_read_timeout failed in Kubernetes Ingress NGINX',
+        turns: [],
+        cwd: '/srv/infra'
+      })
+      expect(rerankedSignalRes.status).toBe('injected')
+      expect(rerankedSignalRes.injectedIds).toEqual(['fb-rec-1'])
+      expect(rerankedSignalRes.telemetry?.rerankerCalled).toBe(true)
+      expect(rerankedSignalRes.telemetry?.rerankerFallback).toBe(false)
+
+      // When embeddings SUCCEED and only the reranker is unavailable, preserve exact signal-BM25
+      // hits even when vector similarity is below minSemanticSimilarity.
+      const orthogonalEmbedder: EmbeddingClient = {
+        dimensions: DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(unitBasis(99)))
+        }
+      }
+      const healthyEmbedRerankFailRes = await runPromptRetrieval({
+        namespace: 'ret_fallback_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: orthogonalEmbedder,
+        llm: failingLlm,
+        sessionId: 'sess-fb-healthy-embed',
+        prompt: 'Error: proxy_read_timeout failed in Kubernetes Ingress NGINX',
+        turns: [],
+        cwd: '/srv/infra'
+      })
+      expect(healthyEmbedRerankFailRes.status).toBe('injected')
+      expect(healthyEmbedRerankFailRes.injectedIds).toEqual(['fb-rec-1'])
+      expect(healthyEmbedRerankFailRes.telemetry?.rerankerFallback).toBe(true)
+
+      // With reranker disabled (legacy path), an embedding outage must ALSO fail closed
+      // instead of injecting unverified BM25 hits.
+      adapters.settingsStore.saveSettings({ enablePostRetrievalRerank: false })
+      try {
+        const legacyOutageRes = await runPromptRetrieval({
+          namespace: 'ret_fallback_ns',
+          dbPool: pool,
+          vectorCache,
+          baseEmbedder: failingEmbedder,
+          llm: failingLlm,
+          sessionId: 'sess-fb-legacy-outage',
+          prompt: 'Error: proxy_read_timeout failed in Kubernetes Ingress NGINX',
+          turns: [],
+          cwd: '/srv/infra'
+        })
+        expect(legacyOutageRes.status).toBe('no_matches')
+        expect(legacyOutageRes.injectedIds).toEqual([])
+        expect(legacyOutageRes.telemetry?.abstainReason).toBe('embedding_unavailable')
+      } finally {
+        adapters.settingsStore.saveSettings({ enablePostRetrievalRerank: true })
+      }
 
       // Pre-aborted signal returns status: 'aborted' with 0 embed/LLM calls
       let abortedEmbedCalled = false

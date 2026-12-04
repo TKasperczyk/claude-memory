@@ -10,7 +10,7 @@ export const DEFAULT_OPENROUTER_EMBEDDING_MODEL = 'qwen/qwen3-embedding-8b'
 export const DEFAULT_OPENROUTER_TIMEOUT_MS = 10_000
 export const DEFAULT_OPENROUTER_PROVIDER = {
   data_collection: 'deny',
-  order: ['SiliconFlow', 'DeepInfra'],
+  order: ['DeepInfra', 'SiliconFlow'],
   ignore: ['Nebius']
 } as const
 

@@ -1,9 +1,11 @@
 import {
+  MAX_ERROR_TOOL_RESULT_CHARS,
   MAX_TOOL_INPUT_CHARS,
   MAX_TOOL_RESULT_CHARS,
   isPlainObject,
   normalizePortableProject,
   sha256Hex,
+  stripStandaloneWrappersForView,
   type CoreToolCall,
   type CoreToolResult,
   type CoreTranscript,
@@ -639,7 +641,9 @@ export function extractEventsFromObservePayload(
           const callId = typeof item.call_id === 'string' ? item.call_id : undefined
           const mapped = callId ? callMap.get(callId) : undefined
           const outputText = extractCodexOutputText(item.output, { sanitize: true })
-          const isError = codexOutputFailed(item, outputText)
+          const isError = typeof item.snapshot_is_error === 'boolean'
+            ? item.snapshot_is_error
+            : codexOutputFailed(item, outputText)
           events.push({
             type: 'tool_result',
             ...(callId ? { toolUseId: callId } : {}),
@@ -685,10 +689,13 @@ export function extractEventsFromObservePayload(
 export function measureEventsChars(events: CoreTranscriptEvent[]): number {
   let total = 0
   for (const ev of events) {
-    if (ev.type === 'user' || ev.type === 'assistant') {
+    if (ev.type === 'user') {
+      total += stripStandaloneWrappersForView(ev.text).length
+    } else if (ev.type === 'assistant') {
       total += ev.text.length
     } else if (ev.type === 'tool_result') {
-      total += Math.min(ev.outputText?.length ?? 0, MAX_TOOL_RESULT_CHARS)
+      const cap = ev.isError ? MAX_ERROR_TOOL_RESULT_CHARS : MAX_TOOL_RESULT_CHARS
+      total += Math.min(ev.outputText?.length ?? 0, cap)
     } else if (ev.type === 'tool_call') {
       total += ev.name.length
       if (ev.input !== undefined) {
@@ -706,7 +713,9 @@ export function measureEventsChars(events: CoreTranscriptEvent[]): number {
 export function countSubstantiveEvents(events: CoreTranscriptEvent[]): number {
   let count = 0
   for (const ev of events) {
-    if ((ev.type === 'user' || ev.type === 'assistant') && ev.text.trim().length > 0) {
+    if (ev.type === 'user' && stripStandaloneWrappersForView(ev.text).length > 0) {
+      count += 1
+    } else if (ev.type === 'assistant' && ev.text.trim().length > 0) {
       count += 1
     } else if (ev.type === 'tool_result' && (ev.outputText ?? '').trim().length > 0) {
       count += 1

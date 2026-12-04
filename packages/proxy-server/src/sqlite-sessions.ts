@@ -9,7 +9,9 @@ import {
   coerceSessionRecord,
   computeIncrementalStartIndex,
   dedupeInjectedMemories,
+  isEphemeralWorktreePath,
   isPlainObject,
+  normalizePortableProject,
   systemClock,
   type Clock,
   type CoreTranscriptEvent,
@@ -17,6 +19,7 @@ import {
   type InjectionSessionRecord,
   type SessionSuppressionStore
 } from '@claude-memory/core'
+import { encodeClaudeProjectSlug } from './anthropic-parser.js'
 import { validateNamespace, type NamespaceDbPool } from './db.js'
 import {
   extractHumanPromptPreview,
@@ -981,6 +984,53 @@ export class SqliteSessionObserverStore {
     if (!sessionId) return null
     const db = this.dbPool.getDb(this.namespace)
     return queryActiveSessionProject(db, sessionId, provider)
+  }
+
+  /**
+   * Resolves a trusted Claude Code `.claude/projects/<slug>/memory/` slug to a project
+   * ONLY when previously verified `(cwd, project)` records in this namespace uniquely
+   * map to a single project. Ambiguous collisions (e.g. `ai-proxy` vs `ai_proxy`) or
+   * unseen slugs return `undefined` so callers stay on shared scope.
+   */
+  resolveVerifiedProjectBySlug(slug: string): string | undefined {
+    const trimmedSlug = slug.trim()
+    if (!trimmedSlug) return undefined
+    const worktreeMarkerIdx = trimmedSlug.indexOf('--claude-worktrees-')
+    const baseSlug = worktreeMarkerIdx > 0 ? trimmedSlug.slice(0, worktreeMarkerIdx) : undefined
+
+    const db = this.dbPool.getDb(this.namespace)
+    const rows = db
+      .query<{ cwd: string; project: string }, []>(
+        `SELECT DISTINCT cwd, project
+         FROM (
+           SELECT cwd, project FROM active_sessions
+           WHERE cwd IS NOT NULL AND cwd != '' AND project IS NOT NULL AND project != ''
+           UNION
+           SELECT cwd, project FROM session_history
+           WHERE cwd IS NOT NULL AND cwd != '' AND project IS NOT NULL AND project != ''
+         )`
+      )
+      .all()
+
+    const matchedProjects = new Set<string>()
+    for (const row of rows) {
+      const cwd = row.cwd.trim()
+      if (!cwd || isEphemeralWorktreePath(cwd)) continue
+      const normalizedFromCwd = normalizePortableProject(cwd)
+      if (normalizedFromCwd.scope !== 'project' || !normalizedFromCwd.project) continue
+
+      const rowSlug = encodeClaudeProjectSlug(cwd)
+      if (rowSlug === trimmedSlug || (baseSlug !== undefined && rowSlug === baseSlug)) {
+        const canonicalProject =
+          normalizePortableProject(row.project).project || normalizedFromCwd.project
+        if (canonicalProject) {
+          matchedProjects.add(canonicalProject)
+          if (matchedProjects.size > 1) return undefined
+        }
+      }
+    }
+
+    return matchedProjects.size === 1 ? matchedProjects.values().next().value : undefined
   }
 
   loadSession(sessionId: string, provider: WireProvider = 'anthropic'): ObservedSessionState | null {

@@ -10,7 +10,7 @@ import {
   asVolatility,
   isPlainObject
 } from './parsing.js'
-import { isCatchAllDirectory } from './project-id.js'
+import { isCatchAllDirectory, isEphemeralWorktreePath } from './project-id.js'
 import {
   systemClock,
   type Clock,
@@ -43,6 +43,8 @@ export interface ExtractionContext {
   transcriptPath?: string
   intent?: string
   injectedMemories?: InjectedMemoryEntry[]
+  /** When false (e.g. partial mid-session/marathon chunk), include prior knowledge for dedup/supersedes only without rating usefulness. Defaults to true. */
+  rateUsefulness?: boolean
   isIncremental?: boolean
   overlapEventCount?: number
   maxTranscriptChars?: number
@@ -100,9 +102,23 @@ export function sanitizeExtractionFailure(failure: ExtractionFailure | undefined
 
 export const EMIT_RECORDS_TOOL_NAME = 'emit_records'
 export const EMIT_USEFULNESS_TOOL_NAME = 'emit_usefulness'
-export const MAX_TOOL_INPUT_CHARS = 12000
-export const MAX_TOOL_RESULT_CHARS = 16000
+export const MAX_TOOL_INPUT_CHARS = 3_000
+export const MAX_TOOL_RESULT_CHARS = 3_500
+export const MAX_ERROR_TOOL_RESULT_CHARS = 8_000
 export const NEW_EVENTS_BOUNDARY_MARKER = '=== NEW EVENTS BELOW - extract only from here ==='
+const STANDALONE_CODEX_WRAPPER_TAGS: readonly string[] = [
+  'instructions',
+  'environment_context',
+  'user_instructions',
+  'permissions instructions',
+  'collaboration_mode'
+]
+const LEADING_AGENTS_MD_HEADER_RE =
+  /^[ \t]*#[ \t]+AGENTS\.md instructions(?:[ \t]+for[ \t]+[^\r\n]+)?[ \t]*(?:\r?\n)+/i
+const VARDE_STANDING_DIRECTIVE_BLOCK_RE =
+  /(?:^|\n\n)\[Varde standing directives\]\n(?:> [^\n]*\n)+\[\/Varde standing directives\](?=\n\n|$)/g
+const HIGH_SIGNAL_DIAGNOSTIC_LINE_RE =
+  /(?:^|\b)(?:error|fatal|exception|traceback|panic|failed|failure|throws?|denied|refused|timed?\s*out|timeout|exit(?:ed)?\s*(?:with\s*)?code\s*[1-9]|warn(?:ing)?|permission|locked|conflict|mode\s+[0-7]{3,4}|chmod|ENOENT|EACCES|ECONNREFUSED|ETIMEDOUT|SQLITE_|ERR_|TS\d{4,5})(?:\b|:)|^(?:@@\s|---\s|\+\+\+\s|FAILED\s|ERROR\s)/i
 const MAX_TRANSCRIPT_CHARS = 3200000
 const MAX_USEFULNESS_TRANSCRIPT_CHARS = MAX_TRANSCRIPT_CHARS
 const MAX_INTENT_CHARS = 400
@@ -155,7 +171,7 @@ Admission test (CRITICAL) - drop the candidate if any answer is no:
 4. Does it apply beyond this one task?
 Zero records is the normal result for most windows.
 Keep: user corrections and standing preferences; cause-and-fix for errors that will recur; where things live (not their contents); constraints that contradict a reasonable assumption; repeatable procedures in final form.
-Scope defaults to project. Global only for third-party tool behavior true on any machine. Anything naming this machine's paths, hosts or credentials is environment.
+Scope defaults to project for anything tied to a specific repo, app, or service (including its production cluster, DB pod, local config/state paths, or localhost port). Use environment ONLY for cross-project host, OS, shell, workstation, or shared infra facts that apply regardless of which repo is open. Use global only for third-party tool or API behavior true on any machine. Do not attach facts about a different repo to whichever repo happens to be open.
 Never store secret values or personal data about third parties.
 Drop candidates tied to ad-hoc operational sweeps, throwaway or dated scripts/directories (e.g. ~/onboard-YYYY-MM-DD-*/, one-off fixes.json or result.json outputs), or single-run item/case numbers and personal names. If an operational session uncovers a genuinely reusable tool/system rule or permanent location, keep only that durable rule or location without one-off IDs, throwaway filenames, or personal names; drop candidates that cannot stand without them.
 ${staticDocsRule}
@@ -240,7 +256,7 @@ export const EMIT_RECORDS_TOOL: CoreToolDefinition = {
       helpfulMemoryIds: {
         type: 'array',
         items: { type: 'string' },
-        description: 'UUIDs from the Prior knowledge section that clearly helped or influenced the solution in this session. Omit or leave empty if none helped.'
+        description: 'UUIDs from the Prior knowledge section that clearly helped or influenced the solution in this session. Pass [] explicitly when evaluated and none helped.'
       }
     }
   }
@@ -299,6 +315,7 @@ export interface ExtractRecordsResult {
   records: MemoryRecord[]
   helpfulMemoryIds?: string[]
   usefulnessRated?: boolean
+  usefulnessHadUnknownIds?: boolean
   tokenUsage: TokenUsage
   error?: ExtractionFailure
 }
@@ -410,10 +427,13 @@ export async function extractRecordsCore(
 
     const injected = context.injectedMemories ?? []
     const allowedInjectedIds = new Set(injected.map(entry => entry.id))
-    const hasMergedUsefulness = injected.length > 0 && !extractionError
-    const helpfulMemoryIds = hasMergedUsefulness
-      ? coerceHelpfulIds((toolInput as Record<string, unknown>).helpfulMemoryIds, allowedInjectedIds)
-      : undefined
+    const rawHelpful = (toolInput as Record<string, unknown>).helpfulMemoryIds
+    const validation =
+      context.rateUsefulness !== false && injected.length > 0 && !extractionError
+        ? validateHelpfulIdsInput(rawHelpful, allowedInjectedIds)
+        : null
+    const hasMergedUsefulness = Boolean(validation?.valid)
+    const helpfulMemoryIds = hasMergedUsefulness ? validation!.helpfulIds : undefined
 
     return {
       records: coerceExtractionResult(toolInput, resolvedContext, {
@@ -421,7 +441,13 @@ export async function extractRecordsCore(
         clock,
         isCatchAllProject: deps.isCatchAllProject
       }),
-      ...(hasMergedUsefulness ? { helpfulMemoryIds, usefulnessRated: true } : {}),
+      ...(hasMergedUsefulness
+        ? {
+            helpfulMemoryIds,
+            usefulnessRated: true,
+            ...(validation!.hadUnknownIds ? { usefulnessHadUnknownIds: true } : {})
+          }
+        : {}),
       tokenUsage,
       ...(extractionError ? { error: extractionError } : {})
     }
@@ -464,9 +490,9 @@ export async function rateInjectedMemoriesCore(
   transcript: CoreTranscript,
   injectedMemories: InjectedMemoryEntry[],
   deps: RateInjectedMemoriesDeps
-): Promise<{ helpfulIds: string[]; tokenUsage: TokenUsage }> {
+): Promise<{ helpfulIds: string[]; rated: boolean; hadUnknownIds?: boolean; tokenUsage: TokenUsage }> {
   if (injectedMemories.length === 0) {
-    return { helpfulIds: [], tokenUsage: emptyTokenUsage() }
+    return { helpfulIds: [], rated: false, tokenUsage: emptyTokenUsage() }
   }
 
   const clock = deps.clock ?? systemClock
@@ -518,17 +544,22 @@ export async function rateInjectedMemoriesCore(
   const { response, toolInput, usage: tokenUsage } = completion
 
   if (response.stopReason === 'refusal') {
-    console.warn('[claude-memory] Usefulness rating was refused; treating as no helpful memories.')
-    return { helpfulIds: [], tokenUsage }
+    console.warn('[claude-memory] Usefulness rating was refused; leaving verdicts unset.')
+    return { helpfulIds: [], rated: false, tokenUsage }
   }
-  if (!toolInput) {
-    console.warn('[claude-memory] Usefulness tool call missing in response; treating as no helpful memories.')
-    return { helpfulIds: [], tokenUsage }
+  const allowedIds = new Set(injectedMemories.map(entry => entry.id))
+  const validation = toolInput && isPlainObject(toolInput)
+    ? validateHelpfulIdsInput((toolInput as Record<string, unknown>).helpfulIds, allowedIds)
+    : { valid: false, helpfulIds: [], hadUnknownIds: false }
+  if (!validation.valid) {
+    console.warn('[claude-memory] Usefulness tool call missing valid helpfulIds; leaving verdicts unset.')
+    return { helpfulIds: [], rated: false, tokenUsage }
   }
 
-  const allowedIds = new Set(injectedMemories.map(entry => entry.id))
   return {
-    helpfulIds: coerceUsefulnessResult(toolInput, allowedIds),
+    helpfulIds: validation.helpfulIds,
+    rated: true,
+    ...(validation.hadUnknownIds ? { hadUnknownIds: true } : {}),
     tokenUsage
   }
 }
@@ -549,7 +580,10 @@ function buildUserPromptFromText(
 ): string {
   const project = context.project ?? context.cwd ?? 'unknown'
   const cwd = context.cwd ?? 'unknown'
-  const priorKnowledgeSection = buildPriorKnowledgeSection(context.injectedMemories)
+  const priorKnowledgeSection = buildPriorKnowledgeSection(
+    context.injectedMemories,
+    context.rateUsefulness !== false
+  )
   const memoryWriteHintSection = buildMemoryWriteHintSection(context.memoryWriteHints)
   const staticDocsSection = context.staticDocsDigest?.trim()
     ? `\nTier-0 static docs (already always loaded in CLAUDE.md / AGENTS.md — DO NOT re-extract facts already covered here):\n${context.staticDocsDigest.trim()}\n`
@@ -669,7 +703,10 @@ function formatInjectedMemory(entry: InjectedMemoryEntry): string {
   return `- id: ${entry.id}\n  injected_at: ${injectedAt}\n  snippet: ${snippet}`
 }
 
-export function buildPriorKnowledgeSection(injectedMemories?: InjectedMemoryEntry[]): string {
+export function buildPriorKnowledgeSection(
+  injectedMemories?: InjectedMemoryEntry[],
+  includeUsefulnessRating = true
+): string {
   if (!injectedMemories || injectedMemories.length === 0) {
     return ''
   }
@@ -677,6 +714,11 @@ export function buildPriorKnowledgeSection(injectedMemories?: InjectedMemoryEntr
   const memoriesText = injectedMemories
     .map(entry => `- [${entry.id}] ${cleanInline(entry.snippet)}`)
     .join('\n')
+
+  const usefulnessSection = includeUsefulnessRating
+    ? `\nIMPORTANT - Usefulness rating:
+In the same "${EMIT_RECORDS_TOOL_NAME}" tool call, also populate "helpfulMemoryIds" with the exact full UUID(s) from the Prior knowledge list above that clearly influenced or helped the solution in this session. Explicitly pass "helpfulMemoryIds": [] if you evaluated them and none clearly helped (do not omit the field).`
+    : ''
 
   return `
 Prior knowledge (memories injected during this session):
@@ -696,9 +738,7 @@ If the transcript shows that any of the above prior knowledge is now OUTDATED, I
 - Keep sourceExcerpt as a verbatim transcript quote - do NOT put the supersedes ID there
 - Example: if prior knowledge [b5049b3a-...] says "uses individual updateRecord calls" but transcript shows batch updates,
   extract a discovery with supersedes: "b5049b3a-..." and sourceExcerpt quoting the relevant transcript text
-
-IMPORTANT - Usefulness rating:
-In the same "${EMIT_RECORDS_TOOL_NAME}" tool call, also populate "helpfulMemoryIds" with the exact full UUID(s) from the Prior knowledge list above that clearly influenced or helped the solution in this session. Omit any memory you are unsure about (return [] if none clearly helped).
+${usefulnessSection}
 `
 }
 
@@ -781,11 +821,179 @@ export function formatTranscript(
   return formatTranscriptWithMeta(events, maxChars, options).text
 }
 
+function stripClosedTagBlockLinear(
+  text: string,
+  tagName: string
+): { text: string; stripped: boolean } {
+  if (!text || text.indexOf('<') === -1) return { text, stripped: false }
+  const lower = text.toLowerCase()
+  const openPrefix = `<${tagName}`
+  const closePrefix = `</${tagName}`
+  const parts: string[] = []
+  let cursor = 0
+  let pos = 0
+  let stripped = false
+
+  while (pos < lower.length) {
+    const start = lower.indexOf(openPrefix, pos)
+    if (start === -1) break
+    const afterNameIdx = start + openPrefix.length
+    const afterNameCh = lower[afterNameIdx]
+    if (
+      afterNameCh !== '>'
+      && afterNameCh !== ' '
+      && afterNameCh !== '\t'
+      && afterNameCh !== '\n'
+      && afterNameCh !== '\r'
+    ) {
+      pos = afterNameIdx
+      continue
+    }
+    const openEnd = lower.indexOf('>', afterNameIdx)
+    if (openEnd === -1) break
+
+    // Enforce standalone block boundaries: opening tag must begin its line (ignoring leading
+    // horizontal whitespace) so inline prose examples like `<instructions>run nightly</instructions>`
+    // are never stripped.
+    let lineStart = start
+    while (lineStart > cursor && (text[lineStart - 1] === ' ' || text[lineStart - 1] === '\t')) {
+      lineStart -= 1
+    }
+    if (lineStart > cursor && text[lineStart - 1] !== '\n' && text[lineStart - 1] !== '\r') {
+      pos = openEnd + 1
+      continue
+    }
+
+    let closeSearch = openEnd + 1
+    let closeEnd = -1
+    while (closeSearch < lower.length) {
+      const candidate = lower.indexOf(closePrefix, closeSearch)
+      if (candidate === -1) break
+      let scan = candidate + closePrefix.length
+      while (
+        scan < lower.length
+        && (lower[scan] === ' ' || lower[scan] === '\t' || lower[scan] === '\n' || lower[scan] === '\r')
+      ) {
+        scan += 1
+      }
+      if (lower[scan] === '>') {
+        let lineEnd = scan + 1
+        while (lineEnd < text.length && (text[lineEnd] === ' ' || text[lineEnd] === '\t')) {
+          lineEnd += 1
+        }
+        if (lineEnd === text.length || text[lineEnd] === '\n' || text[lineEnd] === '\r') {
+          closeEnd = scan + 1
+          break
+        }
+      }
+      closeSearch = candidate + closePrefix.length
+    }
+    if (closeEnd === -1) {
+      pos = openEnd + 1
+      continue
+    }
+
+    if (lineStart > cursor) parts.push(text.slice(cursor, lineStart))
+    stripped = true
+    cursor = closeEnd
+    pos = closeEnd
+  }
+
+  if (!stripped) return { text, stripped: false }
+  if (cursor < text.length) parts.push(text.slice(cursor))
+  return { text: parts.join('\n'), stripped: true }
+}
+
+/**
+ * Strips standalone Codex instruction wrappers (`<INSTRUCTIONS>`, `<environment_context>`,
+ * `<permissions instructions>`, etc.) and Varde's bounded `[Varde standing directives]`
+ * blocks for derived extraction and retrieval query views ONLY.
+ * Never use this for prompt anchor hashing or ingest cursor matching.
+ */
+export function stripStandaloneWrappersForView(raw: string): string {
+  if (!raw) return ''
+  let cleaned = raw
+  let strippedInstructions = false
+  for (const tag of STANDALONE_CODEX_WRAPPER_TAGS) {
+    const res = stripClosedTagBlockLinear(cleaned, tag)
+    cleaned = res.text
+    if (tag === 'instructions' && res.stripped) {
+      strippedInstructions = true
+    }
+  }
+  if (strippedInstructions) {
+    cleaned = cleaned.replace(LEADING_AGENTS_MD_HEADER_RE, '')
+  }
+  if (cleaned.includes('[Varde standing directives]')) {
+    const startedWithDirective = cleaned.startsWith('[Varde standing directives]\n')
+    cleaned = cleaned.replace(VARDE_STANDING_DIRECTIVE_BLOCK_RE, '')
+    if (startedWithDirective && cleaned.startsWith('\n\n')) {
+      cleaned = cleaned.slice(2)
+    }
+  }
+  return cleaned.trim()
+}
+
+/**
+ * Compacts bulky tool outputs for extraction while preserving the command/header
+ * prefix, high-signal diagnostic lines from the middle, and a generous tail.
+ */
+export function compactToolResultForExtraction(
+  value: string,
+  options?: { isError?: boolean; maxChars?: number }
+): string {
+  const maxLength = Math.max(
+    64,
+    Math.trunc(options?.maxChars ?? (options?.isError ? MAX_ERROR_TOOL_RESULT_CHARS : MAX_TOOL_RESULT_CHARS))
+  )
+  if (value.length <= maxLength) return value
+
+  const marker = '\n...[truncated]...\n'
+  const diagMarker = '\n...[key diagnostic lines]...\n'
+  const headBudget = Math.floor(maxLength * 0.45)
+  const tailBudget = Math.min(Math.floor(maxLength * 0.3), Math.max(600, Math.floor(maxLength * 0.25)))
+  const middleStart = Math.min(value.length, headBudget)
+  const middleEnd = Math.max(middleStart, value.length - tailBudget)
+
+  const head = value.slice(0, headBudget)
+  const tail = value.slice(middleEnd)
+  const middleBudget = maxLength - head.length - tail.length - marker.length * 2 - diagMarker.length
+
+  if (middleBudget > 160 && middleEnd > middleStart) {
+    const middleLines = value.slice(middleStart, middleEnd).split(/\r?\n|\\n/)
+    const picked: string[] = []
+    const seen = new Set<string>()
+    let used = 0
+    for (const rawLine of middleLines) {
+      const trimmed = rawLine.trim()
+      if (!trimmed || trimmed.length < 4) continue
+      if (!HIGH_SIGNAL_DIAGNOSTIC_LINE_RE.test(trimmed)) continue
+      const boundedLine = trimmed.length > 240 ? `${trimmed.slice(0, 237)}...` : trimmed
+      if (seen.has(boundedLine)) continue
+      const nextUsed = used + boundedLine.length + (picked.length > 0 ? 1 : 0)
+      if (nextUsed > middleBudget) break
+      seen.add(boundedLine)
+      picked.push(boundedLine)
+      used = nextUsed
+    }
+    if (picked.length > 0) {
+      return `${head}${diagMarker}${picked.join('\n')}${marker}${tail}`
+    }
+  }
+
+  const fallbackHeadLen = Math.max(0, maxLength - marker.length - tailBudget)
+  const fallbackTail = value.slice(Math.max(fallbackHeadLen, value.length - tailBudget))
+  return `${value.slice(0, fallbackHeadLen)}${marker}${fallbackTail}`
+}
+
 function formatEvent(event: CoreTranscriptEvent): string | null {
   const cwd = event.cwd ? ` cwd=${event.cwd}` : ''
   switch (event.type) {
-    case 'user':
-      return `[User${cwd}]\n${event.text}`
+    case 'user': {
+      const cleaned = stripStandaloneWrappersForView(event.text)
+      if (!cleaned) return null
+      return `[User${cwd}]\n${cleaned}`
+    }
     case 'assistant':
       return `[Assistant${cwd}]\n${event.text}`
     case 'tool_call': {
@@ -800,7 +1008,7 @@ function formatEvent(event: CoreTranscriptEvent): string | null {
       const output = event.outputText?.trim()
       const parts = [header]
       if (meta) parts.push(`meta: ${meta}`)
-      if (output) parts.push(`output:\n${truncateBlock(output, MAX_TOOL_RESULT_CHARS)}`)
+      if (output) parts.push(`output:\n${compactToolResultForExtraction(output, { isError: event.isError })}`)
       return parts.join('\n')
     }
     default:
@@ -923,7 +1131,7 @@ function coerceCommandRecord(
     }
   }
 
-  applyCommonOptionalFields(record, input, context, isCatchAllProject)
+  if (!applyCommonOptionalFields(record, input, context, isCatchAllProject)) return null
 
   const truncatedOutputRaw = asString(input.truncatedOutput)
   const truncatedOutput = truncatedOutputRaw ? stripTruncationMarkers(truncatedOutputRaw) : undefined
@@ -964,7 +1172,7 @@ function coerceErrorRecord(
     }
   }
 
-  applyCommonOptionalFields(record, input, context, isCatchAllProject)
+  if (!applyCommonOptionalFields(record, input, context, isCatchAllProject)) return null
 
   const cause = asString(input.cause)
   if (cause) record.cause = cause
@@ -1003,7 +1211,7 @@ function coerceDiscoveryRecord(
 
   const project = pickProject(context)
   if (project) record.project = project
-  applyCommonOptionalFields(record, input, context, isCatchAllProject)
+  if (!applyCommonOptionalFields(record, input, context, isCatchAllProject)) return null
 
   return record
 }
@@ -1031,7 +1239,7 @@ function coerceProcedureRecord(
     context: project ? { project } : {}
   }
 
-  applyCommonOptionalFields(record, input, context, isCatchAllProject)
+  if (!applyCommonOptionalFields(record, input, context, isCatchAllProject)) return null
 
   const prerequisites = coerceStringArray(input.prerequisites)
   if (prerequisites.length > 0) record.prerequisites = prerequisites
@@ -1070,7 +1278,7 @@ function coerceWarningRecord(
 
   const project = pickProject(context)
   if (project) record.project = project
-  applyCommonOptionalFields(record, input, context, isCatchAllProject)
+  if (!applyCommonOptionalFields(record, input, context, isCatchAllProject)) return null
 
   return record
 }
@@ -1080,7 +1288,7 @@ function applyCommonOptionalFields(
   input: Record<string, unknown>,
   context: ExtractionContext,
   isCatchAllProject: (projectPath: string) => boolean
-): void {
+): boolean {
   const scope = asScope(input.scope)
   if (scope) record.scope = scope
 
@@ -1103,30 +1311,41 @@ function applyCommonOptionalFields(
     if ('context' in record && record.context && 'project' in record.context) {
       record.context.project = ''
     }
-    return
+    return true
   }
 
+  const resolvedContextProject = context.project?.trim() || ''
   const effectiveProject = pickProject(context)
+  const unresolvedSwarmWorktree =
+    !resolvedContextProject && isEphemeralWorktreePath(context.cwd)
+
+  // Never promote a repo-specific candidate from an unresolved ephemeral swarm worktree
+  // into namespace-wide `environment` scope; omit it unless its repo was resolved.
+  if (unresolvedSwarmWorktree) {
+    return false
+  }
+
   if (!effectiveProject || isCatchAllProject(effectiveProject)) {
     record.scope = 'environment'
     record.project = ''
     if ('context' in record && record.context && 'project' in record.context) {
       record.context.project = ''
     }
-    return
+    return true
   }
 
   record.project = effectiveProject
   if ('context' in record && record.context && 'project' in record.context) {
     record.context.project = effectiveProject
   }
+  return true
 }
 
 export function inferIntent(transcript: CoreTranscript): string | undefined {
   for (let i = transcript.messages.length - 1; i >= 0; i -= 1) {
     const message = transcript.messages[i]
     if (message.role !== 'user') continue
-    const text = message.text.trim()
+    const text = stripStandaloneWrappersForView(message.text)
     if (text) return text.slice(0, MAX_INTENT_CHARS)
   }
   return undefined
@@ -1168,6 +1387,60 @@ function coerceStringArray(value: unknown): string[] {
     items.push(item)
   }
   return items
+}
+
+export interface HelpfulIdsValidation {
+  valid: boolean
+  helpfulIds: string[]
+  hadUnknownIds: boolean
+}
+
+/**
+ * Validates `helpfulMemoryIds` / `helpfulIds` from an LLM usefulness tool call:
+ * - Explicit `[]` is a valid negative evaluation.
+ * - Non-arrays, non-string/blank elements, or non-empty arrays where zero entries
+ *   match `allowedIds` are invalid so garbled outputs never collapse into `unhelpful`.
+ * - Mixed arrays containing both valid injected IDs and unknown/hallucinated IDs
+ *   return `valid: true, hadUnknownIds: true` with the deduplicated valid subset so
+ *   verified positives can still be credited without stamping other unrated IDs negative.
+ */
+export function validateHelpfulIdsInput(
+  raw: unknown,
+  allowedIds: Set<string>
+): HelpfulIdsValidation {
+  if (!Array.isArray(raw)) {
+    return { valid: false, helpfulIds: [], hadUnknownIds: false }
+  }
+  if (raw.length === 0) {
+    return { valid: true, helpfulIds: [], hadUnknownIds: false }
+  }
+
+  const helpfulIds: string[] = []
+  const seen = new Set<string>()
+  let hadUnknownIds = false
+
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      return { valid: false, helpfulIds: [], hadUnknownIds: false }
+    }
+    const id = item.trim()
+    if (!id) {
+      return { valid: false, helpfulIds: [], hadUnknownIds: false }
+    }
+    if (!allowedIds.has(id)) {
+      hadUnknownIds = true
+      continue
+    }
+    if (!seen.has(id)) {
+      seen.add(id)
+      helpfulIds.push(id)
+    }
+  }
+
+  if (helpfulIds.length === 0) {
+    return { valid: false, helpfulIds: [], hadUnknownIds: true }
+  }
+  return { valid: true, helpfulIds, hadUnknownIds }
 }
 
 export function coerceUsefulnessResult(input: unknown, allowedIds: Set<string>): string[] {
