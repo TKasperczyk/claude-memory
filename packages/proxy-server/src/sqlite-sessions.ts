@@ -73,6 +73,7 @@ export interface SessionInjectionRepo {
     sessionId: string
     provider: string
     nowMs: number
+    expectedEpoch?: number
     cwd?: string
     project?: string
     progressBytes?: number
@@ -102,7 +103,9 @@ export interface SessionInjectionRepo {
     previousResponseId?: string | null
     suppression?: { enabled: boolean; windowSize: number; expectedRetrievalStateVersion?: number }
     nowMs: number
-  }): { inserted: boolean; injectedCount: number }
+  }):
+    | { inserted: true; injectedCount: number }
+    | { inserted: false; injectedCount: 0; existing: Pick<StoredInjectionRow, 'injectedText' | 'memoryIds'> | null }
   touchActiveSessionProgress(db: Database, params: {
     sessionId: string
     provider: string
@@ -302,6 +305,10 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
 
       const tx = db.transaction(() => {
         previousEpoch = readSessionEpochState(db, params.sessionId, params.provider).maxEpoch
+        if (params.expectedEpoch !== undefined && params.expectedEpoch !== previousEpoch) {
+          newEpoch = previousEpoch
+          return
+        }
         const targetEpoch = previousEpoch + 1
         const wmHighWater = readWatermarkHighWater(db, params.sessionId, params.provider)
 
@@ -387,8 +394,6 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
               injectedAt: now
             }))
 
-      let inserted = false
-
       const tx = db.transaction(() => {
         const insertRes = db.run(
           `INSERT OR IGNORE INTO session_injections (
@@ -406,7 +411,23 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
           params.previousResponseId ?? null,
           now
         )
-        inserted = insertRes.changes > 0
+        if (insertRes.changes === 0) {
+          const winner = db.query<
+            Pick<DbStoredInjectionRow, 'injected_text' | 'memory_ids_json'>,
+            [string, string, number, string, number]
+          >(
+            `SELECT injected_text, memory_ids_json FROM session_injections
+             WHERE session_id = ? AND provider = ? AND compaction_epoch = ? AND anchor_key = ? AND occurrence_idx = ?`
+          ).get(params.sessionId, params.provider, safeEpoch, params.anchorKey, safeOcc)
+          return {
+            inserted: false,
+            injectedCount: 0,
+            existing: winner && {
+              injectedText: winner.injected_text,
+              memoryIds: parseStringIdsArraySafe(winner.memory_ids_json)
+            }
+          } as const
+        }
 
         const existing = db
           .query<{
@@ -479,13 +500,9 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
         if (safeEpoch > 0) {
           upsertSessionEpochRow(db, params.sessionId, params.provider, safeEpoch, now)
         }
+        return { inserted: true, injectedCount: params.memoryIds.length } as const
       })
-      tx.immediate()
-
-      return {
-        inserted,
-        injectedCount: inserted ? params.memoryIds.length : 0
-      }
+      return tx.immediate()
     },
 
     touchActiveSessionProgress(db, params) {
@@ -816,7 +833,7 @@ export class SqliteSessionSuppressionStore implements SessionSuppressionStore {
 
 export interface ObservedSessionState {
   sessionId: string
-  provider: 'anthropic' | 'openai'
+  provider: WireProvider
   project: string | null
   cwd: string | null
   createdAt: number
@@ -998,7 +1015,7 @@ export class SqliteSessionObserverStore {
 
   appendEvents(params: {
     sessionId: string
-    provider: 'anthropic' | 'openai'
+    provider: WireProvider
     project?: string | null
     cwd?: string | null
     events: CoreTranscriptEvent[]

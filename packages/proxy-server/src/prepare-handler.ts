@@ -27,7 +27,7 @@ import {
 } from './store-adapter.js'
 import type { PrepareContext, PrepareResult, SessionInjectionStore } from './turn-injector.js'
 import type { VectorIndexCache } from './vector-index.js'
-import type { PrepareMode, WireProvider } from './wire-types.js'
+import { DEFAULT_WIRE_PATHS, isWireProvider, type PrepareMode, type WireProvider } from './wire-types.js'
 import {
   ALL_COMPACTION_HEADER_NAMES,
   extractCompactObserveSnapshot,
@@ -87,10 +87,7 @@ export function resolveWireProvider(
 ): WireProvider | null {
   const candidate =
     typeof bodyProvider === 'string' ? bodyProvider.trim() : headerProvider?.trim()
-  if (candidate === 'anthropic' || candidate === 'openai') {
-    return candidate
-  }
-  return null
+  return isWireProvider(candidate) ? candidate : null
 }
 
 function parsePrepareModeHeader(raw: string | null): PrepareMode | null {
@@ -296,7 +293,8 @@ function commitFreshInjectionAndFormat(params: {
     signal
   })
 
-  if (commitRes.modified && commitRes.injectedCount > 0 && !signal.aborted) {
+  const freshlyInjected = commitRes.kind === kind && commitRes.injectedCount > 0 && !signal.aborted
+  if (freshlyInjected) {
     try {
       const matchInputs: RecordSessionInjectionMatchInput[] = enrichedMatches.map(m => ({
         id: m.id,
@@ -336,7 +334,7 @@ function commitFreshInjectionAndFormat(params: {
     }
   }
 
-  if (kind === 'prompt' && commitRes.injectedCount > 0 && !signal.aborted) {
+  if (kind === 'prompt' && freshlyInjected) {
     try {
       recordCommittedRetrievalEvents({
         namespace,
@@ -391,12 +389,7 @@ export async function handlePrepareRoute(
   }
 
   const rawPathHeader = req.headers.get('x-memory-path')?.trim()
-  const reqPath =
-    rawPathHeader && rawPathHeader.length > 0
-      ? rawPathHeader
-      : provider === 'anthropic'
-        ? '/v1/messages'
-        : '/codex/responses'
+  const reqPath = rawPathHeader || DEFAULT_WIRE_PATHS[provider]
 
   let parsedWireHeaders: unknown
   const rawWireHeadersHeader = req.headers.get('x-memory-headers')
@@ -461,9 +454,11 @@ export async function handlePrepareRoute(
   }
 
   let snapshotId: string | undefined
-  if (mode === 'full' && ctx.mode === 'full' && !ctx.invalidJson && ctx.wire) {
-    const snapshot = extractCompactObserveSnapshot(ctx.wire, ctx.parsedBody, reqPath)
+  const googleCompaction = provider === 'google' && ctx.mode === 'compaction'
+  if (((mode === 'full' && ctx.mode === 'full') || googleCompaction) && !ctx.invalidJson && ctx.wire) {
+    const snapshot = extractCompactObserveSnapshot(ctx.wire, googleCompaction ? null : ctx.parsedBody, reqPath)
     if (snapshot) {
+      if (googleCompaction) snapshot.compactionEpoch = ctx.compactionEpoch
       const cachedId = observer.putPreparedSnapshot(namespace, snapshot)
       if (cachedId) {
         snapshotId = cachedId

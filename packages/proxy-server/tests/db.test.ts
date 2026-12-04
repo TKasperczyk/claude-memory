@@ -913,14 +913,13 @@ describe('db.ts — namespace validation, security, schema & pool', () => {
     ).toBe('3')
     checkUnchanged.close(false)
 
-    // Matching embedding_dim performs transactional 3 -> 4 -> 5 migration + backfill
+    // Matching embedding_dim performs all pending migrations and backfills.
     const { db } = openNamespaceDatabase(root, 'mig_v3_to_v4', { embeddingDim: 1024 })
     try {
-      expect(SCHEMA_VERSION).toBe('5')
       const ver = db
         .query<{ value: string }, []>(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
         .get()?.value
-      expect(ver).toBe('5')
+      expect(ver).toBe(SCHEMA_VERSION)
 
       // active_sessions untouched (no legacy columns)
       const activeCols = db.query<{ name: string }, []>('PRAGMA table_info(active_sessions)').all().map(c => c.name)
@@ -1350,7 +1349,7 @@ describe('db.ts — namespace validation, security, schema & pool', () => {
     }
   })
 
-  it('migrates schema v4 -> v5 transactionally, rewriting polluted first_prompt rows permanently and recovering from active_sessions', () => {
+  it('cleans v4 prompt previews while migrating to the current schema', () => {
     const root = makeTempDir()
     const ns = 'mig_v4_to_v5'
     // Bootstrap a schema DB, then downgrade schema_version to '4' and inject legacy polluted rows
@@ -1421,12 +1420,11 @@ describe('db.ts — namespace validation, security, schema & pool', () => {
       seedDb.close(false)
     }
 
-    // Reopen -> runs transactional 4 -> 5 migration
     const { db } = openNamespaceDatabase(root, ns, { embeddingDim: 1024 })
     try {
       expect(
         db.query<{ value: string }, []>(`SELECT value FROM schema_meta WHERE key = 'schema_version'`).get()?.value
-      ).toBe('5')
+      ).toBe(SCHEMA_VERSION)
 
       const rows = db
         .query<{ session_id: string; first_prompt: string | null }, []>(
@@ -1467,11 +1465,76 @@ describe('db.ts — namespace validation, security, schema & pool', () => {
       db.close(false)
     }
 
-    // Fast-path reopen on v5 avoids write locks / DDL (even on a readonly check of version)
     const verify = new Database(dbPath, { readonly: true })
     expect(
       verify.query<{ value: string }, []>(`SELECT value FROM schema_meta WHERE key = 'schema_version'`).get()?.value
-    ).toBe('5')
+    ).toBe(SCHEMA_VERSION)
     verify.close(false)
+  })
+
+  it('migrates v5 provider checks while preserving rows, indexes and the event ID sequence across reopen', () => {
+    const root = makeTempDir()
+    const namespace = 'provider_migration'
+    const { db: legacy } = openNamespaceDatabase(root, namespace)
+    const tables = ['session_history', 'session_injection_events', 'session_memory_verdicts']
+    const v5Providers = "('anthropic', 'openai')"
+    const v6Providers = "('anthropic', 'openai', 'google')"
+    const schema = legacy.query<{ name: string; type: string; sql: string }, [string]>(
+      'SELECT name, type, sql FROM sqlite_schema WHERE tbl_name = ? AND sql IS NOT NULL ORDER BY name'
+    )
+    const indexes = (db: Database) => db.query<{ name: string; sql: string }, []>(
+      "SELECT name, sql FROM sqlite_schema WHERE type = 'index' AND name LIKE 'idx_session_%' ORDER BY name"
+    ).all()
+    const indexedBefore = indexes(legacy)
+    const insertHistory = 'INSERT INTO session_history (session_id, provider, first_prompt, created_at, last_activity_at) VALUES (?, ?, ?, 1, 2)'
+    const insertEvent = "INSERT INTO session_injection_events (id, session_id, provider, kind, status, created_at) VALUES (?, ?, ?, 'prompt', 'injected', 3)"
+    const insertVerdict = "INSERT INTO session_memory_verdicts (session_id, provider, memory_id, first_injected_at, last_injected_at, auto_verdict) VALUES (?, ?, 'memory', 3, 4, 'helpful')"
+    const selectRows = (db: Database) => tables.map(table => db.query(`SELECT * FROM ${table} ORDER BY provider`).all())
+    const sessionId = 'same-id'
+    const previousId = 77
+    let before: unknown
+    try {
+      for (const table of tables) {
+        const schemaRows = schema.all(table)
+        const ddl = schemaRows.find(row => row.type === 'table')!.sql
+        legacy.exec(`DROP TABLE ${table}`)
+        legacy.exec(ddl.replace(v6Providers, v5Providers))
+        for (const index of schemaRows.filter(row => row.type === 'index')) legacy.exec(index.sql)
+      }
+      legacy.run("UPDATE schema_meta SET value = '5' WHERE key = 'schema_version'")
+      for (const [provider, id] of [['anthropic', 10], ['openai', 31]] as const) {
+        legacy.run(insertHistory, sessionId, provider, `Prompt by ${provider}`)
+        legacy.run(insertEvent, id, sessionId, provider)
+        legacy.run(insertVerdict, sessionId, provider)
+      }
+      legacy.run(insertEvent, previousId, sessionId, 'openai')
+      legacy.run('DELETE FROM session_injection_events WHERE id = ?', previousId)
+      expect(() => legacy.run(insertHistory, sessionId, 'google', 'Google prompt')).toThrow()
+      before = selectRows(legacy)
+    } finally {
+      legacy.close(false)
+    }
+
+    const { db } = openNamespaceDatabase(root, namespace)
+    let after: unknown
+    try {
+      expect(selectRows(db)).toEqual(before)
+      expect(indexes(db)).toEqual(indexedBefore)
+      db.run(insertHistory, sessionId, 'google', 'Google prompt')
+      const event = db.run(insertEvent, null, sessionId, 'google')
+      expect(Number(event.lastInsertRowid)).toBe(previousId + 1)
+      db.run(insertVerdict, sessionId, 'google')
+      expect(() => db.run(insertHistory, sessionId, 'other-provider', 'Other prompt')).toThrow()
+      after = selectRows(db)
+    } finally {
+      db.close(false)
+    }
+    const reopened = openNamespaceDatabase(root, namespace)
+    try {
+      expect(selectRows(reopened.db)).toEqual(after)
+      expect(indexes(reopened.db)).toEqual(indexedBefore)
+    } finally {
+      reopened.db.close(false)
+    }
   })
 })

@@ -9,11 +9,12 @@ import {
 } from '@claude-memory/core'
 import { backfillV4FromV3, ensureExtractionRunsV4Columns } from './migrations/v4.js'
 import { migrateV4ToV5Data } from './migrations/v5.js'
+import { migrateV5ToV6Providers, V6_PROVIDER_CHECK } from './migrations/v6.js'
 
 export const NAMESPACE_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/
 export const DEFAULT_MAX_OPEN_DBS = 32
 export const DEFAULT_DB_IDLE_TTL_MS = 15 * 60 * 1000
-export const SCHEMA_VERSION = '5'
+export const SCHEMA_VERSION = '6'
 
 export class InvalidNamespaceError extends Error {
   constructor(message: string) {
@@ -448,7 +449,7 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 const SCHEMA_V4_ADDITIVE_DDL = `
 CREATE TABLE IF NOT EXISTS session_history (
   session_id TEXT NOT NULL,
-  provider TEXT NOT NULL CHECK(provider IN ('anthropic', 'openai')),
+  provider TEXT NOT NULL ${V6_PROVIDER_CHECK},
   project TEXT,
   cwd TEXT,
   first_prompt TEXT,
@@ -483,7 +484,7 @@ CREATE INDEX IF NOT EXISTS idx_session_history_provider
 CREATE TABLE IF NOT EXISTS session_injection_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id TEXT NOT NULL,
-  provider TEXT NOT NULL CHECK(provider IN ('anthropic', 'openai')),
+  provider TEXT NOT NULL ${V6_PROVIDER_CHECK},
   compaction_epoch INTEGER NOT NULL DEFAULT 0,
   kind TEXT NOT NULL CHECK(kind IN ('prompt', 'failure')),
   status TEXT NOT NULL CHECK(status IN ('injected', 'no_matches', 'empty_prompt', 'trivial_prompt', 'timeout', 'error')),
@@ -511,7 +512,7 @@ CREATE INDEX IF NOT EXISTS idx_session_inj_events_ts
 
 CREATE TABLE IF NOT EXISTS session_memory_verdicts (
   session_id TEXT NOT NULL,
-  provider TEXT NOT NULL CHECK(provider IN ('anthropic', 'openai')),
+  provider TEXT NOT NULL ${V6_PROVIDER_CHECK},
   memory_id TEXT NOT NULL,
   memory_type TEXT,
   snippet TEXT NOT NULL DEFAULT '',
@@ -621,7 +622,7 @@ function sleepSyncMs(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
-function migrateSchemaToV5(db: Database, embeddingDim: number): void {
+function migrateSchema(db: Database, embeddingDim: number): void {
   const tx = db.transaction(() => {
     const currentMeta = readSchemaMeta(db)
     if (currentMeta?.embeddingDim !== undefined) {
@@ -637,9 +638,10 @@ function migrateSchemaToV5(db: Database, embeddingDim: number): void {
       migrateV4ToV5Data(db)
     } else if (currentMeta?.schemaVersion === '4') {
       migrateV4ToV5Data(db)
-    } else {
+    } else if (currentMeta?.schemaVersion !== '5') {
       throw new SchemaVersionMismatchError(SCHEMA_VERSION, currentMeta?.schemaVersion ?? 'unknown')
     }
+    migrateV5ToV6Providers(db)
 
     if (currentMeta?.embeddingDim === undefined) {
       db.run(
@@ -680,8 +682,8 @@ export function initializeNamespaceSchema(
   ) {
     return
   }
-  if (existingMeta?.schemaVersion === '3' || existingMeta?.schemaVersion === '4') {
-    migrateSchemaToV5(db, embeddingDim)
+  if (existingMeta?.schemaVersion === '3' || existingMeta?.schemaVersion === '4' || existingMeta?.schemaVersion === '5') {
+    migrateSchema(db, embeddingDim)
     return
   }
   if (existingMeta?.schemaVersion !== undefined && existingMeta.schemaVersion !== SCHEMA_VERSION) {
@@ -691,6 +693,7 @@ export function initializeNamespaceSchema(
   db.exec(SCHEMA_DDL)
   ensureExtractionRunsV4Columns(db)
   db.exec(SCHEMA_V4_ADDITIVE_DDL)
+  db.transaction(() => migrateV5ToV6Providers(db)).immediate()
 
   db.run(
     'INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, ?)',

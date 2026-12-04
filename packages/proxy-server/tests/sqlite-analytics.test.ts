@@ -779,7 +779,8 @@ describe('analytics/queries — Overview KPIs, SQL timeseries, and P1-4 helpfuln
       })
       expect(overview.breakdowns.byClient).toEqual({
         claudeCode: { sessions: 1, injections: 1 },
-        codex: { sessions: 1, injections: 1 }
+        codex: { sessions: 1, injections: 1 },
+        antigravity: { sessions: 0, injections: 0 }
       })
 
       // Timeseries points (single-pass running counters + P1-4 consistent per-day verdict ratio)

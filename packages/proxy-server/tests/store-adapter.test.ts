@@ -2827,7 +2827,7 @@ describe('store-adapter.ts — SqliteMemoryStore & auxiliary port adapters', () 
       })
       expect(c1).toEqual({ inserted: true, injectedCount: 1 })
 
-      // Duplicate commit (INSERT OR IGNORE) reports inserted: false, injectedCount: 0
+      // Duplicate commit returns the persisted injection for replay.
       const dup = repo.commitInjectionTx(db, {
         sessionId: 's-repo',
         provider: 'anthropic',
@@ -2835,11 +2835,11 @@ describe('store-adapter.ts — SqliteMemoryStore & auxiliary port adapters', () 
         anchorKey: 'prompt:dup',
         anchorKind: 'prompt',
         occurrenceIdx: 0,
-        injectedText: 'ctx-0',
-        memoryIds: ['m1'],
+        injectedText: 'different-context',
+        memoryIds: ['different-memory'],
         nowMs: 1001
       })
-      expect(dup).toEqual({ inserted: false, injectedCount: 0 })
+      expect(dup).toEqual({ inserted: false, injectedCount: 0, existing: { injectedText: 'ctx-0', memoryIds: ['m1'] } })
 
       // Second occurrence with progressBytes: undefined (delta mode) preserves last_progress_bytes = 2048
       const c2 = repo.commitInjectionTx(db, {

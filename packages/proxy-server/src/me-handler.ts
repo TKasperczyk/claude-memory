@@ -55,7 +55,7 @@ import {
   type PersistedNamespaceSettings
 } from './store-adapter.js'
 import type { VectorIndexCache } from './vector-index.js'
-import type { WireProvider } from './wire-types.js'
+import { isWireProvider, type WireProvider } from './wire-types.js'
 
 const ME_MAX_BODY_BYTES = 512 * 1024
 const SIMULATE_MAX_PROMPT_CHARS = 4000
@@ -80,7 +80,7 @@ const SESSION_SORT_VALUES = new Set<SessionSort>([
   'turns'
 ])
 const SESSION_STATUS_VALUES = new Set<SessionStatusFilter>(['all', 'active', 'idle'])
-const SESSION_CLIENT_VALUES = new Set<SessionClientFilter>(['all', 'claude-code', 'codex'])
+const SESSION_CLIENT_VALUES = new Set<SessionClientFilter>(['all', 'claude-code', 'codex', 'antigravity'])
 const EXTRACTION_STATUS_VALUES = new Set<ExtractionStatusFilter>([
   'all',
   'completed',
@@ -314,7 +314,7 @@ function parseOptionalWireProvider(
   if (normalized === '') {
     return { ok: true, value: undefined }
   }
-  if (normalized === 'anthropic' || normalized === 'openai') {
+  if (isWireProvider(normalized)) {
     return { ok: true, value: normalized }
   }
   return { ok: false, message: 'Invalid provider parameter' }

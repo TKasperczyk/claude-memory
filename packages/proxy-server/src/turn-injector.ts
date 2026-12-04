@@ -8,7 +8,8 @@ import {
 } from '@claude-memory/core'
 import { anthropicWireAdapter } from './anthropic-parser.js'
 import { codexWireAdapter } from './codex-parser.js'
-import { parseLosslessJson } from './lossless-json.js'
+import { geminiWireAdapter } from './gemini-parser.js'
+import { parseLosslessJson, stringifyWithGeminiTextEdits } from './lossless-json.js'
 import {
   createSqliteSessionInjectionRepo,
   type SessionEpochState,
@@ -50,7 +51,8 @@ export type TurnAnchor = ParsedAnchor
 
 const WIRE_ADAPTERS: Record<WireProvider, WireProviderAdapter> = {
   anthropic: anthropicWireAdapter,
-  openai: codexWireAdapter
+  openai: codexWireAdapter,
+  google: geminiWireAdapter
 }
 
 const DEFAULT_INJECTION_REPO: SessionInjectionRepo = createSqliteSessionInjectionRepo()
@@ -152,6 +154,7 @@ export interface AdvanceCompactionEpochParams {
   sessionId: string
   provider: WireProvider
   now?: number
+  expectedEpoch?: number
   cwd?: string
   project?: string
   progressBytes?: number
@@ -177,6 +180,7 @@ export function advanceCompactionEpochForSession(
     sessionId: params.sessionId,
     provider: params.provider,
     nowMs: params.now ?? systemClock.now(),
+    ...(params.expectedEpoch !== undefined ? { expectedEpoch: params.expectedEpoch } : {}),
     ...(params.cwd !== undefined ? { cwd: params.cwd } : {}),
     ...(params.project !== undefined ? { project: params.project } : {}),
     ...(params.progressBytes !== undefined ? { progressBytes: params.progressBytes } : {})
@@ -219,7 +223,7 @@ function replayStoredRows(
 
   if (!wire.isDeltaMode) {
     for (const row of storedRows) {
-      const mutated = adapter.applyAnchor(
+      const edit = adapter.stageAnchor(
         parsedBody,
         {
           anchorKey: row.anchorKey,
@@ -228,7 +232,8 @@ function replayStoredRows(
         row.injectedText,
         wire.anchorTargets
       )
-      if (mutated) {
+      if (edit) {
+        edit()
         replayedAny = true
         for (const id of row.memoryIds) {
           replayedIdSet.add(id)
@@ -248,7 +253,7 @@ function replayStoredRows(
     const matchedRow =
       matchingDeltaRows[anchor.occurrenceIdx]
       ?? matchingDeltaRows[matchingDeltaRows.length - 1]!
-    const mutated = adapter.applyAnchor(
+    const edit = adapter.stageAnchor(
       parsedBody,
       {
         anchorKey: matchedRow.anchorKey,
@@ -257,7 +262,8 @@ function replayStoredRows(
       matchedRow.injectedText,
       wire.anchorTargets
     )
-    if (mutated) {
+    if (edit) {
+      edit()
       replayedAny = true
       for (const id of matchedRow.memoryIds) {
         replayedIdSet.add(id)
@@ -316,6 +322,9 @@ export class SessionInjectionStore {
     let parsedResult: { value: Record<string, unknown>; stringify: (val: unknown) => string }
     try {
       parsedResult = parseLosslessJson<Record<string, unknown>>(params.rawBody)
+      if (params.provider === 'google') {
+        parsedResult.stringify = value => stringifyWithGeminiTextEdits(params.rawBody, value)
+      }
     } catch {
       return baseNoop(true)
     }
@@ -471,7 +480,6 @@ export class SessionInjectionStore {
     let prunedAnchorCount = 0
 
     const currentAnchor = resolveCurrentAnchor(wire)
-    const explicitPostCompaction = Boolean(wire.isPostCompaction)
 
     let presentRows: StoredInjectionRow[] = storedRows
     let missingRows: StoredInjectionRow[] = []
@@ -491,6 +499,10 @@ export class SessionInjectionStore {
     }
 
     const hasMissingStoredAnchors = missingRows.length > 0
+    // Gemini's marker stays in the prefix for the entire compacted epoch.
+    // Surviving scoped anchors identify a rewind within that same prefix.
+    const explicitPostCompaction = Boolean(wire.isPostCompaction)
+      && (wire.provider !== 'google' || presentRows.length === 0)
 
     // Bump for explicit post-compaction header ONLY when stored anchors are actually missing
     // (never during tool-loop or follow-up turns whose anchors are still intact).
@@ -597,7 +609,7 @@ export class SessionInjectionStore {
           const matchedRow =
             matchingDeltaRows[currentAnchor.occurrenceIdx]
             ?? matchingDeltaRows[matchingDeltaRows.length - 1]!
-          const mutated = adapter.applyAnchor(
+          const edit = adapter.stageAnchor(
             parsedBody,
             {
               anchorKey: matchedRow.anchorKey,
@@ -606,7 +618,8 @@ export class SessionInjectionStore {
             matchedRow.injectedText,
             wire.anchorTargets
           )
-          if (mutated) {
+          if (edit) {
+            edit()
             replayedAny = true
             for (const id of matchedRow.memoryIds) {
               replayedIdSet.add(id)
@@ -703,13 +716,14 @@ export class SessionInjectionStore {
       })
     }
 
-    const mutated = ctx.adapter.applyAnchor(
+    const anchorTargets = ctx.wire?.anchorTargets
+    const edit = ctx.adapter.stageAnchor(
       ctx.parsedBody,
       ctx.currentAnchor,
       injectedText,
-      ctx.wire?.anchorTargets
+      anchorTargets
     )
-    if (!mutated) {
+    if (!edit) {
       return this.recordNoopOrReplay({
         db,
         ctx,
@@ -735,7 +749,7 @@ export class SessionInjectionStore {
           }))
 
     const anchorForDb = ctx.dbAnchor ?? ctx.currentAnchor
-    this.repo.commitInjectionTx(db, {
+    const commit = this.repo.commitInjectionTx(db, {
       sessionId: ctx.sessionId,
       provider: ctx.provider,
       epoch: ctx.compactionEpoch,
@@ -753,13 +767,27 @@ export class SessionInjectionStore {
       nowMs: now
     })
 
-    const body = ctx.stringify(ctx.parsedBody)
+    let responseIds = memoryIds
+    if (commit.inserted) {
+      edit()
+    } else {
+      const existing = commit.existing
+      const winningEdit = existing && ctx.adapter.stageAnchor(
+        ctx.parsedBody,
+        ctx.currentAnchor,
+        existing.injectedText,
+        anchorTargets
+      )
+      if (!existing || !winningEdit) return this.recordNoopOrReplay({ db, ctx, nowMs: now })
+      winningEdit()
+      responseIds = existing.memoryIds
+    }
     return {
       modified: true,
-      body,
-      injectedCount: memoryIds.length,
-      injectedIds: [...memoryIds],
-      kind,
+      body: ctx.stringify(ctx.parsedBody),
+      injectedCount: responseIds.length,
+      injectedIds: [...responseIds],
+      kind: commit.inserted ? kind : 'replay',
       ...(ctx.compacted ? { compacted: true } : {})
     }
   }

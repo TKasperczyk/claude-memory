@@ -11,6 +11,16 @@ import {
   type SessionInjectionRepo,
   type StoredInjectionRow
 } from '../src/turn-injector.js'
+import { extractCompactObserveSnapshot } from '../src/wire-utils.js'
+import {
+  GEMINI_COMMAND,
+  GEMINI_COMPACTION_PROMPT,
+  GEMINI_PATH,
+  geminiBody,
+  geminiCall,
+  geminiResult,
+  geminiUser
+} from './gemini-fixture.js'
 
 const tempDirs: string[] = []
 
@@ -25,6 +35,207 @@ afterEach(() => {
     const dir = tempDirs.pop()!
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+describe('Gemini turn injection', () => {
+  it('returns the persisted winner when two prepares commit different text for the same turn', async () => {
+    const { db } = openNamespaceDatabase(makeTempDir(), 'gemini_commit_race')
+    try {
+      const store = new SessionInjectionStore()
+      const user = geminiUser('Run the checks')
+      const call = { role: 'model', parts: [geminiCall()] }
+      const result = { role: 'model', parts: [geminiResult()] }
+      const prepare = (contents: Array<Record<string, unknown>>) => store.prepareTurn({
+        db, provider: 'google', path: GEMINI_PATH, headers: {}, rawBody: JSON.stringify(geminiBody(contents))
+      })
+      const first = await prepare([user])
+      const priorKnowledge = '<prior-knowledge>Existing prefix</prior-knowledge>'
+      store.commitInjection({ db, ctx: first, kind: 'prompt', injectedText: priorKnowledge, memoryIds: ['first'] })
+      const contents = [user, call, result]
+      const [winnerCtx, loserCtx] = await Promise.all([prepare(contents), prepare(contents)])
+      expect(loserCtx.alreadyAnchoredCurrentTurn).toBe(false)
+      const suppression = { enabled: true, windowSize: 5 }
+      const winnerIds = ['winner']
+      const winner = store.commitInjection({
+        db, ctx: winnerCtx, kind: 'failure', suppression,
+        injectedText: '<known-failure-matches>Winning prefix</known-failure-matches>', memoryIds: winnerIds
+      })
+      const loser = store.commitInjection({
+        db, ctx: loserCtx, kind: 'failure', suppression,
+        injectedText: '<known-failure-matches>Losing prefix</known-failure-matches>', memoryIds: ['loser']
+      })
+      expect(winner.body).toContain(priorKnowledge)
+      expect(loser).toMatchObject({ kind: 'replay', modified: true, body: winner.body, injectedIds: winnerIds, injectedCount: 1 })
+      const replay = await prepare(contents)
+      expect(store.recordNoopOrReplay({ db, ctx: replay }).body).toBe(winner.body)
+      const session = db.query('SELECT recently_injected_ids_json, injected_memories_json FROM active_sessions').get()
+      expect(session?.recently_injected_ids_json).toBe(JSON.stringify(winnerIds))
+      expect(session?.injected_memories_json).not.toContain('loser')
+    } finally {
+      db.close(false)
+    }
+  })
+
+  it('keeps numeric tool data clean in snapshots and stable in anonymous failure anchors', async () => {
+    const { db } = openNamespaceDatabase(makeTempDir(), 'gemini_numeric_failure')
+    try {
+      const numericText = '{"ratio":1.20e-2,"unsafe":9007199254740993}'
+      const marker = 'numeric-fixture'
+      const call = geminiCall()
+      const rawBody = JSON.stringify(geminiBody([
+        geminiUser('Run the checks'),
+        { role: 'model', parts: [{ functionCall: { ...call.functionCall, args: { CommandLine: [GEMINI_COMMAND, marker] } } }] },
+        { role: 'model', parts: [{ functionResponse: { name: 'run_command', response: { error: marker } } }] }
+      ])).replaceAll(JSON.stringify(marker), numericText)
+      const store = new SessionInjectionStore()
+      const prepare = () => store.prepareTurn({ db, provider: 'google', path: GEMINI_PATH, headers: {}, rawBody })
+      const first = await prepare()
+      const second = await prepare()
+      expect(first.failure?.anchorKey).toMatch(/^tool:anonymous:/)
+      expect(second.failure?.anchorKey).toBe(first.failure?.anchorKey)
+      expect(first.failure?.errorText).toBe(JSON.stringify(JSON.parse(numericText)))
+      const snapshot = extractCompactObserveSnapshot(first.wire!, first.parsedBody, GEMINI_PATH)!
+      expect(snapshot.requestBody).toMatchObject({
+        contents: [
+          { role: 'user' },
+          { parts: [{ functionCall: { args: { CommandLine: [GEMINI_COMMAND, JSON.parse(numericText)] } } }] },
+          { parts: [{ functionResponse: { response: { output: first.failure?.errorText, isError: true } } }] }
+        ]
+      })
+      expect(JSON.stringify(snapshot.requestBody)).not.toContain('__ai_proxy_number_')
+      const injected = store.commitInjection({
+        db, ctx: first, kind: 'failure', injectedText: 'Persist numeric tool guidance', memoryIds: ['numeric']
+      })
+      expect(injected.body).toContain(numericText)
+    } finally {
+      db.close(false)
+    }
+  })
+
+  it('preserves the original wire bytes around prompt and model-role failure injections across replay', async () => {
+    const root = makeTempDir()
+    const namespace = 'gemini_replay'
+    const store = new SessionInjectionStore()
+    const priorKnowledge = '<prior-knowledge>Configure WAL</prior-knowledge>'
+    const knownFailure = '<known-failure-matches>Retry after releasing lock</known-failure-matches>'
+    const prompt = geminiUser('Check the WAL lock configuration')
+    const call = {
+      role: 'model',
+      parts: [
+        { thought: true, thoughtSignature: 'signed', text: 'private' },
+        { ...geminiCall(), thoughtSignature: 'opaque-signature' },
+        { inlineData: { mimeType: 'image/png', data: 'data' } }
+      ]
+    }
+    const result = { role: 'model', parts: [geminiResult()] }
+    const encode = (contents: Array<Record<string, unknown>>) =>
+      JSON.stringify(geminiBody(contents), null, 2)
+        .replace('Check the WAL', 'Check the \\u0057AL')
+        .replace('"temperature": 1', '"temperature": 1.00')
+        .replace('"data": "data"', '"data": "data", "numeric": 9007199254740993')
+
+    const first = openNamespaceDatabase(root, namespace)
+    const params = { provider: 'google', path: GEMINI_PATH, headers: {} } as const
+    try {
+      const body = encode([prompt])
+      const ctx = await store.prepareTurn({ db: first.db, ...params, rawBody: body })
+      const fresh = store.commitInjection({
+        db: first.db, ctx, kind: 'prompt', injectedText: priorKnowledge, memoryIds: ['gemini-prompt']
+      })
+      expect(fresh.body).toBe(body.replace('</USER_REQUEST>', `</USER_REQUEST>\\n\\n${priorKnowledge}`))
+    } finally {
+      first.db.close(false)
+    }
+
+    const { db } = openNamespaceDatabase(root, namespace)
+    try {
+      const rawBody = encode([prompt, call, result])
+      const ctx = await store.prepareTurn({ db, ...params, rawBody })
+      expect(ctx.kind).toBe('failure')
+      expect(ctx.replayedIds).toEqual(['gemini-prompt'])
+      const injected = store.commitInjection({ db, ctx, kind: 'failure', injectedText: knownFailure, memoryIds: ['gemini-failure'] })
+      expect(injected.body?.replace(`\\n\\n${priorKnowledge}`, '')
+        .replace(`,${JSON.stringify({ text: knownFailure })}`, '')).toBe(rawBody)
+      const parsed = JSON.parse(injected.body!)
+      expect(parsed.contents[2]).toEqual({ role: 'model', parts: [result.parts[0], { text: knownFailure }] })
+
+      const retry = await store.prepareTurn({ db, ...params, rawBody, mode: 'replay_only' })
+      expect(store.recordNoopOrReplay({ db, ctx: retry }).body).toBe(injected.body)
+      const next = await store.prepareTurn({ db, ...params, rawBody: encode([prompt, call, result, geminiUser('What changed?')]) })
+      const replay = store.recordNoopOrReplay({ db, ctx: next })
+      expect(next.replayedIds).toEqual(['gemini-prompt', 'gemini-failure'])
+      expect(JSON.parse(replay.body!).contents.slice(0, 3)).toEqual(parsed.contents)
+    } finally {
+      db.close(false)
+    }
+  })
+
+  it('skips failure injection for an ambiguous parallel tool batch', async () => {
+    const { db } = openNamespaceDatabase(makeTempDir(), 'gemini_ambiguous')
+    try {
+      const contents = [
+        geminiUser('Run the checks'),
+        { role: 'model', parts: [geminiCall(), geminiCall('echo unrelated')] },
+        { role: 'model', parts: [geminiResult(), geminiResult()] }
+      ]
+      const store = new SessionInjectionStore()
+      const ctx = await store.prepareTurn({
+        db, provider: 'google', path: GEMINI_PATH, headers: {}, rawBody: JSON.stringify(geminiBody(contents))
+      })
+      expect(ctx.failure).toBeUndefined()
+      expect(store.recordNoopOrReplay({ db, ctx }).modified).toBe(false)
+    } finally {
+      db.close(false)
+    }
+  })
+
+  it('replays the old epoch for compaction and advances once for the summary, even with an identical prompt', async () => {
+    const { db } = openNamespaceDatabase(makeTempDir(), 'gemini_compaction')
+    try {
+      const user = geminiUser('Check database settings')
+      const store = new SessionInjectionStore()
+      const prepare = (contents: Array<Record<string, unknown>>, mode?: 'compaction') => store.prepareTurn({
+        db, provider: 'google', path: GEMINI_PATH, headers: {}, rawBody: JSON.stringify(geminiBody(contents)), mode
+      })
+      const first = await prepare([user])
+      const injectedText = '<prior-knowledge>before compaction</prior-knowledge>'
+      store.commitInjection({ db, ctx: first, kind: 'prompt', injectedText, memoryIds: ['pre-compact'] })
+
+      const compact = { role: 'user', parts: [{ text: GEMINI_COMPACTION_PROMPT }] }
+      for (const ctx of [await prepare([user, compact]), await prepare([user], 'compaction')]) {
+        expect(ctx).toMatchObject({ kind: 'compaction', compactionEpoch: 0, replayedIds: ['pre-compact'] })
+      }
+
+      const summary = { role: 'user', parts: [{ text: '<CONTEXT_SUMMARY>New prefix</CONTEXT_SUMMARY>' }] }
+      const post = await prepare([summary, user])
+      expect(post).toMatchObject({ kind: 'prompt', compactionEpoch: 1, compacted: true, replayedIds: [] })
+      expect(post.compactionEvent?.reason).toBe('explicit')
+      expect(await prepare([summary, user])).toMatchObject({ compactionEpoch: 1, compacted: false })
+      const newInjection = '<prior-knowledge>after compaction</prior-knowledge>'
+      store.commitInjection({ db, ctx: post, kind: 'prompt', injectedText: newInjection, memoryIds: ['post-compact'] })
+      const later = await prepare([summary, user, geminiUser('Check the rest')])
+      store.commitInjection({ db, ctx: later, kind: 'prompt', injectedText: newInjection, memoryIds: ['later'] })
+      const rewind = await prepare([summary, user])
+      expect(rewind).toMatchObject({ compactionEpoch: 1, compacted: false, replayedIds: ['post-compact'], prunedAnchorCount: 1 })
+    } finally {
+      db.close(false)
+    }
+  })
+
+  it('detects an implicit compaction from a progress drop even without stored anchors', async () => {
+    const { db } = openNamespaceDatabase(makeTempDir(), 'gemini_progress_drop')
+    try {
+      const store = new SessionInjectionStore()
+      const prepare = (text: string) => store.prepareTurn({
+        db, provider: 'google', path: GEMINI_PATH, headers: {}, rawBody: JSON.stringify(geminiBody([geminiUser(text)]))
+      })
+      store.recordNoopOrReplay({ db, ctx: await prepare('Investigate '.repeat(200)) })
+      const after = await prepare('Continue from here')
+      expect(after).toMatchObject({ compactionEpoch: 1, compactionEvent: { reason: 'progress_drop' } })
+    } finally {
+      db.close(false)
+    }
+  })
 })
 
 function buildAnthropicRaw(

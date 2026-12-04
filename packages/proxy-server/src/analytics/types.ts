@@ -30,7 +30,7 @@ export type {
 }
 
 export type MemoryVerdict = 'helpful' | 'unhelpful'
-export type ClientKind = 'claude-code' | 'codex'
+export type ClientKind = 'claude-code' | 'codex' | 'antigravity'
 
 export interface SessionInjectionMatchItem {
   id: string
@@ -413,6 +413,7 @@ export interface OverviewBreakdowns {
   byClient: {
     claudeCode: { sessions: number; injections: number }
     codex: { sessions: number; injections: number }
+    antigravity: { sessions: number; injections: number }
   }
   tokensBySource: Record<
     string,

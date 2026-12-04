@@ -1,6 +1,16 @@
 import type { PortableProject, TranscriptContextTurn } from '@claude-memory/core'
 
-export type WireProvider = 'anthropic' | 'openai'
+export const DEFAULT_WIRE_PATHS = {
+  anthropic: '/v1/messages',
+  openai: '/codex/responses',
+  google: '/v1beta/models/gemini:streamGenerateContent'
+} as const
+
+export type WireProvider = keyof typeof DEFAULT_WIRE_PATHS
+
+export function isWireProvider(value: unknown): value is WireProvider {
+  return typeof value === 'string' && Object.hasOwn(DEFAULT_WIRE_PATHS, value)
+}
 
 export type PrepareMode = 'full' | 'replay_only' | 'compaction'
 

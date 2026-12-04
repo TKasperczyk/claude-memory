@@ -5,8 +5,8 @@ import {
   type PortableProject,
   type TranscriptContextTurn
 } from '@claude-memory/core'
-import { stripInjectedAndMachineText } from './text-sanitize.js'
-import type { ParsedAnchor, ParsedWireRequest, WireProvider } from './wire-types.js'
+import { extractGeminiHumanText, stripInjectedAndMachineText } from './text-sanitize.js'
+import { DEFAULT_WIRE_PATHS, type ParsedAnchor, type ParsedWireRequest, type WireProvider } from './wire-types.js'
 
 export const COMPACTION_HEADER_NAMES = [
   'x-cc-compaction-request',
@@ -29,12 +29,13 @@ export const SUBAGENT_HEADER_NAMES = [
 ] as const
 
 export const SHELL_TOOL_NAME_RE =
-  /^(?:bash|shell|shell_command|exec_command|exec(?:ute)?(?:_command)?|terminal)$/i
+  /^(?:bash|shell|shell_command|run_command|exec(?:ute)?(?:_command)?|terminal)$/i
 
 const COMPACT_MAX_TEXT_CHARS = 32 * 1024
 const COMPACT_MAX_TOOL_INPUT_CHARS = 16 * 1024
 const COMPACT_MAX_SNAPSHOT_CHARS = 512 * 1024
 const BASE64_DATA_URI_RE = /data:[^;\s,"']+;base64,[A-Za-z0-9+/=]{64,}/g
+const GEMINI_NONZERO_EXIT_RE = /(?:^|\n)[ \t]*Command exited with code -?0*[1-9]\d*\./i
 const BINARY_FIELD_NAMES = new Set(['data', 'file_data', 'base64', 'image_url'])
 
 export interface AnchorTarget {
@@ -58,12 +59,12 @@ export interface WireAnalyzeParams {
 export interface WireProviderAdapter {
   readonly provider: WireProvider
   analyze(params: WireAnalyzeParams): AnalyzedWireRequest
-  applyAnchor(
+  stageAnchor(
     parsedBody: Record<string, unknown>,
     anchor: ParsedAnchor,
     injectedText: string,
     anchorTargets?: AnchorTargetIndex
-  ): boolean
+  ): (() => void) | undefined
 }
 
 export interface AnchorCollector {
@@ -91,7 +92,9 @@ export interface CompactObserveSnapshot {
   cwd?: string
   portableProject: PortableProject
   isDeltaMode: boolean
-  /** Compact text-only sanitized wire payload (`{ messages }` or `{ input, previous_response_id? }`). */
+  /** Epoch of a prepared Google compaction, used to correlate its acknowledgement. */
+  compactionEpoch?: number
+  /** Compact, sanitized provider payload with text and tool events. */
   requestBody: Record<string, unknown>
   approxChars: number
 }
@@ -156,7 +159,7 @@ export function resolveWireSessionId(options: ResolveSessionIdOptions): string |
   return wireSession ?? paramSession
 }
 
-export function createAnchorCollector(): AnchorCollector {
+export function createAnchorCollector(scope = ''): AnchorCollector {
   const promptOccurrenceCounts = new Map<string, number>()
   const toolOccurrenceCounts = new Map<string, number>()
   const anchorsInRequest: ParsedAnchor[] = []
@@ -166,7 +169,7 @@ export function createAnchorCollector(): AnchorCollector {
     anchorsInRequest,
     anchorTargets,
     addPromptAnchor(cleanText: string, target: Record<string, unknown>): ParsedAnchor {
-      const anchorKey = `prompt:${sha256Hex(cleanText)}`
+      const anchorKey = `prompt:${sha256Hex(scope ? `${scope}\0${cleanText}` : cleanText)}`
       const occurrenceIdx = promptOccurrenceCounts.get(anchorKey) ?? 0
       promptOccurrenceCounts.set(anchorKey, occurrenceIdx + 1)
       const anchor: ParsedAnchor = { anchorKey, occurrenceIdx }
@@ -178,7 +181,7 @@ export function createAnchorCollector(): AnchorCollector {
       return anchor
     },
     addToolAnchor(toolId: string, target: Record<string, unknown>): ParsedAnchor {
-      const anchorKey = `tool:${toolId}`
+      const anchorKey = scope ? `tool:${scope}:${toolId}` : `tool:${toolId}`
       const occurrenceIdx = toolOccurrenceCounts.get(anchorKey) ?? 0
       toolOccurrenceCounts.set(anchorKey, occurrenceIdx + 1)
       const anchor: ParsedAnchor = { anchorKey, occurrenceIdx }
@@ -227,17 +230,16 @@ export function extractTextContent(
   }
 }
 
-export function appendTextInPlaceToField(
+export function stageAppendTextToField(
   container: Record<string, unknown>,
   field: 'content' | 'output',
   injectedText: string,
   allowedBlockTypes: ReadonlySet<string>
-): boolean {
+): (() => void) | undefined {
   const value = container[field]
   if (typeof value === 'string') {
-    if (value.includes(injectedText)) return false
-    container[field] = `${value}\n\n${injectedText}`
-    return true
+    if (value.includes(injectedText)) return
+    return () => { container[field] = `${value}\n\n${injectedText}` }
   }
 
   if (Array.isArray(value)) {
@@ -249,28 +251,26 @@ export function appendTextInPlaceToField(
         && allowedBlockTypes.has(block.type)
         && typeof block.text === 'string'
       ) {
-        if (block.text.includes(injectedText)) return false
-        block.text = `${block.text}\n\n${injectedText}`
-        return true
+        const text = block.text
+        if (text.includes(injectedText)) return
+        return () => { block.text = `${text}\n\n${injectedText}` }
       }
     }
   }
-
-  return false
 }
 
-export function applyAnchorFromTargetIndex(
+export function stageAnchorFromTargetIndex(
   anchorTargets: AnchorTargetIndex,
   anchor: ParsedAnchor,
   injectedText: string,
-  applyPrompt: (target: Record<string, unknown>, text: string) => boolean,
-  applyTool: (target: Record<string, unknown>, text: string) => boolean
-): boolean {
+  stagePrompt: (target: Record<string, unknown>, text: string) => (() => void) | undefined,
+  stageTool: (target: Record<string, unknown>, text: string) => (() => void) | undefined
+): (() => void) | undefined {
   const entry = anchorTargets.get(makeAnchorLookupKey(anchor.anchorKey, anchor.occurrenceIdx))
-  if (!entry) return false
+  if (!entry) return
   return entry.kind === 'prompt'
-    ? applyPrompt(entry.target, injectedText)
-    : applyTool(entry.target, injectedText)
+    ? stagePrompt(entry.target, injectedText)
+    : stageTool(entry.target, injectedText)
 }
 
 export function makeNoopWireResult(
@@ -504,7 +504,7 @@ export function extractLastTurns(
   return turns.slice(-count)
 }
 
-function sanitizeCompactText(raw: string, maxChars: number): string {
+export function sanitizeCompactText(raw: string, maxChars: number): string {
   if (!raw) return ''
   const cleaned = stripInjectedAndMachineText(raw).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
   return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned
@@ -690,6 +690,92 @@ function compactCodexInput(input: unknown): Array<Record<string, unknown>> {
   return out
 }
 
+export function geminiParts(content: unknown): Record<string, unknown>[] {
+  return isPlainObject(content) && Array.isArray(content.parts)
+    ? content.parts.filter(isPlainObject)
+    : []
+}
+
+export function isGeminiTextPart(part: Record<string, unknown>): part is Record<string, unknown> & { text: string } {
+  return typeof part.text === 'string' && part.thought !== true
+}
+
+export interface GeminiFunction extends Record<string, unknown> {
+  name: string
+}
+
+export function isGeminiFunction(value: unknown): value is GeminiFunction {
+  return isPlainObject(value) && typeof value.name === 'string' && value.name.length > 0
+}
+
+export function geminiFunctionId(fn: GeminiFunction): string | undefined {
+  return typeof fn.id === 'string' && fn.id.length > 0 ? fn.id : undefined
+}
+
+function geminiResponseFieldText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value) || isPlainObject(value)) {
+    return JSON.stringify(sanitizeCompactToolInput(value))
+  }
+  return ''
+}
+
+export function extractGeminiResponse(result: GeminiFunction): { outputText: string; isError: boolean } {
+  const response = isPlainObject(result.response) ? result.response : {}
+  const output = geminiResponseFieldText(response.output)
+  const error = response.error ?? result.error
+  const errorText = geminiResponseFieldText(error)
+  const exitCode = response.exitCode ?? response.exit_code
+  const nonzeroExitCode = (code: unknown): boolean =>
+    (typeof code === 'number' || (typeof code === 'string' && /^-?\d+$/.test(code))) && Number(code) !== 0
+  const isError = result.isError === true || result.is_error === true
+    || response.isError === true || response.is_error === true
+    || (error !== undefined && error !== null && error !== false && error !== '' && error !== 0)
+    || nonzeroExitCode(exitCode)
+    || GEMINI_NONZERO_EXIT_RE.test(output)
+  const outputText = [output, errorText].filter(Boolean).join('\n')
+    || (nonzeroExitCode(exitCode) ? `Command exited with code ${exitCode}.` : '')
+    || (response.output === undefined ? geminiResponseFieldText(result.response) : '')
+  return { outputText, isError }
+}
+
+function compactGeminiContents(contents: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(contents)) return []
+  return contents.map(content => {
+    if (!isPlainObject(content) || (content.role !== 'user' && content.role !== 'model')) {
+      return {}
+    }
+    const parts: Array<Record<string, unknown>> = []
+    for (const part of geminiParts(content)) {
+      if (isGeminiFunction(part.functionCall)) {
+        const { name, args } = part.functionCall
+        const id = geminiFunctionId(part.functionCall)
+        parts.push({ functionCall: { name, ...(id ? { id } : {}), args: sanitizeCompactToolInput(args) } })
+      } else if (isGeminiFunction(part.functionResponse)) {
+        const { name } = part.functionResponse
+        const id = geminiFunctionId(part.functionResponse)
+        const { outputText, isError } = extractGeminiResponse(part.functionResponse)
+        parts.push({
+          functionResponse: {
+            name,
+            ...(id ? { id } : {}),
+            response: {
+              output: sanitizeCompactText(outputText, COMPACT_MAX_TEXT_CHARS),
+              ...(isError ? { isError } : {})
+            }
+          }
+        })
+      } else if (isGeminiTextPart(part)) {
+        const rawText = content.role === 'user' ? extractGeminiHumanText(part.text) : part.text
+        const text = sanitizeCompactText(rawText, COMPACT_MAX_TEXT_CHARS)
+        if (text) parts.push({ text })
+      }
+    }
+    // Keep empty placeholders so the ingest cursor stays aligned with raw wire bodies.
+    return { role: content.role, parts }
+  })
+}
+
 function retainNewestWithinBudget(
   items: Array<Record<string, unknown>>,
   maxChars: number
@@ -721,9 +807,7 @@ export function extractCompactObserveSnapshot(
 ): CompactObserveSnapshot | null {
   if (!wire.sessionId) return null
   const body = parsedBody ?? null
-  const resolvedPath =
-    pathOverride
-    ?? (wire.provider === 'anthropic' ? '/v1/messages' : '/codex/responses')
+  const resolvedPath = pathOverride ?? DEFAULT_WIRE_PATHS[wire.provider]
 
   let requestBody: Record<string, unknown>
   let approxChars = 0
@@ -732,6 +816,11 @@ export function extractCompactObserveSnapshot(
     const compacted = compactAnthropicMessages(body?.messages)
     const bounded = retainNewestWithinBudget(compacted, COMPACT_MAX_SNAPSHOT_CHARS)
     requestBody = { messages: bounded.items }
+    approxChars = bounded.chars
+  } else if (wire.provider === 'google') {
+    const compacted = compactGeminiContents(body?.contents)
+    const bounded = retainNewestWithinBudget(compacted, COMPACT_MAX_SNAPSHOT_CHARS)
+    requestBody = { contents: bounded.items }
     approxChars = bounded.chars
   } else {
     const compacted = compactCodexInput(body?.input)

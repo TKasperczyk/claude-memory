@@ -7,8 +7,8 @@ import type {
   ParsedWireRequest
 } from './wire-types.js'
 import {
-  appendTextInPlaceToField,
-  applyAnchorFromTargetIndex,
+  stageAppendTextToField,
+  stageAnchorFromTargetIndex,
   codexOutputFailed,
   createAnchorCollector,
   estimateProgressBytes,
@@ -373,34 +373,40 @@ export function analyzeCodexRequest(params: WireAnalyzeParams): AnalyzedWireRequ
   return { ...baseEligible, kind: 'replay' }
 }
 
-function appendCodexUserText(target: Record<string, unknown>, injectedText: string): boolean {
-  return appendTextInPlaceToField(target, 'content', injectedText, CODEX_USER_TEXT_TYPES)
+function stageCodexUserText(target: Record<string, unknown>, injectedText: string) {
+  return stageAppendTextToField(target, 'content', injectedText, CODEX_USER_TEXT_TYPES)
 }
 
-function appendCodexToolText(target: Record<string, unknown>, injectedText: string): boolean {
-  return appendTextInPlaceToField(target, 'output', injectedText, CODEX_ALL_TEXT_TYPES)
+function stageCodexToolText(target: Record<string, unknown>, injectedText: string) {
+  return stageAppendTextToField(target, 'output', injectedText, CODEX_ALL_TEXT_TYPES)
 }
 
-export function applyCodexAnchor(
+function stageCodexAnchor(
   parsedBody: Record<string, unknown>,
   anchor: ParsedAnchor,
   injectedText: string,
   anchorTargets?: AnchorTargetIndex
-): boolean {
+): (() => void) | undefined {
   if (!injectedText || !isPlainObject(parsedBody) || !anchorTargets) {
-    return false
+    return
   }
-  return applyAnchorFromTargetIndex(
+  return stageAnchorFromTargetIndex(
     anchorTargets,
     anchor,
     injectedText,
-    appendCodexUserText,
-    appendCodexToolText
+    stageCodexUserText,
+    stageCodexToolText
   )
+}
+
+export function applyCodexAnchor(...args: Parameters<typeof stageCodexAnchor>): boolean {
+  const edit = stageCodexAnchor(...args)
+  edit?.()
+  return edit !== undefined
 }
 
 export const codexWireAdapter: WireProviderAdapter = {
   provider: 'openai',
   analyze: analyzeCodexRequest,
-  applyAnchor: applyCodexAnchor
+  stageAnchor: stageCodexAnchor
 }

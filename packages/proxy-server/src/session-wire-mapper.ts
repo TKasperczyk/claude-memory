@@ -27,11 +27,23 @@ import {
   isCodexUserItem,
   parseCodexCallInput
 } from './codex-parser.js'
+import {
+  extractGeminiSessionMeta,
+  geminiContentText,
+  isGeminiCompactionRequest,
+  matchGeminiFunctionResponses
+} from './gemini-parser.js'
 import { stripInjectedAndMachineText } from './text-sanitize.js'
 import type { WireProvider } from './wire-types.js'
 import {
   codexOutputFailed,
   detectCompactionFromWire,
+  extractGeminiResponse,
+  geminiFunctionId,
+  geminiParts,
+  isGeminiFunction,
+  isGeminiTextPart,
+  sanitizeCompactText,
   type CompactObserveSnapshot
 } from './wire-utils.js'
 
@@ -80,7 +92,10 @@ export interface ExtractedObserveDelta {
 }
 
 export function isCompactionPayload(payload: ObservePayload): boolean {
-  return payload.isCompaction === true || detectCompactionFromWire(payload.path, payload.headers)
+  if (payload.isCompaction === true || detectCompactionFromWire(payload.path, payload.headers)) return true
+  if (payload.provider !== 'google') return false
+  const contents = safeParseRequestBody(payload.requestBody)?.contents
+  return Array.isArray(contents) && isGeminiCompactionRequest(contents)
 }
 
 export function safeParseRequestBody(
@@ -102,6 +117,13 @@ export function extractProjectMetaFromBody(
   body: Record<string, unknown> | null
 ): { cwd?: string; project?: string } {
   if (!body) return {}
+  if (provider === 'google') {
+    const { cwd, portableProject } = extractGeminiSessionMeta(body.systemInstruction)
+    return {
+      ...(cwd ? { cwd } : {}),
+      ...(portableProject.project ? { project: portableProject.project } : {})
+    }
+  }
   if (provider === 'anthropic') {
     const messages = Array.isArray(body.messages) ? body.messages : []
     const systemText = extractAnthropicSystemText(body.system)
@@ -238,6 +260,96 @@ function isCodexAssistantOrCallItem(item: unknown): boolean {
   )
 }
 
+const GEMINI_CURSOR_TEXT_CHARS = 256
+
+function hashGeminiContent(item: unknown, compact: boolean): string {
+  if (!isPlainObject(item)) return sha256Hex('invalid')
+  const signals: unknown[] = [item.role, sanitizeCompactText(geminiContentText(item, compact), GEMINI_CURSOR_TEXT_CHARS)]
+  for (const part of geminiParts(item)) {
+    if (isGeminiFunction(part.functionCall)) {
+      signals.push(['call', part.functionCall.name, geminiFunctionId(part.functionCall)])
+    } else if (isGeminiFunction(part.functionResponse)) {
+      const { outputText, isError } = extractGeminiResponse(part.functionResponse)
+      signals.push(['result', part.functionResponse.name, geminiFunctionId(part.functionResponse),
+        sanitizeCompactText(outputText, GEMINI_CURSOR_TEXT_CHARS), isError])
+    }
+  }
+  return sha256Hex(JSON.stringify(signals))
+}
+
+function extractGeminiObserveEvents(
+  contents: unknown[],
+  options: ExtractObserveEventsOptions,
+  cwd?: string
+): Pick<ExtractedObserveDelta, 'events' | 'ingestCursor'> {
+  const events: CoreTranscriptEvent[] = []
+  if (contents.length === 0) return { events }
+  const {
+    existingEventCount,
+    hasPriorWatermark = false,
+    lastIngestedMsgCount = 0,
+    lastIngestedTailHash = '',
+    lastEventWasAssistantOrToolCall = false,
+    nowMs,
+    snapshot
+  } = options
+  const hashContent = (item: unknown) => hashGeminiContent(item, Boolean(snapshot))
+  const ingestCursor = { msgCount: contents.length, tailHash: hashContent(contents.at(-1)) }
+  const cursorEnd = findCursorEndIndex(contents, hashContent, lastIngestedMsgCount, lastIngestedTailHash)
+  const isShorter = lastIngestedMsgCount > contents.length
+  const isContinuing = existingEventCount > 0 || hasPriorWatermark
+  let startIdx = cursorEnd ?? (isContinuing && !isShorter ? contents.length - 1 : 0)
+  // With a pruned or shifted cursor, retain the whole trailing result batch.
+  if (cursorEnd === null && startIdx > 0 && geminiParts(contents[startIdx]).some(part => isGeminiFunction(part.functionResponse))) {
+    while (startIdx > 0 && geminiParts(contents[startIdx - 1]).some(part => isGeminiFunction(part.functionResponse))) {
+      startIdx -= 1
+    }
+  }
+  let skipPriorResponse = cursorEnd !== null && lastEventWasAssistantOrToolCall
+  const matches = matchGeminiFunctionResponses(contents)
+  const eventMeta = { timestampMs: nowMs, ...(cwd ? { cwd } : {}) }
+
+  for (let i = startIdx; i < contents.length; i += 1) {
+    const content = contents[i]
+    if (!isPlainObject(content) || (content.role !== 'user' && content.role !== 'model')) continue
+    if (content.role === 'user') skipPriorResponse = false
+    const textParts: Record<string, unknown>[] = []
+    for (const part of geminiParts(content)) {
+      if (isGeminiFunction(part.functionResponse)) {
+        skipPriorResponse = false
+        const result = part.functionResponse
+        const matched = matches.get(part)
+        const toolUseId = geminiFunctionId(result) ?? (matched && geminiFunctionId(matched))
+        const { outputText, isError } = extractGeminiResponse(result)
+        events.push({
+          type: 'tool_result',
+          ...(toolUseId ? { toolUseId } : {}),
+          name: result.name,
+          ...(matched?.args !== undefined ? { input: matched.args } : {}),
+          outputText: stripInjectedAndMachineText(outputText),
+          isError,
+          ...eventMeta
+        })
+      } else if (!skipPriorResponse && content.role === 'model' && isGeminiFunction(part.functionCall)) {
+        const call = part.functionCall
+        const id = geminiFunctionId(call)
+        events.push({
+          type: 'tool_call',
+          name: call.name,
+          ...(id ? { id } : {}),
+          ...(call.args !== undefined ? { input: call.args } : {}),
+          ...eventMeta
+        })
+      } else if (!skipPriorResponse && isGeminiTextPart(part)) {
+        textParts.push(part)
+      }
+    }
+    const text = geminiContentText({ role: content.role, parts: textParts }, Boolean(snapshot))
+    if (text) events.push({ type: content.role === 'user' ? 'user' : 'assistant', text, ...eventMeta })
+  }
+  return { events, ingestCursor }
+}
+
 export function extractEventsFromObservePayload(
   payload: ObservePayload,
   options: ExtractObserveEventsOptions
@@ -367,6 +479,11 @@ export function extractEventsFromObservePayload(
           }
         }
       }
+    } else if (payload.provider === 'google') {
+      const contents = Array.isArray(body.contents) ? body.contents : []
+      const delta = extractGeminiObserveEvents(contents, options, cwd)
+      for (const event of delta.events) events.push(event)
+      ingestCursor = delta.ingestCursor
     } else {
       const input = Array.isArray(body.input) ? body.input : []
       const callMap = buildCodexCallMap(input)

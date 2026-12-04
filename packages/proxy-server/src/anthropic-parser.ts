@@ -8,8 +8,8 @@ import type {
 } from './wire-types.js'
 import {
   SUBAGENT_HEADER_NAMES,
-  appendTextInPlaceToField,
-  applyAnchorFromTargetIndex,
+  stageAppendTextToField,
+  stageAnchorFromTargetIndex,
   createAnchorCollector,
   estimateProgressBytes,
   extractLastTurns,
@@ -443,30 +443,36 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
   return { ...baseEligible, kind: 'replay' }
 }
 
-function appendAnthropicText(target: Record<string, unknown>, injectedText: string): boolean {
-  return appendTextInPlaceToField(target, 'content', injectedText, ANTHROPIC_TEXT_BLOCK_TYPES)
+function stageAnthropicText(target: Record<string, unknown>, injectedText: string) {
+  return stageAppendTextToField(target, 'content', injectedText, ANTHROPIC_TEXT_BLOCK_TYPES)
 }
 
-export function applyAnthropicAnchor(
+function stageAnthropicAnchor(
   parsedBody: Record<string, unknown>,
   anchor: ParsedAnchor,
   injectedText: string,
   anchorTargets?: AnchorTargetIndex
-): boolean {
+): (() => void) | undefined {
   if (!injectedText || !isPlainObject(parsedBody) || !anchorTargets) {
-    return false
+    return
   }
-  return applyAnchorFromTargetIndex(
+  return stageAnchorFromTargetIndex(
     anchorTargets,
     anchor,
     injectedText,
-    appendAnthropicText,
-    appendAnthropicText
+    stageAnthropicText,
+    stageAnthropicText
   )
+}
+
+export function applyAnthropicAnchor(...args: Parameters<typeof stageAnthropicAnchor>): boolean {
+  const edit = stageAnthropicAnchor(...args)
+  edit?.()
+  return edit !== undefined
 }
 
 export const anthropicWireAdapter: WireProviderAdapter = {
   provider: 'anthropic',
   analyze: analyzeAnthropicRequest,
-  applyAnchor: applyAnthropicAnchor
+  stageAnchor: stageAnthropicAnchor
 }

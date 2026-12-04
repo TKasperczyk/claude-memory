@@ -29,6 +29,7 @@ import {
   extractProjectMetaFromPayload,
   isCompactionPayload,
   measureEventsChars,
+  safeParseRequestBody,
   type ObservePayload,
   type ObserveToolCallInput
 } from './session-wire-mapper.js'
@@ -454,6 +455,12 @@ export class SessionObserver {
     return entry.snapshot
   }
 
+  private takePayloadSnapshot(namespace: string, payload: ObservePayload): CompactObserveSnapshot | null {
+    if (!payload.snapshotId) return null
+    const snapshot = this.takePreparedSnapshot(namespace, payload.snapshotId)
+    return snapshot?.provider === payload.provider && snapshot.sessionId === payload.sessionId ? snapshot : null
+  }
+
   private pruneExpiredSnapshots(now: number): void {
     for (const [id, entry] of this.preparedSnapshots) {
       if (now - entry.createdAt > this.preparedSnapshotTtlMs) {
@@ -558,6 +565,9 @@ export class SessionObserver {
       }
     }
 
+    const requestBody = payload.provider === 'google'
+      ? safeParseRequestBody(payload.requestBody) ?? undefined
+      : payload.requestBody
     const queuedPayload: ObservePayload = {
       provider: payload.provider,
       path: payload.path,
@@ -569,7 +579,7 @@ export class SessionObserver {
       ...(payload.hasOpenRouterKey !== undefined ? { hasOpenRouterKey: payload.hasOpenRouterKey } : {}),
       ...(payload.isCompaction ? { isCompaction: true } : {}),
       ...(payload.snapshotId ? { snapshotId: payload.snapshotId } : {}),
-      ...(payload.requestBody !== undefined ? { requestBody: payload.requestBody } : {}),
+      ...(requestBody !== undefined ? { requestBody } : {}),
       ...(payload.assistantText !== undefined ? { assistantText: payload.assistantText } : {}),
       ...(payload.toolCalls !== undefined ? { toolCalls: payload.toolCalls } : {})
     }
@@ -786,11 +796,12 @@ export class SessionObserver {
     fallbackToPreferred = false
   ): WireProvider | undefined {
     const direct = observerStore.loadSession(sessionId, preferredProvider)
+    if (preferredProvider === 'google') return direct?.provider ?? (fallbackToPreferred ? preferredProvider : undefined)
     if (direct && (direct.events.length > 0 || direct.injectedMemories.length > 0)) {
       return preferredProvider
     }
     for (const candidateProvider of observerStore.listSessionProviders(sessionId)) {
-      if (candidateProvider === preferredProvider) continue
+      if (candidateProvider === preferredProvider || candidateProvider === 'google') continue
       const candidate = observerStore.loadSession(sessionId, candidateProvider)
       if (candidate && (candidate.events.length > 0 || candidate.injectedMemories.length > 0)) {
         return candidateProvider
@@ -997,9 +1008,7 @@ export class SessionObserver {
     now: number
   ) {
     // Always consume any cached snapshot even if autoExtract is disabled so it does not leak.
-    const snapshot = payload.snapshotId
-      ? this.takePreparedSnapshot(observerStore.namespace, payload.snapshotId)
-      : null
+    const snapshot = this.takePayloadSnapshot(observerStore.namespace, payload)
 
     // Bug #3c: Skip transcript persistence completely when autoExtract is disabled.
     const persisted = new SqliteSettingsStore({
@@ -1060,18 +1069,22 @@ export class SessionObserver {
       payload.provider,
       true
     )!
-    const snapshot = payload.snapshotId
-      ? this.takePreparedSnapshot(namespace, payload.snapshotId)
-      : null
+    const snapshot = this.takePayloadSnapshot(namespace, payload)
     const meta = extractProjectMetaFromPayload(payload, snapshot)
 
-    advanceCompactionEpochForSession(this.dbPool.getDb(namespace), {
-      sessionId,
-      provider: targetProvider,
-      now: this.clock.now(),
-      ...(meta.cwd ? { cwd: meta.cwd } : {}),
-      ...(meta.project ? { project: meta.project } : {})
-    })
+    // Google may finish a blocked stream without a summary or acknowledge a
+    // fallback request without a snapshot. Let the next summary prefix establish the epoch.
+    if (payload.provider !== 'google'
+      || (payload.assistantText?.trim() && snapshot?.compactionEpoch !== undefined)) {
+      advanceCompactionEpochForSession(this.dbPool.getDb(namespace), {
+        sessionId,
+        provider: targetProvider,
+        now: this.clock.now(),
+        ...(snapshot?.compactionEpoch !== undefined ? { expectedEpoch: snapshot.compactionEpoch } : {}),
+        ...(meta.cwd ? { cwd: meta.cwd } : {}),
+        ...(meta.project ? { project: meta.project } : {})
+      })
+    }
 
     if (shouldExtract && !this.stopped && !this.shutdownController.signal.aborted) {
       await this.extractSessionDeltaUnlocked(

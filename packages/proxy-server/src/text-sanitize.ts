@@ -33,6 +33,17 @@ const MACHINE_AND_INJECTED_TAGS: ReadonlySet<string> = new Set([
 ])
 
 const LOCAL_COMMAND_TAG_PREFIX = 'local-command-'
+const GEMINI_MACHINE_TAGS: ReadonlySet<string> = new Set([
+  'additional_metadata',
+  'user_settings_change',
+  'system_message',
+  'context_summary'
+])
+const GEMINI_SYSTEM_MESSAGE_INTRO_RE = /\bThe following is a\s+(?=<SYSTEM_MESSAGE[\s>])/gi
+const GEMINI_REQUEST_TAG_RE = /<\/?USER_REQUEST>/gi
+const GEMINI_REQUEST_START_RE = /^\s*<USER_REQUEST>/i
+const GEMINI_COMPACTION_PROMPT_RE =
+  /^You have been working on the task described above but have not yet completed\s+it\.\s+Write a continuation summary\b/
 const GT_CODE = 62 // '>'
 
 function isAsciiSpace(code: number): boolean {
@@ -214,4 +225,22 @@ export function stripInjectedAndMachineText(raw: string): string {
     cleaned = cleaned.split(SERVER_CONTEXT_PREAMBLE).join('')
   }
   return cleaned.trim()
+}
+
+export function stripGeminiPromptBoilerplate(raw: string): string {
+  const cleaned = stripTagBlocksLinear(raw.replace(GEMINI_SYSTEM_MESSAGE_INTRO_RE, ''), {
+    exactTags: GEMINI_MACHINE_TAGS,
+    stripUnclosed: true,
+    replacement: '\n'
+  }).replace(GEMINI_REQUEST_TAG_RE, '')
+  return GEMINI_COMPACTION_PROMPT_RE.test(cleaned.trimStart()) ? '' : cleaned
+}
+
+export function extractGeminiHumanText(raw: string): string {
+  if (!GEMINI_REQUEST_START_RE.test(raw)) return ''
+  return stripInjectedAndMachineText(stripGeminiPromptBoilerplate(raw))
+}
+
+export function isGeminiCompactionPrompt(raw: string): boolean {
+  return GEMINI_COMPACTION_PROMPT_RE.test(raw.replace(GEMINI_REQUEST_START_RE, '').trimStart())
 }

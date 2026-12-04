@@ -16,6 +16,18 @@ import * as proxyServerEntry from '../src/index.js'
 import { SERVER_CONTEXT_PREAMBLE } from '../src/retrieval-service.js'
 import { createSidecarServer, sanitizeErrorMessage, type MemorySidecarServer } from '../src/server.js'
 import { createNamespaceAdapters } from '../src/store-adapter.js'
+import { DEFAULT_WIRE_PATHS, type WireProvider } from '../src/wire-types.js'
+import {
+  GEMINI_COMPACTION_PROMPT,
+  GEMINI_ERROR,
+  GEMINI_PATH,
+  GEMINI_PROJECT,
+  GEMINI_SESSION,
+  geminiBody,
+  geminiCall,
+  geminiResult,
+  geminiUser
+} from './gemini-fixture.js'
 
 const TEST_INTERNAL_SECRET = 'test-sidecar-internal-secret'
 const tempDirs: string[] = []
@@ -23,7 +35,7 @@ const runningServers: MemorySidecarServer[] = []
 
 interface RawPrepareCallOptions {
   namespace: string
-  provider: 'anthropic' | 'openai'
+  provider: WireProvider
   path?: string
   sessionId?: string
   userId?: string
@@ -58,7 +70,7 @@ async function postRawPrepare(
     'X-Memory-Namespace': opts.namespace,
     'X-Memory-Wire-Format': 'raw',
     'X-Memory-Provider': opts.provider,
-    'X-Memory-Path': opts.path ?? (opts.provider === 'anthropic' ? '/v1/messages' : '/codex/responses')
+    'X-Memory-Path': opts.path ?? DEFAULT_WIRE_PATHS[opts.provider]
   }
   if (opts.sessionId !== undefined) reqHeaders['X-Memory-Session-Id'] = opts.sessionId
   if (opts.userId !== undefined) reqHeaders['X-Memory-User-Id'] = opts.userId
@@ -121,6 +133,137 @@ afterEach(async () => {
 })
 
 describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /mcp, /me/*', () => {
+  it('prepares Google prompts and model-role failures through the HTTP contract with observation snapshots', async () => {
+    const namespace = 'http_google'
+    const embedding = unitBasis(12)
+    const prompt = 'How do I enable WAL mode for concurrent SQLite access in the widget database?'
+    const discoveryId = 'gemini-wal-discovery'
+    const failureId = 'gemini-wal-failure'
+    const server = createSidecarServer(loadProxyServerConfig({
+      MEMORY_DATA_DIR: makeTempDir(),
+      MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+      OPENROUTER_API_KEY: 'sk-or-http-google'
+    }), {
+      llm: {
+        async complete() {
+          return {
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      },
+      fetchFn: async () => Response.json({ data: [{ index: 0, embedding }] })
+    })
+    runningServers.push(server)
+    const { store } = createNamespaceAdapters({
+      namespace,
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embedder: {
+        dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(embedding))
+        }
+      }
+    })
+    await store.insert({
+      id: discoveryId,
+      type: 'discovery',
+      scope: 'project',
+      project: GEMINI_PROJECT,
+      what: 'Enable WAL mode for concurrent SQLite access in the widget database',
+      where: 'src/db.ts',
+      evidence: 'Verified PRAGMA journal_mode = WAL',
+      confidence: 'verified',
+      timestamp: 1000
+    })
+    const headers = {
+      'content-type': 'application/json',
+      'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+      'X-Memory-Namespace': namespace
+    }
+    const prepare = (contents: Array<Record<string, unknown>>, path?: string) =>
+      server.handleRequest(new Request('http://localhost/v1/memory/prepare', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'X-Memory-Wire-Format': 'raw',
+          'X-Memory-Provider': 'google',
+          ...(path ? { 'X-Memory-Path': path } : {})
+        },
+        body: JSON.stringify(geminiBody(contents))
+      }))
+    const user = geminiUser(prompt)
+    const turn1 = await prepare([user])
+    expect(turn1.status).toBe(200)
+    expect(turn1.headers.get('x-memory-kind')).toBe('prompt')
+    expect(turn1.headers.get('x-memory-injected-ids')).toBe(JSON.stringify([discoveryId]))
+    expect(await turn1.text()).toContain('<prior-knowledge>')
+    const snapshotId = turn1.headers.get('x-memory-snapshot-id')
+    expect(snapshotId).toBeTruthy()
+    const observed = await server.handleRequest(new Request('http://localhost/v1/memory/observe', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ provider: 'google', sessionId: GEMINI_SESSION, snapshotId })
+    }))
+    expect(observed.status).toBe(202)
+
+    await store.insert({
+      id: failureId,
+      type: 'error',
+      scope: 'project',
+      project: GEMINI_PROJECT,
+      errorText: GEMINI_ERROR,
+      errorType: 'SQLITE_BUSY',
+      resolution: 'Set WIDGET_SQLITE_LOCK=1 before running cargo test',
+      context: { project: GEMINI_PROJECT, tool: 'cargo' },
+      timestamp: 1000
+    })
+    const result = { role: 'model', parts: [geminiResult()] }
+    const turn2 = await prepare([user, { role: 'model', parts: [geminiCall()] }, result], GEMINI_PATH)
+    expect(turn2.status).toBe(200)
+    expect(turn2.headers.get('x-memory-kind')).toBe('failure')
+    expect(turn2.headers.get('x-memory-injected-ids')).toBe(JSON.stringify([failureId]))
+    const body = await turn2.json() as { contents: Array<{ parts: Array<{ text?: string }> }> }
+    expect(body.contents[0].parts[0].text).toContain('<prior-knowledge>')
+    expect(body.contents[2].parts).toHaveLength(2)
+    expect(body.contents[2].parts[0]).toEqual(result.parts[0])
+    expect(body.contents[2].parts[1].text).toContain('<known-failure-matches>')
+    while (server.observer.pendingCount() > 0) await Bun.sleep(5)
+    const db = server.dbPool.getDb(namespace)
+    expect(db.query('SELECT provider, project, first_prompt FROM session_history').get()).toEqual({
+      provider: 'google', project: GEMINI_PROJECT, first_prompt: prompt
+    })
+    expect(db.query('SELECT provider, kind FROM session_injection_events ORDER BY id').all()).toEqual([
+      { provider: 'google', kind: 'prompt' },
+      { provider: 'google', kind: 'failure' }
+    ])
+
+    const compact = await prepare([user, { role: 'user', parts: [{ text: GEMINI_COMPACTION_PROMPT }] }])
+    expect(compact.headers.get('x-memory-kind')).toBe('compaction')
+    const compactSnapshotId = compact.headers.get('x-memory-snapshot-id')
+    expect(compactSnapshotId).toBeTruthy()
+    const summary = { role: 'user', parts: [{ text: '<CONTEXT_SUMMARY>Agy compacted the conversation.</CONTEXT_SUMMARY>' }] }
+    const newTurn = await prepare([summary, user])
+    expect(newTurn.headers.get('x-memory-injected-ids')).toBe(JSON.stringify([discoveryId]))
+
+    const compactAck = await server.handleRequest(new Request('http://localhost/v1/memory/observe', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        provider: 'google', sessionId: GEMINI_SESSION, snapshotId: compactSnapshotId, isCompaction: true,
+        assistantText: 'Agy compacted the conversation.'
+      })
+    }))
+    expect(compactAck.status).toBe(202)
+    while (server.observer.pendingCount() > 0) await Bun.sleep(5)
+    expect(db.query("SELECT compaction_epoch FROM session_epochs WHERE provider = 'google'").get()).toEqual({
+      compaction_epoch: 1
+    })
+    const retry = await prepare([summary, user])
+    expect(await retry.text()).toBe(await newTurn.text())
+  })
+
   it('keeps index.ts a lean entrypoint with zero side effects on import, no dead barrel, and fail-fast secret check', async () => {
     expect(typeof proxyServerEntry.main).toBe('function')
     expect(Object.keys(proxyServerEntry)).toEqual(['main'])

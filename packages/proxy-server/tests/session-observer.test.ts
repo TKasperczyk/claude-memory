@@ -16,6 +16,7 @@ import {
 import { listExtractionRuns } from '../src/analytics/queries.js'
 import { analyzeAnthropicRequest } from '../src/anthropic-parser.js'
 import { NamespaceDbPool } from '../src/db.js'
+import { analyzeGeminiRequest } from '../src/gemini-parser.js'
 import { SERVER_CONTEXT_PREAMBLE } from '../src/retrieval-service.js'
 import {
   DEFAULT_EXTRACTION_CHUNK_MAX_CHARS,
@@ -34,6 +35,19 @@ import {
 import { SessionInjectionStore } from '../src/turn-injector.js'
 import { VectorIndexCache } from '../src/vector-index.js'
 import { extractCompactObserveSnapshot } from '../src/wire-utils.js'
+import {
+  GEMINI_COMMAND,
+  GEMINI_COMPACTION_PROMPT,
+  GEMINI_CWD,
+  GEMINI_ERROR,
+  GEMINI_PATH,
+  GEMINI_PROJECT,
+  GEMINI_SESSION,
+  geminiBody,
+  geminiCall,
+  geminiResult,
+  geminiUser
+} from './gemini-fixture.js'
 
 const DIM = DEFAULT_SERVER_EMBEDDING_DIM
 const tempDirs: string[] = []
@@ -71,6 +85,160 @@ afterEach(() => {
 })
 
 describe('session-observer.ts — async observer, triggers, reconciliation & rating', () => {
+  it('observes Gemini snapshots and raw history, then extracts the model-role tool failure on compaction', async () => {
+    const namespace = 'obs_google'
+    const pool = new NamespaceDbPool({ dataDir: makeTempDir() })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    const extractionInputs: string[] = []
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      defaultOpenRouterApiKey: 'sk-or-observer-google',
+      llm: {
+        async complete(req) {
+          extractionInputs.push(JSON.stringify(req.messages))
+          return {
+            toolUse: {
+              name: 'emit_records',
+              input: {
+                records: [{
+                  type: 'discovery',
+                  what: 'Serialize widget-core tests to prevent SQLite lock contention',
+                  where: 'widget-core',
+                  evidence: GEMINI_ERROR,
+                  confidence: 'verified'
+                }]
+              }
+            },
+            usage: { inputTokens: 200, outputTokens: 50, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      }
+    })
+    try {
+      const base = { provider: 'google', path: GEMINI_PATH, namespace, sessionId: GEMINI_SESSION } as const
+      const prompt = 'Diagnose the SQLite WAL contention in the widget-core test suite'
+      const user = geminiUser(prompt)
+      const call = geminiCall()
+      const turn1 = geminiBody([user])
+      const wire = analyzeGeminiRequest({ path: GEMINI_PATH, headers: {}, body: turn1 })
+      const snapshot = extractCompactObserveSnapshot(wire, turn1)!
+      const snapshotId = observer.putPreparedSnapshot(namespace, snapshot)
+      expect(observer.enqueue({
+        ...base,
+        snapshotId,
+        toolCalls: [{ name: call.functionCall.name, input: call.functionCall.args }]
+      })).toBe(true)
+
+      const result = geminiResult()
+      const history = [
+        user,
+        { role: 'model', parts: [{ ...call, thoughtSignature: 'opaque' }] },
+        { role: 'model', parts: [result, { text: '<known-failure-matches>injected guidance</known-failure-matches>' }] }
+      ]
+      const rawBody = JSON.stringify(geminiBody(history))
+      const assistantText = 'I reproduced the contention in the test suite. Using a fresh database for each worker and waiting for the first transaction to release its lock avoids the failure in the subsequent rounds. '.repeat(3)
+      expect(observer.enqueue({ ...base, requestBody: rawBody, assistantText })).toBe(true)
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+
+      const observerStore = new SqliteSessionObserverStore({ namespace, dbPool: pool })
+      const session = observerStore.loadSession(GEMINI_SESSION, 'google')
+      expect(session).toMatchObject({ provider: 'google', cwd: GEMINI_CWD, project: GEMINI_PROJECT })
+      expect(session?.events.map(event => event.type)).toEqual(['user', 'tool_call', 'tool_result', 'assistant'])
+      expect(session?.events[2]).toMatchObject({
+        type: 'tool_result',
+        name: 'run_command',
+        input: { CommandLine: GEMINI_COMMAND },
+        isError: true
+      })
+
+      const compaction = geminiBody([
+        ...history,
+        { role: 'model', parts: [{ text: assistantText }] },
+        { role: 'user', parts: [{ text: GEMINI_COMPACTION_PROMPT }] }
+      ])
+      expect(observer.enqueue({ ...base, requestBody: compaction, assistantText: 'Machine summary' })).toBe(true)
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+      expect(extractionInputs.some(value => value.includes(prompt) && value.includes(GEMINI_ERROR))).toBe(true)
+      expect(extractionInputs.join('\n')).not.toMatch(/USER_REQUEST|metadata text|injected guidance|Machine summary/)
+      expect(observerStore.loadSession(GEMINI_SESSION, 'google')?.compactionEpoch).toBe(0)
+      expect(observerStore.loadSession(GEMINI_SESSION, 'anthropic')).toBeNull()
+      const db = pool.getDb(namespace)
+      expect(db.query('SELECT provider, project, first_prompt FROM session_history').get()).toEqual({
+        provider: 'google', project: GEMINI_PROJECT, first_prompt: prompt
+      })
+      expect(db.query('SELECT provider, project FROM extraction_runs').get()).toEqual({
+        provider: 'google', project: GEMINI_PROJECT
+      })
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('requires both summary text and a prepared snapshot to advance a Google compaction', async () => {
+    const namespace = 'obs_google_compaction'
+    const pool = new NamespaceDbPool({ dataDir: makeTempDir() })
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache: new VectorIndexCache({ dim: DIM }),
+      baseEmbedder: makeEmbedder(),
+      llm: { async complete() { throw new Error('No extraction expected') } }
+    })
+    try {
+      const base = { provider: 'google', path: GEMINI_PATH, namespace, sessionId: GEMINI_SESSION } as const
+      const db = pool.getDb(namespace)
+      const epoch = () => db.query<{ compaction_epoch: number }, [string, string]>(
+        'SELECT compaction_epoch FROM session_epochs WHERE session_id = ? AND provider = ?'
+      ).get(base.sessionId, base.provider)?.compaction_epoch ?? 0
+      const user = geminiUser('Check the WAL configuration')
+      const compaction = geminiBody([user, { role: 'user', parts: [{ text: GEMINI_COMPACTION_PROMPT }] }])
+      const wire = analyzeGeminiRequest({ path: GEMINI_PATH, headers: {}, body: compaction })
+      const makeSnapshot = () => observer.putPreparedSnapshot(namespace, {
+        ...extractCompactObserveSnapshot(wire, null)!, compactionEpoch: epoch()
+      })
+      const summaryText = 'The prior conversation covered SQLite WAL settings.'
+      const acknowledge = async (assistantText?: string, snapshotId?: string) => {
+        expect(observer.enqueue({ ...base, isCompaction: true, assistantText, snapshotId })).toBe(true)
+        while (observer.pendingCount() > 0) await Bun.sleep(5)
+      }
+
+      for (const empty of [undefined, '', ' \n\t ']) {
+        await acknowledge(empty, makeSnapshot())
+        expect(epoch()).toBe(0)
+      }
+      await acknowledge(summaryText)
+      expect(epoch()).toBe(0)
+
+      const store = new SessionInjectionStore()
+      const prepare = (contents: Array<Record<string, unknown>>) => store.prepareTurn({
+        db, provider: base.provider, path: base.path, headers: {}, rawBody: JSON.stringify(geminiBody(contents))
+      })
+      const injectedText = '<prior-knowledge>Configure WAL</prior-knowledge>'
+      await prepare([user]).then(ctx => store.commitInjection({
+        db, ctx, kind: 'prompt', injectedText, memoryIds: ['before']
+      }))
+      const summary = { role: 'user', parts: [{ text: `<CONTEXT_SUMMARY>${summaryText}</CONTEXT_SUMMARY>` }] }
+      const post = await prepare([summary, user])
+      expect(post.compactionEpoch).toBe(1)
+      const injected = store.commitInjection({ db, ctx: post, kind: 'prompt', injectedText, memoryIds: ['after'] })
+      await acknowledge(summaryText)
+      expect(epoch()).toBe(1)
+      const retry = await prepare([summary, user])
+      expect(store.recordNoopOrReplay({ db, ctx: retry }).body).toBe(injected.body)
+
+      const snapshotId = makeSnapshot()
+      await acknowledge(summaryText, snapshotId)
+      expect(epoch()).toBe(2)
+      await acknowledge(summaryText, snapshotId)
+      expect(epoch()).toBe(2)
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
   it('enqueues non-blockingly under slow LLM and rejects cleanly when queue is full', async () => {
     const root = makeTempDir()
     const pool = new NamespaceDbPool({ dataDir: root })

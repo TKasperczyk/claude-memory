@@ -38,6 +38,7 @@ import { SessionObserver, type ObserveToolCallInput } from './session-observer.j
 import { SessionInjectionStore } from './turn-injector.js'
 import { VectorIndexCache } from './vector-index.js'
 import { validSessionId } from './wire-utils.js'
+import { DEFAULT_WIRE_PATHS } from './wire-types.js'
 
 const OBSERVE_MAX_BODY_BYTES = 16 * 1024 * 1024
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000
@@ -332,9 +333,7 @@ export function createSidecarServer(
     const reqPath =
       typeof outer.path === 'string' && outer.path.trim().length > 0
         ? outer.path.trim()
-        : provider === 'anthropic'
-          ? '/v1/messages'
-          : '/codex/responses'
+        : DEFAULT_WIRE_PATHS[provider]
 
     const bodyKey = typeof outer.openRouterApiKey === 'string' ? outer.openRouterApiKey : undefined
     const bodyHasKey =

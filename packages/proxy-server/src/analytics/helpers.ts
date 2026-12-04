@@ -14,10 +14,11 @@ import { clampSafeNonNegativeInt } from '../sqlite-bm25.js'
 import {
   CODEX_WRAPPER_TAGS,
   MAX_PROMPT_PREVIEW_SCAN_CHARS,
+  stripGeminiPromptBoilerplate,
   stripInjectedAndMachineText,
   stripTagBlocksLinear
 } from '../text-sanitize.js'
-import type { WireProvider } from '../wire-types.js'
+import { isWireProvider, type WireProvider } from '../wire-types.js'
 import type { ClientKind, MeRecordPayload, MemoryVerdict } from './types.js'
 
 const LEADING_AGENTS_MD_HEADER_RE =
@@ -31,23 +32,24 @@ export interface ReadableMemoryContent {
 }
 
 export function normalizeProvider(raw: string | null | undefined): WireProvider {
-  return raw === 'openai' ? 'openai' : 'anthropic'
+  return normalizeNullableProvider(raw) ?? 'anthropic'
 }
 
 export function normalizeNullableProvider(raw: string | null | undefined): WireProvider | null {
-  if (raw === 'anthropic' || raw === 'openai') return raw
-  return null
+  return isWireProvider(raw) ? raw : null
 }
 
 export function providerToClient(provider: string | null | undefined): ClientKind | null {
   if (provider === 'anthropic') return 'claude-code'
   if (provider === 'openai') return 'codex'
+  if (provider === 'google') return 'antigravity'
   return null
 }
 
 export function clientToProvider(client: string | null | undefined): WireProvider | null {
   if (client === 'claude-code' || client === 'anthropic') return 'anthropic'
   if (client === 'codex' || client === 'openai') return 'openai'
+  if (client === 'antigravity' || client === 'google') return 'google'
   return null
 }
 
@@ -77,7 +79,7 @@ export function extractProjectDisplayName(raw: string | null | undefined): strin
 
 export function sanitizePreviewText(raw: string | null | undefined, maxChars: number): string {
   if (typeof raw !== 'string' || raw.length === 0 || maxChars <= 0) return ''
-  const stripped = stripInjectedAndMachineText(raw)
+  const stripped = stripInjectedAndMachineText(stripGeminiPromptBoilerplate(raw))
   const collapsed = stripped.replace(/\s+/g, ' ').trim()
   if (!collapsed) return ''
   return collapsed.length <= maxChars ? collapsed : collapsed.slice(0, maxChars)
@@ -146,7 +148,7 @@ export function extractHumanPromptPreview(
     stripUnclosed: true,
     replacement: '\n'
   })
-  cleaned = stripInjectedAndMachineText(cleaned)
+  cleaned = stripInjectedAndMachineText(stripGeminiPromptBoilerplate(cleaned))
   cleaned = cleaned.replace(LEADING_AGENTS_MD_HEADER_RE, '')
   const collapsed = cleaned.replace(/\s+/g, ' ').trim()
   if (!collapsed) return ''

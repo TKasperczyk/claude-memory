@@ -1228,8 +1228,9 @@ function queryOverviewSessionKpis(db: Database, windowStart: number) {
         active_sessions: number | null
         cc_sessions_in_window: number | null
         codex_sessions_in_window: number | null
+        agy_sessions_in_window: number | null
       },
-      [number, number, number, number]
+      [number, number, number, number, number]
     >(
       `SELECT
         COUNT(*) AS total_sessions,
@@ -1237,10 +1238,11 @@ function queryOverviewSessionKpis(db: Database, windowStart: number) {
         SUM(CASE WHEN h.last_activity_at >= ? AND ${SESSION_HAS_ACTIVITY_SQL} THEN 1 ELSE 0 END) AS helped_sessions_in_window,
         SUM(CASE WHEN ${ACTIVE_SESSION_EXISTS_SQL} THEN 1 ELSE 0 END) AS active_sessions,
         SUM(CASE WHEN h.last_activity_at >= ? AND h.provider = 'anthropic' THEN 1 ELSE 0 END) AS cc_sessions_in_window,
-        SUM(CASE WHEN h.last_activity_at >= ? AND h.provider = 'openai' THEN 1 ELSE 0 END) AS codex_sessions_in_window
+        SUM(CASE WHEN h.last_activity_at >= ? AND h.provider = 'openai' THEN 1 ELSE 0 END) AS codex_sessions_in_window,
+        SUM(CASE WHEN h.last_activity_at >= ? AND h.provider = 'google' THEN 1 ELSE 0 END) AS agy_sessions_in_window
        FROM session_history h`
     )
-    .get(windowStart, windowStart, windowStart, windowStart)
+    .get(windowStart, windowStart, windowStart, windowStart, windowStart)
 
   return {
     totalSessions: row?.total_sessions ?? 0,
@@ -1248,7 +1250,8 @@ function queryOverviewSessionKpis(db: Database, windowStart: number) {
     helpedSessionsInWindow: row?.helped_sessions_in_window ?? 0,
     activeSessions: row?.active_sessions ?? 0,
     claudeCodeSessions: row?.cc_sessions_in_window ?? 0,
-    codexSessions: row?.codex_sessions_in_window ?? 0
+    codexSessions: row?.codex_sessions_in_window ?? 0,
+    antigravitySessions: row?.agy_sessions_in_window ?? 0
   }
 }
 
@@ -1260,6 +1263,7 @@ function queryOverviewInjectionKpis(db: Database, windowStart: number) {
         memories_injected: number | null
         cc_injections: number | null
         codex_injections: number | null
+        agy_injections: number | null
         avg_ms: number | null
         eval_cnt: number
       },
@@ -1270,6 +1274,7 @@ function queryOverviewInjectionKpis(db: Database, windowStart: number) {
         SUM(CASE WHEN status = 'injected' THEN injected_count ELSE 0 END) AS memories_injected,
         SUM(CASE WHEN status = 'injected' AND provider = 'anthropic' THEN 1 ELSE 0 END) AS cc_injections,
         SUM(CASE WHEN status = 'injected' AND provider = 'openai' THEN 1 ELSE 0 END) AS codex_injections,
+        SUM(CASE WHEN status = 'injected' AND provider = 'google' THEN 1 ELSE 0 END) AS agy_injections,
         AVG(CASE WHEN kind = 'prompt' AND status NOT IN ('empty_prompt', 'trivial_prompt') THEN total_ms END) AS avg_ms,
         COUNT(*) AS eval_cnt
        FROM session_injection_events
@@ -1298,6 +1303,7 @@ function queryOverviewInjectionKpis(db: Database, windowStart: number) {
     memoriesInjectedInWindow: injStats?.memories_injected ?? 0,
     claudeCodeInjections: injStats?.cc_injections ?? 0,
     codexInjections: injStats?.codex_injections ?? 0,
+    antigravityInjections: injStats?.agy_injections ?? 0,
     avgRetrievalMs
   }
 }
@@ -1863,6 +1869,10 @@ export function getMemoryOverview(params: GetMemoryOverviewParams): MemoryOvervi
         codex: {
           sessions: sessions.codexSessions,
           injections: injections.codexInjections
+        },
+        antigravity: {
+          sessions: sessions.antigravitySessions,
+          injections: injections.antigravityInjections
         }
       },
       tokensBySource: tokens.tokensBySource
