@@ -180,17 +180,50 @@ export function extractAnthropicMessageText(content: unknown): { rawText: string
   return extractTextContent(content, ANTHROPIC_TEXT_BLOCK_TYPES)
 }
 
+export function findLastAnthropicNonSystemIndex(messages: unknown[]): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]
+    if (isPlainObject(msg) && msg.role === 'system') continue
+    return i
+  }
+  return -1
+}
+
 export function extractAnthropicCwd(systemText: string, messages?: unknown[]): string | undefined {
   if (systemText) {
     for (const inner of extractTaggedBlocksLinear(systemText, 'env')) {
       const envCwd = matchAnthropicCwdLine(inner, { requirePrimaryLabel: false, requirePlausiblePath: false })
       if (envCwd) return envCwd
     }
+  }
+
+  // Claude Code 2.1.334+ (inline-tools / mid-conversation-tool-changes) places
+  // `# Environment` / `Primary working directory:` in an inline `role: 'system'`
+  // entry in `messages[]` (array of text blocks on turn 1, plain string on turn 2+).
+  // Check this structured source before the unrestricted top-level `systemText`
+  // fallback so example prose like `Working directory: /example/repo` cannot shadow it.
+  if (Array.isArray(messages)) {
+    for (const msg of messages) {
+      if (!isPlainObject(msg) || msg.role !== 'system') continue
+      const { rawText } = extractAnthropicMessageText(msg.content)
+      if (!rawText) continue
+      for (const inner of extractTaggedBlocksLinear(rawText, 'env')) {
+        const cwd = matchAnthropicCwdLine(inner, { requirePrimaryLabel: true, requirePlausiblePath: true })
+        if (cwd) return cwd
+      }
+      if (ANTHROPIC_ENVIRONMENT_HEADING_RE.test(rawText)) {
+        const cwd = matchAnthropicCwdLine(rawText, { requirePrimaryLabel: true, requirePlausiblePath: true })
+        if (cwd) return cwd
+      }
+    }
+  }
+
+  if (systemText) {
     const systemCwd = matchAnthropicCwdLine(systemText, { requirePrimaryLabel: false, requirePlausiblePath: false })
     if (systemCwd) return systemCwd
   }
 
-  // Claude Code 2.1.332+ places `# Environment` / `Primary working directory:` inside a
+  // Claude Code 2.1.332-2.1.333 placed `# Environment` / `Primary working directory:` inside a
   // `<system-reminder>` block in `messages[0]` rather than `body.system`. Restrict strictly
   // to `messages[0]` and require the `# Environment` heading + `Primary working directory:`
   // label so arbitrary reminders or later user turns cannot spoof project attribution.
@@ -285,8 +318,10 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
   const envText = extractAnthropicEnvBlock(systemText)
   const portableProject = normalizePortableProject(cwd, envText ? { text: envText } : undefined)
 
-  const itemCount = messages.length
-  const progressBytes = estimateProgressBytes(messages)
+  const nonSystemMessages = messages.filter(m => !(isPlainObject(m) && m.role === 'system'))
+  const itemCount = nonSystemMessages.length
+  const progressBytes = estimateProgressBytes(nonSystemMessages)
+  const lastNonSystemIdx = findLastAnthropicNonSystemIndex(messages)
 
   // Always collect anchor targets so replay works on compaction, replay_only,
   // non-streaming retries, missing tools, structured output, and subagents.
@@ -305,7 +340,7 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     const { rawText, cleanText } = extractAnthropicMessageText(msg.content)
     if (cleanText.length > 0) {
       const anchor = collector.addPromptAnchor(cleanText, msg)
-      if (i === messages.length - 1) {
+      if (i === lastNonSystemIdx) {
         lastPromptInfo = {
           rawText,
           cleanText,
@@ -391,7 +426,7 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     progressBytes
   }
 
-  const last = messages.length > 0 ? messages[messages.length - 1] : null
+  const last = lastNonSystemIdx >= 0 ? messages[lastNonSystemIdx] : null
   if (!isPlainObject(last) || last.role !== 'user') {
     return { ...baseEligible, kind: 'replay' }
   }
@@ -431,7 +466,7 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
       rawText: lastPromptInfo.rawText,
       occurrenceIdx: lastPromptInfo.occurrenceIdx,
       anchorKey: lastPromptInfo.anchorKey,
-      turns: extractLastTurns(messages.slice(0, -1), 4, {
+      turns: extractLastTurns(messages.slice(0, lastNonSystemIdx), 4, {
         isUser: msg => msg.role === 'user',
         isAssistant: msg => msg.role === 'assistant',
         extractCleanText: msg => extractAnthropicMessageText(msg.content).cleanText

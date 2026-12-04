@@ -5,6 +5,7 @@ import {
   extractAnthropicCwd
 } from '../src/anthropic-parser.js'
 import { extractCompactObserveSnapshot } from '../src/wire-utils.js'
+import { extractEventsFromObservePayload } from '../src/session-wire-mapper.js'
 
 function makeAnthropicBody(
   messages: Array<Record<string, unknown>>,
@@ -871,5 +872,343 @@ describe('anthropic-parser.ts — Claude Code /v1/messages analysis & in-place m
         { role: 'user', content: '<system-reminder>\n# Environment\n - Primary working directory: not-a-path\n</system-reminder>' }
       ])
     ).toBeUndefined()
+  })
+
+  it('handles Claude Code 2.1.334+ inline role=system messages for CWD extraction, turn classification, failure lookup, and observe cursors', () => {
+    // Turn 1: messages[0] is user prompt, messages[1] is inline role=system array with # Environment
+    const userMsg0 = {
+      role: 'user',
+      content: [
+        { type: 'text', text: '<system-reminder>\n# gitStatus\nCurrent branch: main\n</system-reminder>' },
+        { type: 'text', text: 'How does the memory bridge handle retries?' }
+      ]
+    }
+    const turn1Body = makeAnthropicBody(
+      [
+        userMsg0,
+        {
+          role: 'system',
+          content: [
+            {
+              type: 'text',
+              text: [
+                '# Environment',
+                'You have been invoked in the following environment: ',
+                ' - Primary working directory: /mnt/Programming/ai-proxy',
+                ' - Is a git repository: true',
+                ' - Platform: linux'
+              ].join('\n')
+            }
+          ]
+        }
+      ],
+      {
+        system: [{ type: 'text', text: 'You are Claude Code.\n# Environment' }]
+      }
+    )
+
+    const turn1 = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: { ...baseHeaders, 'user-agent': 'claude-cli/2.1.335 (external, cli)' },
+      body: turn1Body
+    })
+    expect(turn1.eligible).toBe(true)
+    expect(turn1.kind).toBe('prompt')
+    expect(turn1.cwd).toBe('/mnt/Programming/ai-proxy')
+    expect(turn1.portableProject).toEqual({
+      scope: 'project',
+      project: 'repo:ai-proxy',
+      cwd: '/mnt/Programming/ai-proxy'
+    })
+    expect(turn1.prompt?.cleanText).toBe('How does the memory bridge handle retries?')
+    expect(turn1.prompt?.turns).toEqual([])
+
+    const turn1Snap = extractCompactObserveSnapshot(turn1, turn1Body, '/v1/messages')
+    expect(turn1Snap?.cwd).toBe('/mnt/Programming/ai-proxy')
+    expect(turn1Snap?.portableProject.project).toBe('repo:ai-proxy')
+
+    // Turn 2: messages[1] role=system becomes a plain string; failed Bash tool_result followed by trailing role=system
+    const sysMsgStr = {
+      role: 'system',
+      content: '# Environment\nYou have been invoked in the following environment:\n - Primary working directory: /mnt/Programming/ai-proxy\n - Platform: linux'
+    }
+    const turn2FailBody = makeAnthropicBody(
+      [
+        userMsg0,
+        sysMsgStr,
+        {
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'toolu_cc335', name: 'Bash', input: { command: 'bun test' } }
+          ]
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'toolu_cc335', is_error: true, content: 'error: ECONNREFUSED' }
+          ]
+        },
+        {
+          role: 'system',
+          content: [{ type: 'text', text: 'ToolSearch is no longer available. Tools are loaded inline.' }]
+        }
+      ],
+      {
+        system: [{ type: 'text', text: 'You are Claude Code.' }]
+      }
+    )
+
+    const turn2Fail = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: { ...baseHeaders, 'user-agent': 'claude-cli/2.1.335 (external, cli)' },
+      body: turn2FailBody
+    })
+    expect(turn2Fail.eligible).toBe(true)
+    expect(turn2Fail.kind).toBe('failure')
+    expect(turn2Fail.cwd).toBe('/mnt/Programming/ai-proxy')
+    expect(turn2Fail.failure?.toolUseId).toBe('toolu_cc335')
+    expect(turn2Fail.failure?.command).toBe('bun test')
+
+    // Turn 3: follow-up user prompt followed by trailing role=system extracts prior turns cleanly
+    const turn3PromptBody = makeAnthropicBody(
+      [
+        userMsg0,
+        sysMsgStr,
+        { role: 'assistant', content: [{ type: 'text', text: 'It retries on 429.' }] },
+        { role: 'user', content: [{ type: 'text', text: 'What about timeouts?' }] },
+        { role: 'system', content: 'ToolSearch is no longer available.' }
+      ],
+      { system: [{ type: 'text', text: 'You are Claude Code.' }] }
+    )
+    const turn3Prompt = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: { ...baseHeaders, 'user-agent': 'claude-cli/2.1.335 (external, cli)' },
+      body: turn3PromptBody
+    })
+    expect(turn3Prompt.kind).toBe('prompt')
+    expect(turn3Prompt.prompt?.cleanText).toBe('What about timeouts?')
+    expect(turn3Prompt.prompt?.turns).toEqual([
+      { user: 'How does the memory bridge handle retries?', assistant: 'It retries on 429.' }
+    ])
+
+    // Inline role=system without # Environment heading or plausible path is ignored
+    expect(
+      extractAnthropicCwd('', [
+        { role: 'system', content: 'Primary working directory: /no/heading' }
+      ])
+    ).toBeUndefined()
+    expect(
+      extractAnthropicCwd('', [
+        { role: 'system', content: '# Environment\n - Primary working directory: not-a-path' }
+      ])
+    ).toBeUndefined()
+
+    // Observe mapper across raw Turn 1 [U0, S1] -> raw Turn 2 [U0, S1_mutated, A1, U2, S_tail]
+    const obs1 = extractEventsFromObservePayload(
+      {
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cc335',
+        namespace: 'ns-cc335',
+        requestBody: turn1Body,
+        assistantText: 'It retries on 429.'
+      },
+      { existingEventCount: 0, nowMs: 1000 }
+    )
+    expect(obs1.cwd).toBe('/mnt/Programming/ai-proxy')
+    expect(obs1.project).toBe('repo:ai-proxy')
+    expect(obs1.events.map(e => e.type)).toEqual(['user', 'assistant'])
+    expect(obs1.ingestCursor?.msgCount).toBe(1)
+
+    const obs2 = extractEventsFromObservePayload(
+      {
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cc335',
+        namespace: 'ns-cc335',
+        requestBody: turn3PromptBody,
+        assistantText: 'Prepare times out at 3.5s.'
+      },
+      {
+        existingEventCount: obs1.events.length,
+        hasPriorWatermark: true,
+        lastIngestedMsgCount: obs1.ingestCursor?.msgCount,
+        lastIngestedTailHash: obs1.ingestCursor?.tailHash,
+        lastEventWasAssistantOrToolCall: true,
+        nowMs: 2000
+      }
+    )
+    expect(obs2.cwd).toBe('/mnt/Programming/ai-proxy')
+    expect(obs2.project).toBe('repo:ai-proxy')
+    // Must skip S1 and already-observed A1, ingest U2 + A2 without duplicating A1 or dropping U2 behind S_tail
+    expect(obs2.events.map(e => ({ type: e.type, text: 'text' in e ? e.text : undefined }))).toEqual([
+      { type: 'user', text: 'What about timeouts?' },
+      { type: 'assistant', text: 'Prepare times out at 3.5s.' }
+    ])
+
+    // Continuing session without cursor fallback still lands on last non-system message, never trailing role=system
+    const obsFallback = extractEventsFromObservePayload(
+      {
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-cc335',
+        namespace: 'ns-cc335',
+        requestBody: turn3PromptBody,
+        assistantText: 'Fallback reply'
+      },
+      { existingEventCount: 2, hasPriorWatermark: true, nowMs: 3000 }
+    )
+    expect(obsFallback.events.map(e => ({ type: e.type, text: 'text' in e ? e.text : undefined }))).toEqual([
+      { type: 'user', text: 'What about timeouts?' },
+      { type: 'assistant', text: 'Fallback reply' }
+    ])
+
+    // Precedence: inline role=system # Environment beats generic top-level prose, while top-level <env> still wins
+    expect(
+      extractAnthropicCwd(
+        'Example docs:\nWorking directory: /example/repo',
+        [userMsg0, sysMsgStr]
+      )
+    ).toBe('/mnt/Programming/ai-proxy')
+    expect(
+      extractAnthropicCwd(
+        '<env>\nPrimary working directory: /legacy/env-repo\n</env>',
+        [userMsg0, sysMsgStr]
+      )
+    ).toBe('/legacy/env-repo')
+
+    // progressBytes and itemCount exclude inline role=system so a large env block cannot mask anchorless rewind
+    const largeSys = { role: 'system', content: `# Environment\n - Primary working directory: /mnt/Programming/ai-proxy\n${'x'.repeat(3400)}` }
+    const preRewind = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: { ...baseHeaders, 'user-agent': 'claude-cli/2.1.335 (external, cli)' },
+      body: makeAnthropicBody([
+        { role: 'user', content: 'A'.repeat(900) },
+        largeSys,
+        { role: 'assistant', content: 'B'.repeat(900) },
+        { role: 'user', content: 'next' }
+      ])
+    })
+    const postRewind = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: { ...baseHeaders, 'user-agent': 'claude-cli/2.1.335 (external, cli)' },
+      body: makeAnthropicBody([
+        { role: 'user', content: 'summary' },
+        largeSys
+      ])
+    })
+    expect(preRewind.itemCount).toBe(3)
+    expect(postRewind.itemCount).toBe(1)
+    expect(postRewind.progressBytes).toBeLessThan(preRewind.progressBytes * 0.5)
+
+    // Raw <-> compact cursor parity with 2 inline role=system entries + consecutive identical "continue" prompts
+    const longPrompt = 'P'.repeat(34_000)
+    const rawContinue1Body = makeAnthropicBody([
+      { role: 'user', content: longPrompt },
+      largeSys,
+      { role: 'assistant', content: 'reply 0' },
+      { role: 'user', content: 'continue' },
+      { role: 'system', content: 'ToolSearch notice' }
+    ])
+    const rawContinue2Body = makeAnthropicBody([
+      { role: 'user', content: longPrompt },
+      largeSys,
+      { role: 'assistant', content: 'reply 0' },
+      { role: 'user', content: 'continue' },
+      { role: 'system', content: 'ToolSearch notice' },
+      { role: 'assistant', content: 'reply 1' },
+      { role: 'user', content: 'continue' }
+    ])
+    const snap1 = extractCompactObserveSnapshot(
+      analyzeAnthropicRequest({ path: '/v1/messages', headers: baseHeaders, body: rawContinue1Body }),
+      rawContinue1Body,
+      '/v1/messages'
+    )
+    const snap2 = extractCompactObserveSnapshot(
+      analyzeAnthropicRequest({ path: '/v1/messages', headers: baseHeaders, body: rawContinue2Body }),
+      rawContinue2Body,
+      '/v1/messages'
+    )
+
+    // Raw -> Compact: must NOT drop second "continue"
+    const rawToCompact1 = extractEventsFromObservePayload(
+      { provider: 'anthropic', path: '/v1/messages', sessionId: 'sess-rc', namespace: 'ns-rc', requestBody: rawContinue1Body, assistantText: 'reply 1' },
+      { existingEventCount: 0, nowMs: 1000 }
+    )
+    const rawToCompact2 = extractEventsFromObservePayload(
+      { provider: 'anthropic', path: '/v1/messages', sessionId: 'sess-rc', namespace: 'ns-rc', assistantText: 'reply 2' },
+      {
+        existingEventCount: rawToCompact1.events.length,
+        hasPriorWatermark: true,
+        lastIngestedMsgCount: rawToCompact1.ingestCursor?.msgCount,
+        lastIngestedTailHash: rawToCompact1.ingestCursor?.tailHash,
+        lastEventWasAssistantOrToolCall: true,
+        snapshot: snap2,
+        nowMs: 2000
+      }
+    )
+    expect(rawToCompact2.events.map(e => ({ type: e.type, text: 'text' in e ? e.text : undefined }))).toEqual([
+      { type: 'user', text: 'continue' },
+      { type: 'assistant', text: 'reply 2' }
+    ])
+
+    // Compact -> Raw: must NOT duplicate earlier "continue" or "reply 1"
+    const compactToRaw1 = extractEventsFromObservePayload(
+      { provider: 'anthropic', path: '/v1/messages', sessionId: 'sess-cr', namespace: 'ns-cr', assistantText: 'reply 1' },
+      { existingEventCount: 0, snapshot: snap1, nowMs: 1000 }
+    )
+    const compactToRaw2 = extractEventsFromObservePayload(
+      { provider: 'anthropic', path: '/v1/messages', sessionId: 'sess-cr', namespace: 'ns-cr', requestBody: rawContinue2Body, assistantText: 'reply 2' },
+      {
+        existingEventCount: compactToRaw1.events.length,
+        hasPriorWatermark: true,
+        lastIngestedMsgCount: compactToRaw1.ingestCursor?.msgCount,
+        lastIngestedTailHash: compactToRaw1.ingestCursor?.tailHash,
+        lastEventWasAssistantOrToolCall: true,
+        nowMs: 2000
+      }
+    )
+    expect(compactToRaw2.events.map(e => ({ type: e.type, text: 'text' in e ? e.text : undefined }))).toEqual([
+      { type: 'user', text: 'continue' },
+      { type: 'assistant', text: 'reply 2' }
+    ])
+
+    // 34,000-char prompt raw -> compact cursor match preserves intervening turn
+    const longTurn1Raw = makeAnthropicBody([{ role: 'user', content: longPrompt }, largeSys])
+    const longTurn2Raw = makeAnthropicBody([
+      { role: 'user', content: longPrompt },
+      largeSys,
+      { role: 'assistant', content: 'long reply 0' },
+      { role: 'user', content: 'intervening turn' },
+      { role: 'assistant', content: 'intervening reply' },
+      { role: 'user', content: 'final turn' }
+    ])
+    const longTurn2Snap = extractCompactObserveSnapshot(
+      analyzeAnthropicRequest({ path: '/v1/messages', headers: baseHeaders, body: longTurn2Raw }),
+      longTurn2Raw,
+      '/v1/messages'
+    )
+    const longObs1 = extractEventsFromObservePayload(
+      { provider: 'anthropic', path: '/v1/messages', sessionId: 'sess-long', namespace: 'ns-long', requestBody: longTurn1Raw, assistantText: 'long reply 0' },
+      { existingEventCount: 0, nowMs: 1000 }
+    )
+    const longObs2 = extractEventsFromObservePayload(
+      { provider: 'anthropic', path: '/v1/messages', sessionId: 'sess-long', namespace: 'ns-long', assistantText: 'final reply' },
+      {
+        existingEventCount: longObs1.events.length,
+        hasPriorWatermark: true,
+        lastIngestedMsgCount: longObs1.ingestCursor?.msgCount,
+        lastIngestedTailHash: longObs1.ingestCursor?.tailHash,
+        lastEventWasAssistantOrToolCall: true,
+        snapshot: longTurn2Snap,
+        nowMs: 2000
+      }
+    )
+    expect(longObs2.events.map(e => ({ type: e.type, text: 'text' in e ? e.text : undefined }))).toEqual([
+      { type: 'user', text: 'intervening turn' },
+      { type: 'assistant', text: 'intervening reply' },
+      { type: 'user', text: 'final turn' },
+      { type: 'assistant', text: 'final reply' }
+    ])
   })
 })

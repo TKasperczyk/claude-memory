@@ -300,6 +300,7 @@ describe('shared @claude-memory/core exports', () => {
     expect(serverPrompt).not.toContain('coding assistant transcripts')
     expect(serverPrompt).toContain('Admission test (CRITICAL)')
     expect(serverPrompt).toContain('Zero records is the normal result for most windows.')
+    expect(serverPrompt).toContain('Drop candidates tied to ad-hoc operational sweeps')
     expect(serverPrompt).not.toContain('"ephemeral":')
     expect(DEFAULT_MAINTENANCE_SETTINGS.lowUsageHighRetrievalMin).toBe(10)
 

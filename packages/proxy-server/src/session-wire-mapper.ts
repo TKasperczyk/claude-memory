@@ -36,6 +36,7 @@ import {
 import { stripInjectedAndMachineText } from './text-sanitize.js'
 import type { WireProvider } from './wire-types.js'
 import {
+  COMPACT_MAX_TEXT_CHARS,
   codexOutputFailed,
   detectCompactionFromWire,
   extractGeminiResponse,
@@ -163,10 +164,45 @@ export function extractProjectMetaFromPayload(
   return extractProjectMetaFromBody(payload.provider, body)
 }
 
+function normalizedAnthropicCursorText(content: unknown): string {
+  if (typeof content === 'string') {
+    return sanitizeCompactText(content, COMPACT_MAX_TEXT_CHARS).trim()
+  }
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (isPlainObject(block) && block.type === 'text' && typeof block.text === 'string') {
+      const text = sanitizeCompactText(block.text, COMPACT_MAX_TEXT_CHARS)
+      if (text) parts.push(text)
+    }
+  }
+  return parts.join('\n').trim()
+}
+
+function isRetainedAnthropicConversationMessage(msg: unknown): msg is Record<string, unknown> {
+  if (!isPlainObject(msg) || (msg.role !== 'user' && msg.role !== 'assistant')) return false
+  if (typeof msg.content === 'string') {
+    return sanitizeCompactText(msg.content, COMPACT_MAX_TEXT_CHARS).length > 0
+  }
+  if (!Array.isArray(msg.content)) return false
+  for (const block of msg.content) {
+    if (!isPlainObject(block) || typeof block.type !== 'string') continue
+    if (block.type === 'text' && typeof block.text === 'string') {
+      if (sanitizeCompactText(block.text, COMPACT_MAX_TEXT_CHARS).length > 0) return true
+    } else if (
+      ((block.type === 'tool_use' || block.type === 'server_tool_use') && typeof block.name === 'string')
+      || block.type === 'tool_result'
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 export function computeAnthropicMessageHash(msg: unknown): string {
   if (!isPlainObject(msg)) return sha256Hex('invalid')
   const role = typeof msg.role === 'string' ? msg.role : ''
-  const { cleanText } = extractAnthropicMessageText(msg.content)
+  const cleanText = normalizedAnthropicCursorText(msg.content)
   const blockSigs: string[] = []
   if (Array.isArray(msg.content)) {
     for (const block of msg.content) {
@@ -182,7 +218,7 @@ export function computeAnthropicMessageHash(msg: unknown): string {
         if (toolUseId) {
           blockSigs.push(`tr:${toolUseId}`)
         } else {
-          const outText = extractAnthropicToolResultText(block.content, { sanitize: true }).slice(0, 256)
+          const outText = sanitizeCompactText(extractAnthropicToolResultText(block.content), 256)
           blockSigs.push(`tr::${outText}`)
         }
       }
@@ -373,10 +409,14 @@ export function extractEventsFromObservePayload(
 
   if (body) {
     if (payload.provider === 'anthropic') {
-      const messages = Array.isArray(body.messages) ? body.messages : []
+      const rawMessages = Array.isArray(body.messages) ? body.messages : []
+      // Project onto the same user/assistant conversation sequence retained by
+      // compactAnthropicMessages so raw and snapshot observe calls share identical
+      // ordinals and hashes even across inline `role: 'system'` entries.
+      const messages = rawMessages.filter(isRetainedAnthropicConversationMessage)
       const toolUseMap = buildAnthropicToolUseMap(messages)
 
-      let startIdx = 0
+      let startIdx = messages.length
       if (messages.length > 0) {
         ingestCursor = {
           msgCount: messages.length,
@@ -397,8 +437,7 @@ export function extractEventsFromObservePayload(
             if (
               startIdx < messages.length
               && lastEventWasAssistantOrToolCall
-              && isPlainObject(messages[startIdx])
-              && (messages[startIdx] as Record<string, unknown>).role === 'assistant'
+              && messages[startIdx]!.role === 'assistant'
             ) {
               startIdx += 1
             }
@@ -407,12 +446,12 @@ export function extractEventsFromObservePayload(
             startIdx = 0
           } else {
             // Unmatched tail with same/larger array length -> fall back safely to latest turn.
-            startIdx = Math.max(0, messages.length - 1)
+            startIdx = messages.length - 1
           }
         } else {
           startIdx = !isResumedOrContinuing && messages.length > 1
             ? 0
-            : Math.max(0, messages.length - 1)
+            : messages.length - 1
         }
       }
 

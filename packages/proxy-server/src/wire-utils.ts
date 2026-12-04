@@ -31,7 +31,7 @@ export const SUBAGENT_HEADER_NAMES = [
 export const SHELL_TOOL_NAME_RE =
   /^(?:bash|shell|shell_command|run_command|exec(?:ute)?(?:_command)?|terminal)$/i
 
-const COMPACT_MAX_TEXT_CHARS = 32 * 1024
+export const COMPACT_MAX_TEXT_CHARS = 32 * 1024
 const COMPACT_MAX_TOOL_INPUT_CHARS = 16 * 1024
 const COMPACT_MAX_SNAPSHOT_CHARS = 512 * 1024
 const BASE64_DATA_URI_RE = /data:[^;\s,"']+;base64,[A-Za-z0-9+/=]{64,}/g

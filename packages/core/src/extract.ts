@@ -157,6 +157,7 @@ Zero records is the normal result for most windows.
 Keep: user corrections and standing preferences; cause-and-fix for errors that will recur; where things live (not their contents); constraints that contradict a reasonable assumption; repeatable procedures in final form.
 Scope defaults to project. Global only for third-party tool behavior true on any machine. Anything naming this machine's paths, hosts or credentials is environment.
 Never store secret values or personal data about third parties.
+Drop candidates tied to ad-hoc operational sweeps, throwaway or dated scripts/directories (e.g. ~/onboard-YYYY-MM-DD-*/, one-off fixes.json or result.json outputs), or single-run item/case numbers and personal names. If an operational session uncovers a genuinely reusable tool/system rule or permanent location, keep only that durable rule or location without one-off IDs, throwaway filenames, or personal names; drop candidates that cannot stand without them.
 ${staticDocsRule}
 CRITICAL - Source Evidence (Citation Anchor):
 - EVERY record MUST include a sourceExcerpt field that anchors the record to supporting session evidence.
@@ -571,8 +572,8 @@ Extraction guidance:
 Apply the admission test strictly to every candidate — returning [] is the normal outcome for most windows. Emit at most 4 records.
 1) CommandRecord: non-obvious shell commands with special flags/options whose outcome solved a recurring problem (skip routine build/test/git/read commands).
 2) ErrorRecord: exact recurring error text + verified root cause and fix.
-3) DiscoveryRecord: durable, non-code-derivable facts that pass all 4 admission questions (user corrections/standing preferences, where external things live, surprising runtime constraints). Do NOT record work-in-progress state, commit/PR narration, code inventories, line numbers, or one-off experiments.
-4) ProcedureRecord: multi-step repeatable procedures in their final verified form.
+3) DiscoveryRecord: durable, non-code-derivable facts that pass all 4 admission questions (user corrections/standing preferences, where external things live, surprising runtime constraints). Do NOT record work-in-progress state, commit/PR narration, code inventories, line numbers, one-off experiments/operational runs, or case-specific IDs/names.
+4) ProcedureRecord: multi-step repeatable procedures for durable tools/systems in their final verified form (not throwaway or dated one-off sweep scripts).
 5) WarningRecord: concrete anti-pattern ("avoid" / "useInstead" / "reason" / "severity") where a reasonable approach fails unexpectedly.
 
 Formatting rules:
