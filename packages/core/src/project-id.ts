@@ -5,10 +5,36 @@ export interface PortableProject {
   remoteSlug?: string
 }
 
-const POSIX_CATCH_ALL_EXACT = new Set(['/', '/root', '/home', '/Users', '~'])
+const POSIX_CATCH_ALL_EXACT = new Set([
+  '/',
+  '/root',
+  '/home',
+  '/Users',
+  '~',
+  '/mnt',
+  '/media',
+  '/opt',
+  '/srv',
+  '/var'
+])
+const POSIX_HOME_CATCH_ALL_SUBDIR_RE =
+  /^(?:~|\/root|\/(?:home|Users)\/[^/]+)\/(?:Downloads|Desktop|Documents|Programming|Projects|Repos|Workspaces|tmp)$/i
+const POSIX_MNT_CATCH_ALL_SUBDIR_RE = /^\/mnt\/(?:Programming|Projects|Repos|Workspaces)$/i
 const CLAUDE_WORKTREE_SEGMENT_RE = /\/\.claude\/worktrees\/[^/]+(?:\/.*)?$/
+const MANUAL_WORKTREE_BASENAME_RE = /^([a-zA-Z0-9._][a-zA-Z0-9._-]*?)(?:-worktree(?:-[^/]+)?|-wt-[^/]+)$/i
 const EPHEMERAL_SWARM_WORKTREE_RE =
   /(?:^|\/)(?:\.cache\/)?(?:codex-swarm|claude-swarm|antigravity-swarm)(?:\/worktrees|-worktrees)\/[0-9a-f]{6,}(?:\/.*)?$/i
+
+function stripManualWorktreeSuffix(rawBasename: string, remoteRepoName?: string | null): string {
+  if (remoteRepoName && remoteRepoName.toLowerCase() === rawBasename.toLowerCase()) {
+    return rawBasename
+  }
+  const match = MANUAL_WORKTREE_BASENAME_RE.exec(rawBasename)
+  if (!match?.[1] || match[1].toLowerCase() === 'git') {
+    return rawBasename
+  }
+  return match[1]
+}
 
 /**
  * Pure string path normalization (POSIX + Windows drive paths + `~` home-relative),
@@ -69,20 +95,19 @@ export function isCatchAllDirectory(dirPath: string): boolean {
   if (!cleaned) return true
 
   if (POSIX_CATCH_ALL_EXACT.has(cleaned)) return true
-  if (cleaned === '~/Downloads' || cleaned === '~/Desktop') return true
+  if (POSIX_HOME_CATCH_ALL_SUBDIR_RE.test(cleaned)) return true
+  if (POSIX_MNT_CATCH_ALL_SUBDIR_RE.test(cleaned)) return true
 
-  // /home/<user>, /home/<user>/Downloads, /home/<user>/Desktop
-  if (/^\/home\/[^/]+(?:\/(?:Downloads|Desktop))?$/.test(cleaned)) return true
-
-  // /Users/<user>, /Users/<user>/Downloads, /Users/<user>/Desktop
-  if (/^\/Users\/[^/]+(?:\/(?:Downloads|Desktop))?$/.test(cleaned)) return true
+  // /home/<user> and /Users/<user>
+  if (/^\/(?:home|Users)\/[^/]+$/.test(cleaned)) return true
 
   // Temp directories
   if (/^\/(?:private\/)?(?:var\/)?tmp(?:\/.*)?$/.test(cleaned)) return true
 
   // Windows catch-all directories (case-insensitive)
   if (/^[a-z]:\/$/i.test(cleaned)) return true
-  if (/^[a-z]:\/users\/[^/]+(?:\/(?:downloads|desktop))?$/i.test(cleaned)) return true
+  if (/^[a-z]:\/users\/[^/]+(?:\/(?:downloads|desktop|documents|programming|projects|repos|workspaces|temp|tmp))?$/i.test(cleaned)) return true
+  if (/^[a-z]:\/(?:programming|projects|repos|workspaces)$/i.test(cleaned)) return true
   if (/^[a-z]:\/(?:windows\/)?temp(?:\/.*)?$/i.test(cleaned)) return true
 
   return false
@@ -136,7 +161,16 @@ export function normalizePortableProject(
 ): PortableProject {
   if (typeof dirPath === 'string') {
     const rawTrimmed = dirPath.trim()
-    if (rawTrimmed.startsWith('repo:') || rawTrimmed.startsWith('git:')) {
+    if (rawTrimmed.startsWith('repo:')) {
+      const repoBody = rawTrimmed.slice(5)
+      const remoteSlugHint = hints?.text ? extractGitRemoteSlug(hints.text) : null
+      const remoteRepoNameHint = remoteSlugHint?.split('/').filter(Boolean).pop() ?? null
+      return {
+        scope: 'project',
+        project: `repo:${stripManualWorktreeSuffix(repoBody, remoteRepoNameHint)}`
+      }
+    }
+    if (rawTrimmed.startsWith('git:')) {
       return {
         scope: 'project',
         project: rawTrimmed
@@ -154,17 +188,15 @@ export function normalizePortableProject(
   }
 
   const remoteSlug = hints?.text ? extractGitRemoteSlug(hints.text) : null
+  const remoteRepoName = remoteSlug?.split('/').filter(Boolean).pop() ?? null
 
   if (EPHEMERAL_SWARM_WORKTREE_RE.test(cleaned)) {
-    if (remoteSlug) {
-      const repoName = remoteSlug.split('/').filter(Boolean).pop()
-      if (repoName) {
-        return {
-          scope: 'project',
-          project: `repo:${repoName}`,
-          cwd: cleaned,
-          remoteSlug
-        }
+    if (remoteRepoName) {
+      return {
+        scope: 'project',
+        project: `repo:${remoteRepoName}`,
+        cwd: cleaned,
+        ...(remoteSlug ? { remoteSlug } : {})
       }
     }
     return {
@@ -188,14 +220,15 @@ export function normalizePortableProject(
   }
 
   const segments = effectivePath.split('/').filter(Boolean)
-  const basename = segments[segments.length - 1]
-  if (!basename) {
+  const rawBasename = segments[segments.length - 1]
+  if (!rawBasename) {
     return {
       scope: 'environment',
       project: '',
       cwd: cleaned
     }
   }
+  const basename = stripManualWorktreeSuffix(rawBasename, remoteRepoName)
 
   return {
     scope: 'project',
@@ -211,7 +244,7 @@ export function formatPortableProjectLabel(project: string): string {
   if (!trimmed) return ''
 
   if (trimmed.startsWith('repo:')) {
-    return trimmed.slice(5)
+    return stripManualWorktreeSuffix(trimmed.slice(5))
   }
 
   if (trimmed.startsWith('git:')) {
@@ -227,6 +260,13 @@ export function formatPortableProjectLabel(project: string): string {
   }
 
   const cleaned = cleanPath(trimmed)
-  const segments = cleaned.split('/').filter(Boolean)
-  return segments[segments.length - 1] ?? ''
+  const effectivePath = CLAUDE_WORKTREE_SEGMENT_RE.test(cleaned)
+    ? cleaned.replace(CLAUDE_WORKTREE_SEGMENT_RE, '')
+    : cleaned
+  if (!effectivePath || isCatchAllDirectory(effectivePath)) {
+    return ''
+  }
+  const segments = effectivePath.split('/').filter(Boolean)
+  const rawBasename = segments[segments.length - 1]
+  return rawBasename ? stripManualWorktreeSuffix(rawBasename) : ''
 }

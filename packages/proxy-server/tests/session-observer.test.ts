@@ -3335,4 +3335,356 @@ describe('session-observer.ts — async observer, triggers, reconciliation & rat
       pool.closeAll()
     }
   })
+
+  it('advances watermark with zero overlap on deterministic provider refusal without retrying', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    let now = 1_760_000_000_000
+    const clock = { now: () => now }
+
+    const seenPrompts: string[] = []
+    const llm: LlmTransport = {
+      async complete(req) {
+        const prompt = req.messages.map(m => m.content).join('\n')
+        seenPrompts.push(prompt)
+        if (prompt.includes('TRIGGER_REFUSAL_PAYLOAD')) {
+          return {
+            text: '',
+            usage: { inputTokens: 120, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'refusal'
+          }
+        }
+        return {
+          toolUse: {
+            name: 'emit_records',
+            input: {
+              records: [
+                {
+                  type: 'discovery',
+                  scope: 'project',
+                  project: 'repo:clean-app',
+                  what: 'Clean chunk after refused chunk still extracts normally',
+                  where: 'src/clean.ts',
+                  evidence: 'Verified after refusal watermark advance',
+                  confidence: 'verified',
+                  sourceExcerpt: 'CLEAN_FOLLOWUP_TURN'
+                }
+              ]
+            }
+          },
+          usage: { inputTokens: 80, outputTokens: 25, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      clock,
+      idleMs: 60_000,
+      failureBackoffBaseMs: 60_000,
+      failureBackoffMaxMs: 3_600_000,
+      maxFailedIdleRetentionMs: 86_400_000,
+      defaultOpenRouterApiKey: 'sk-refusal-test'
+    })
+
+    try {
+      const observerStore = new SqliteSessionObserverStore({
+        namespace: 'obs_refusal_ns',
+        dbPool: pool,
+        clock
+      })
+
+      // 1. Single-chunk idle session hits refusal -> advances watermark, clears backoff,
+      //    records failed run with code='refusal', prunes cleanly, and NEVER retries on later sweeps!
+      observerStore.appendEvents({
+        sessionId: 'sess-refusal-idle',
+        provider: 'openai',
+        project: 'repo:clean-app',
+        cwd: '/srv/clean-app',
+        events: [
+          { type: 'user', text: `TRIGGER_REFUSAL_PAYLOAD ${'x'.repeat(600)}`, timestampMs: now },
+          { type: 'assistant', text: `Assistant response ${'y'.repeat(200)}`, timestampMs: now + 10 }
+        ],
+        nowMs: now
+      })
+
+      now += 120_000
+      expect(await observer.sweepIdleSessions(now)).toBe(1)
+      expect(seenPrompts).toHaveLength(1)
+
+      // Session must be pruned with watermark retained and zero retry backoff
+      expect(observerStore.loadSession('sess-refusal-idle', 'openai')).toBeNull()
+      expect(observerStore.getSessionWatermark('sess-refusal-idle', 'openai')?.extractedHighWater).toBe(2)
+
+      // Extraction run still records the refusal as failed for observability
+      const runs = listExtractionRuns(pool.getDb('obs_refusal_ns'), 'obs_refusal_ns', { limit: 10 }).runs
+      expect(runs).toHaveLength(1)
+      expect(runs[0]?.status).toBe('failed')
+      expect(runs[0]?.error?.kind === 'api_error' ? runs[0].error.code : undefined).toBe('refusal')
+      const rawRunPayload = pool
+        .getDb('obs_refusal_ns')
+        .query<{ payload_json: string }, [string]>('SELECT payload_json FROM extraction_runs WHERE run_id = ?')
+        .get(runs[0]!.runId)
+      const parsedRun = JSON.parse(rawRunPayload!.payload_json) as ExtractionRun
+      expect(parsedRun.extractedEventCount).toBe(2)
+
+      // Subsequent idle sweeps make ZERO further LLM calls
+      now += 3_600_000
+      expect(await observer.sweepIdleSessions(now)).toBe(0)
+      now += 3_600_000
+      expect(await observer.sweepIdleSessions(now)).toBe(0)
+      expect(seenPrompts).toHaveLength(1)
+
+      // 2. Resumed/ongoing session: refused chunk is trimmed with 0 overlap so subsequent clean turns
+      //    never carry the refused payload into the next extraction!
+      observerStore.appendEvents({
+        sessionId: 'sess-refusal-resume',
+        provider: 'openai',
+        project: 'repo:clean-app',
+        cwd: '/srv/clean-app',
+        events: [
+          { type: 'user', text: `TRIGGER_REFUSAL_PAYLOAD ${'a'.repeat(600)}`, timestampMs: now },
+          { type: 'assistant', text: `Refused turn reply ${'b'.repeat(200)}`, timestampMs: now + 10 }
+        ],
+        nowMs: now
+      })
+      await observer.flushSession('obs_refusal_ns', 'sess-refusal-resume', 'compaction', { provider: 'openai' })
+      expect(seenPrompts).toHaveLength(2)
+
+      const afterRefusal = observerStore.loadSession('sess-refusal-resume', 'openai')!
+      expect(afterRefusal.events).toHaveLength(0)
+      expect(afterRefusal.lastExtractedEventIdx).toBe(0)
+      expect(afterRefusal.extractedHighWater).toBe(2)
+      expect(afterRefusal.retryCount).toBe(0)
+      expect(afterRefusal.nextRetryAt).toBeNull()
+
+      // Append clean follow-up turns and flush -> must NOT contain TRIGGER_REFUSAL_PAYLOAD and must succeed!
+      now += 5_000
+      observerStore.appendEvents({
+        sessionId: 'sess-refusal-resume',
+        provider: 'openai',
+        project: 'repo:clean-app',
+        cwd: '/srv/clean-app',
+        events: [
+          { type: 'user', text: `CLEAN_FOLLOWUP_TURN ${'c'.repeat(600)}`, timestampMs: now },
+          { type: 'assistant', text: `Clean discovery output ${'d'.repeat(200)}`, timestampMs: now + 10 }
+        ],
+        nowMs: now
+      })
+      await observer.flushSession('obs_refusal_ns', 'sess-refusal-resume', 'compaction', { provider: 'openai' })
+      expect(seenPrompts).toHaveLength(3)
+      expect(seenPrompts[2]).toContain('CLEAN_FOLLOWUP_TURN')
+      expect(seenPrompts[2]).not.toContain('TRIGGER_REFUSAL_PAYLOAD')
+
+      const adapters = createNamespaceAdapters({
+        namespace: 'obs_refusal_ns',
+        dbPool: pool,
+        vectorCache,
+        embedder: makeEmbedder(),
+        clock
+      })
+      const stored = await adapters.store.query({
+        filter: { project: 'repo:clean-app', excludeDeprecated: true },
+        limit: 10,
+        offset: 0
+      })
+      expect(stored.some(r => r.type === 'discovery' && r.what.includes('Clean chunk after refused chunk'))).toBe(true)
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('preserves response-dedup across zero-overlap marathon refusal, skips short intermediate chunks without pruning later clean chunks, isolates poisoned injected snippets, and clears stale catch-all projects', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    let now = 1_760_100_000_000
+    const clock = { now: () => now }
+
+    const seenPrompts: string[] = []
+    const llm: LlmTransport = {
+      async complete(req) {
+        const prompt = req.messages.map(m => m.content).join('\n')
+        seenPrompts.push(prompt)
+        if (prompt.includes('TRIGGER_REFUSAL_PAYLOAD')) {
+          return {
+            text: '',
+            usage: { inputTokens: 100, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'refusal'
+          }
+        }
+        return {
+          toolUse: {
+            name: 'emit_records',
+            input: {
+              records: [
+                {
+                  type: 'discovery',
+                  scope: 'project',
+                  what: 'Extracted clean turn cleanly',
+                  where: 'src/ok.ts',
+                  evidence: 'CLEAN_MARKER',
+                  confidence: 'verified',
+                  sourceExcerpt: 'CLEAN_MARKER'
+                }
+              ]
+            }
+          },
+          usage: { inputTokens: 60, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      llm,
+      clock,
+      idleMs: 60_000,
+      marathonCharThreshold: 500,
+      marathonCooldownMs: 0,
+      maxExtractionChunkChars: 4_000,
+      defaultOpenRouterApiKey: 'sk-refusal-edge'
+    })
+
+    try {
+      const ns = 'obs_refusal_edges_ns'
+      const observerStore = new SqliteSessionObserverStore({ namespace: ns, dbPool: pool, clock })
+
+      // 1. Marathon refusal where marker is ONLY in assistantText: zero-overlap trim preserves
+      //    lastEventWasResponse so Turn 2 full-history enqueue skips the refused assistant reply!
+      const u1 = `CLEAN_USER_TURN_1 ${'u'.repeat(550)}`
+      const a1Refused = `TRIGGER_REFUSAL_PAYLOAD ${'r'.repeat(200)}`
+      const u2Clean = `CLEAN_MARKER follow-up user turn ${'v'.repeat(550)}`
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-marathon-refused-asst',
+        namespace: ns,
+        requestBody: JSON.stringify({
+          system: 'Primary working directory: /mnt/Programming/clean-app',
+          messages: [{ role: 'user', content: u1 }]
+        }),
+        assistantText: a1Refused
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+      expect(seenPrompts).toHaveLength(1)
+      expect(seenPrompts[0]).toContain('TRIGGER_REFUSAL_PAYLOAD')
+      expect(observerStore.loadSession('sess-marathon-refused-asst', 'anthropic')?.lastEventWasResponse).toBe(true)
+
+      now += 5_000
+      observer.enqueue({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-marathon-refused-asst',
+        namespace: ns,
+        requestBody: JSON.stringify({
+          system: 'Primary working directory: /mnt/Programming/clean-app',
+          messages: [
+            { role: 'user', content: u1 },
+            { role: 'assistant', content: a1Refused },
+            { role: 'user', content: u2Clean }
+          ]
+        }),
+        assistantText: 'CLEAN_MARKER assistant reply'
+      })
+      while (observer.pendingCount() > 0) await Bun.sleep(5)
+      expect(seenPrompts).toHaveLength(2)
+      expect(seenPrompts[1]).toContain('CLEAN_MARKER')
+      expect(seenPrompts[1]).not.toContain('TRIGGER_REFUSAL_PAYLOAD')
+
+      // 2. Short intermediate chunk ('hi') between refused chunk and 4,009-char clean chunk:
+      //    idle sweep must advance past 'hi' and extract the clean chunk without pruning it unseen!
+      const promptsBeforeCase2 = seenPrompts.length
+      observerStore.appendEvents({
+        sessionId: 'sess-short-middle',
+        provider: 'openai',
+        project: 'repo:clean-app',
+        cwd: '/mnt/Programming/clean-app',
+        events: [
+          { type: 'user', text: `TRIGGER_REFUSAL_PAYLOAD ${'x'.repeat(4_010)}`, timestampMs: now },
+          { type: 'user', text: 'hi', timestampMs: now + 10 },
+          { type: 'user', text: `CLEAN_MARKER_AFTER_SHORT ${'y'.repeat(4_009)}`, timestampMs: now + 20 }
+        ],
+        nowMs: now
+      })
+      now += 120_000
+      await observer.sweepIdleSessions(now)
+      const case2Prompts = seenPrompts.slice(promptsBeforeCase2)
+      expect(case2Prompts).toHaveLength(2)
+      expect(case2Prompts[0]).toContain('TRIGGER_REFUSAL_PAYLOAD')
+      expect(case2Prompts[1]).toContain('CLEAN_MARKER_AFTER_SHORT')
+
+      // 3. Refusal triggered ONLY by an unrated injected memory snippet:
+      //    retries once without injected snippets, extracts clean chunk, and skips re-sending snippet!
+      const promptsBeforeCase3 = seenPrompts.length
+      observerStore.appendEvents({
+        sessionId: 'sess-poison-snippet',
+        provider: 'anthropic',
+        project: 'repo:clean-app',
+        cwd: '/mnt/Programming/clean-app',
+        events: [
+          { type: 'user', text: `CLEAN_MARKER_POISON_TEST ${'p'.repeat(600)}`, timestampMs: now }
+        ],
+        nowMs: now
+      })
+      pool.getDb(ns).run(
+        'UPDATE active_sessions SET injected_memories_json = ? WHERE session_id = ? AND provider = ?',
+        JSON.stringify([{ id: 'mem-poison', type: 'warning', snippet: 'TRIGGER_REFUSAL_PAYLOAD snippet', injectedAt: now }]),
+        'sess-poison-snippet',
+        'anthropic'
+      )
+      await observer.flushSession(ns, 'sess-poison-snippet', 'compaction', { provider: 'anthropic' })
+      const case3Prompts = seenPrompts.slice(promptsBeforeCase3)
+      expect(case3Prompts).toHaveLength(2)
+      expect(case3Prompts[0]).toContain('TRIGGER_REFUSAL_PAYLOAD snippet')
+      expect(case3Prompts[1]).toContain('CLEAN_MARKER_POISON_TEST')
+      expect(case3Prompts[1]).not.toContain('TRIGGER_REFUSAL_PAYLOAD')
+      // Poisoned snippet was marked rated/skipped so subsequent clean chunk does not resend it
+      now += 5_000
+      observerStore.appendEvents({
+        sessionId: 'sess-poison-snippet',
+        provider: 'anthropic',
+        events: [{ type: 'user', text: `CLEAN_MARKER_SECOND_CHUNK ${'q'.repeat(600)}`, timestampMs: now }],
+        nowMs: now
+      })
+      await observer.flushSession(ns, 'sess-poison-snippet', 'compaction', { provider: 'anthropic' })
+      expect(seenPrompts).toHaveLength(promptsBeforeCase3 + 3)
+      expect(seenPrompts[seenPrompts.length - 1]).not.toContain('TRIGGER_REFUSAL_PAYLOAD')
+
+      // 4. Existing session with stale repo:Programming heals to environment when /mnt/Programming observed
+      const promptsBeforeCase4 = seenPrompts.length
+      observerStore.appendEvents({
+        sessionId: 'sess-stale-catchall',
+        provider: 'openai',
+        project: 'repo:Programming',
+        cwd: '/mnt/Programming',
+        events: [{ type: 'user', text: `Initial turn ${'m'.repeat(200)}`, timestampMs: now }],
+        nowMs: now
+      })
+      expect(observerStore.loadSession('sess-stale-catchall', 'openai')?.project).toBe('repo:Programming')
+      observerStore.appendEvents({
+        sessionId: 'sess-stale-catchall',
+        provider: 'openai',
+        project: '',
+        cwd: '/mnt/Programming',
+        events: [{ type: 'user', text: `CLEAN_MARKER catch-all follow-up ${'n'.repeat(600)}`, timestampMs: now + 10 }],
+        nowMs: now + 10
+      })
+      expect(observerStore.loadSession('sess-stale-catchall', 'openai')?.project).toBeNull()
+      await observer.flushSession(ns, 'sess-stale-catchall', 'compaction', { provider: 'openai' })
+      expect(seenPrompts[promptsBeforeCase4]).not.toContain('repo:Programming')
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
 })

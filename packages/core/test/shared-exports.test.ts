@@ -68,7 +68,17 @@ describe('shared @claude-memory/core exports', () => {
     expect(isCatchAllDirectory('/home/alice')).toBe(true)
     expect(isCatchAllDirectory('/Users/alice/Downloads')).toBe(true)
     expect(isCatchAllDirectory('/tmp/scratch')).toBe(true)
+    expect(isCatchAllDirectory('/mnt')).toBe(true)
+    expect(isCatchAllDirectory('/mnt/Programming')).toBe(true)
+    expect(isCatchAllDirectory('/mnt/programming')).toBe(true)
+    expect(isCatchAllDirectory('/home/alice/Programming')).toBe(true)
+    expect(isCatchAllDirectory('~/Projects')).toBe(true)
+    expect(isCatchAllDirectory('~/projects')).toBe(true)
+    expect(isCatchAllDirectory('/root/Projects')).toBe(true)
+    expect(isCatchAllDirectory('/home/alice/tmp')).toBe(true)
     expect(isCatchAllDirectory('/home/alice/code/claude-memory')).toBe(false)
+    expect(isCatchAllDirectory('/mnt/Programming/ai-proxy')).toBe(false)
+    expect(isCatchAllDirectory('/home/alice/tmp/borg-wt-fix')).toBe(false)
 
     expect(extractGitRemoteSlug('git@github.com:Org/Claude-Memory.git')).toBe('git:github.com/Org/Claude-Memory')
     expect(extractGitRemoteSlug('https://github.com/Org/Claude-Memory.git')).toBe('git:github.com/Org/Claude-Memory')
@@ -78,6 +88,50 @@ describe('shared @claude-memory/core exports', () => {
       project: 'repo:claude-memory',
       cwd: '/home/alice/code/claude-memory'
     })
+    expect(normalizePortableProject('/mnt/Programming/claude-memory-worktree-drop-legacy')).toEqual({
+      scope: 'project',
+      project: 'repo:claude-memory',
+      cwd: '/mnt/Programming/claude-memory-worktree-drop-legacy'
+    })
+    expect(normalizePortableProject('/mnt/Programming/claude-memory-worktree')).toEqual({
+      scope: 'project',
+      project: 'repo:claude-memory',
+      cwd: '/mnt/Programming/claude-memory-worktree'
+    })
+    expect(normalizePortableProject('/home/luth/tmp/borg-wt-fix-cpu')).toEqual({
+      scope: 'project',
+      project: 'repo:borg',
+      cwd: '/home/luth/tmp/borg-wt-fix-cpu'
+    })
+    expect(normalizePortableProject('/mnt/Programming/worktree-tools')).toEqual({
+      scope: 'project',
+      project: 'repo:worktree-tools',
+      cwd: '/mnt/Programming/worktree-tools'
+    })
+    expect(normalizePortableProject('/mnt/Programming/git-worktree-tools')).toEqual({
+      scope: 'project',
+      project: 'repo:git-worktree-tools',
+      cwd: '/mnt/Programming/git-worktree-tools'
+    })
+    expect(normalizePortableProject('/mnt/Programming/foo-worktree-bar', {
+      text: 'origin https://github.com/org/foo-worktree-bar.git'
+    })).toEqual({
+      scope: 'project',
+      project: 'repo:foo-worktree-bar',
+      cwd: '/mnt/Programming/foo-worktree-bar',
+      remoteSlug: 'git:github.com/org/foo-worktree-bar'
+    })
+    expect(normalizePortableProject('repo:claude-memory-worktree-drop-legacy')).toEqual({
+      scope: 'project',
+      project: 'repo:claude-memory'
+    })
+    expect(normalizePortableProject('/mnt/Programming')).toEqual({
+      scope: 'environment',
+      project: '',
+      cwd: '/mnt/Programming'
+    })
+    expect(formatPortableProjectLabel('/mnt/Programming/claude-memory-worktree-drop-legacy')).toBe('claude-memory')
+    expect(formatPortableProjectLabel('repo:claude-memory-worktree-drop-legacy')).toBe('claude-memory')
     expect(normalizePortableProject('/home/alice/code/claude-memory', {
       text: 'origin https://github.com/Org/Repo.git'
     })).toEqual({

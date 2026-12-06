@@ -9,6 +9,7 @@ import {
   hasTokenUsage,
   ingestExtractedRecords,
   isCatchAllDirectory,
+  isEphemeralWorktreePath,
   isExtractionRunFailure,
   normalizePortableProject,
   rateInjectedMemoriesCore,
@@ -65,6 +66,7 @@ export interface ExtractionDeltaOutcome {
   ok: boolean
   skipped?: boolean
   failed?: boolean
+  refused?: boolean
   hasMore?: boolean
   errorKind?: ExtractionFailure['kind']
   backoff?: RecordExtractionFailureResult | null
@@ -288,6 +290,14 @@ export async function extractSessionDelta(
     await reconcileRetrievalCount().catch(error => {
       logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
     })
+    if (windowEndIdx < snapshotEventsLength) {
+      // Advance past a short intermediate window (e.g. a tiny turn ahead of a large chunk)
+      // so idle sweeping does not prune later unextracted chunks unseen.
+      observerStore.advanceExtractedEventIdx(sessionId, windowEndIdx, effectiveProvider, {
+        overlapTurns: persisted.settings.extractionContextOverlapTurns
+      })
+      return { ok: true, skipped: true, hasMore: true }
+    }
     return { ok: true, skipped: true }
   }
 
@@ -295,19 +305,26 @@ export async function extractSessionDelta(
   const runId = ids.nextId()
   const runStartedAt = clock.now()
   const isIncremental = lastExtractedIdx > 0 || session.extractedHighWater > 0
-  const normalizedSessionProject = session.project
-    ? normalizePortableProject(session.project).project
-    : session.cwd
-      ? normalizePortableProject(session.cwd).project
-      : ''
+  const normalizedSessionProject =
+    session.cwd && isCatchAllDirectory(session.cwd)
+      ? ''
+      : session.cwd && !isEphemeralWorktreePath(session.cwd)
+        ? normalizePortableProject(session.cwd).project
+        : session.project
+          ? normalizePortableProject(session.project).project
+          : ''
 
   let extractResult!: Awaited<ReturnType<typeof extractRecordsCore>>
   let accumulatedExtractUsage = emptyTokenUsage()
   let ingestResult: Awaited<ReturnType<typeof ingestExtractedRecords>> | null = null
   let augmented: MemoryRecord[] = []
+  let includeInjectedMemories = unratedMemories.length > 0
+  let retriedWithoutInjected = false
+  let skippedPoisonedInjectedMemories = false
 
   try {
-    for (let splitAttempt = 0; ; splitAttempt += 1) {
+    let tokenSplitRetries = 0
+    for (;;) {
       const overlapEventCount = Math.max(0, lastExtractedIdx - startIdx)
       extractResult = await extractRecordsCore(
         transcript,
@@ -316,8 +333,8 @@ export async function extractSessionDelta(
           runId,
           cwd: session.cwd ?? '',
           project: normalizedSessionProject || undefined,
-          injectedMemories: unratedMemories,
-          rateUsefulness: unratedMemories.length > 0,
+          injectedMemories: includeInjectedMemories ? unratedMemories : [],
+          rateUsefulness: includeInjectedMemories,
           isIncremental,
           overlapEventCount,
           maxTranscriptChars: persisted.settings.maxTranscriptChars
@@ -342,10 +359,25 @@ export async function extractSessionDelta(
       accumulatedExtractUsage = addTokenUsage(accumulatedExtractUsage, extractResult.tokenUsage)
 
       if (
+        extractResult.error?.kind === 'api_error'
+        && extractResult.error.code === 'refusal'
+        && includeInjectedMemories
+        && !retriedWithoutInjected
+      ) {
+        logger.warn(
+          `Extraction refused with ${unratedMemories.length} injected memory snippet(s) on ${namespace}/${sessionId}; retrying once without injected memories`
+        )
+        includeInjectedMemories = false
+        retriedWithoutInjected = true
+        continue
+      }
+
+      if (
         extractResult.error?.kind === 'max_tokens'
         && extractResult.records.length === 0
-        && splitAttempt < MAX_TOKEN_SPLIT_RETRIES
+        && tokenSplitRetries < MAX_TOKEN_SPLIT_RETRIES
       ) {
+        tokenSplitRetries += 1
         const span = windowEndIdx - lastExtractedIdx
         let narrowed = false
         if (span > 1) {
@@ -378,6 +410,13 @@ export async function extractSessionDelta(
         }
       }
       break
+    }
+
+    if (
+      retriedWithoutInjected
+      && !(extractResult.error?.kind === 'api_error' && extractResult.error.code === 'refusal')
+    ) {
+      skippedPoisonedInjectedMemories = true
     }
 
     const now = clock.now()
@@ -445,7 +484,16 @@ export async function extractSessionDelta(
     && windowEndIdx >= snapshotEventsLength
     && session.extractedHighWater === 0
 
-  if (unratedMemories.length > 0 && !isAborted()) {
+  if (skippedPoisonedInjectedMemories && !dbPool.isClosed()) {
+    observerStore.markMemoriesRated(
+      sessionId,
+      unratedMemories.map(m => m.id),
+      { countedMemoryCount: snapshotMemoryCount, ratedMemoryCount: snapshotMemoryCount },
+      effectiveProvider
+    )
+  }
+
+  if (unratedMemories.length > 0 && !skippedPoisonedInjectedMemories && !isAborted()) {
     try {
       const allowedIds = new Set(unratedMemories.map(m => m.id))
       let rawHelpfulIds: string[] = []
@@ -534,6 +582,7 @@ export async function extractSessionDelta(
   const skippedRecordCount = recordOutcomes.filter(o => o.outcome === 'skipped').length
   const failedRecordCount = recordOutcomes.filter(o => o.outcome === 'failed').length
   const sanitizedError = sanitizeExtractionFailure(extractResult.error)
+  const isRefusal = sanitizedError?.kind === 'api_error' && sanitizedError.code === 'refusal'
 
   const runFailure = isExtractionRunFailure({
     error: sanitizedError,
@@ -545,6 +594,17 @@ export async function extractSessionDelta(
   if (!runFailure) {
     observerStore.advanceExtractedEventIdx(sessionId, windowEndIdx, effectiveProvider, {
       overlapTurns: persisted.settings.extractionContextOverlapTurns
+    })
+    observerStore.clearExtractionFailure(sessionId, effectiveProvider)
+  } else if (isRefusal) {
+    // Provider safety refusals are deterministic for a fixed transcript chunk:
+    // advance past the refused window with zero overlap so refused turns are dropped
+    // instead of burning retries or poisoning subsequent chunks.
+    logger.warn(
+      `Extraction refused on ${namespace}/${sessionId} (${reason}); advancing watermark past ${windowEndIdx - lastExtractedIdx} events without retry`
+    )
+    observerStore.advanceExtractedEventIdx(sessionId, windowEndIdx, effectiveProvider, {
+      overlapTurns: 0
     })
     observerStore.clearExtractionFailure(sessionId, effectiveProvider)
   } else {
@@ -580,7 +640,7 @@ export async function extractSessionDelta(
     duration: Math.max(0, clock.now() - runStartedAt),
     ...(firstPrompt ? { firstPrompt } : {}),
     ...(hasTokenUsage(totalTokenUsage) ? { tokenUsage: totalTokenUsage } : {}),
-    extractedEventCount: runFailure ? undefined : windowEndIdx,
+    extractedEventCount: runFailure && !isRefusal ? undefined : windowEndIdx,
     ...(isIncremental ? { isIncremental: true } : {}),
     flushReason: reason,
     ...(ingestResult?.supersedesMissing ? { supersedesMissing: ingestResult.supersedesMissing } : {}),
@@ -618,7 +678,7 @@ export async function extractSessionDelta(
     onNamespaceDirty?.(namespace)
   }
 
-  if (runFailure) {
+  if (runFailure && !isRefusal) {
     return {
       ok: false,
       failed: true,
@@ -628,6 +688,7 @@ export async function extractSessionDelta(
   }
   return {
     ok: true,
+    ...(isRefusal ? { refused: true, errorKind: sanitizedError.kind } : {}),
     ...(windowEndIdx < snapshotEventsLength ? { hasMore: true } : {})
   }
 }

@@ -301,6 +301,7 @@ CREATE TABLE IF NOT EXISTS active_sessions (
   extracted_high_water INTEGER NOT NULL DEFAULT 0,
   last_ingested_msg_count INTEGER NOT NULL DEFAULT 0,
   last_ingested_tail_hash TEXT NOT NULL DEFAULT '',
+  last_event_was_response INTEGER NOT NULL DEFAULT 0,
   events_json TEXT NOT NULL DEFAULT '[]',
   compaction_epoch INTEGER NOT NULL DEFAULT 0,
   retrieval_state_version INTEGER NOT NULL DEFAULT 0,
@@ -622,6 +623,18 @@ function sleepSyncMs(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
+function ensureActiveSessionsResponseColumn(db: Database): void {
+  const cols = new Set(
+    db
+      .query<{ name: string }, []>('PRAGMA table_info(active_sessions)')
+      .all()
+      .map(c => c.name)
+  )
+  if (cols.size > 0 && !cols.has('last_event_was_response')) {
+    db.exec('ALTER TABLE active_sessions ADD COLUMN last_event_was_response INTEGER NOT NULL DEFAULT 0;')
+  }
+}
+
 function migrateSchema(db: Database, embeddingDim: number): void {
   const tx = db.transaction(() => {
     const currentMeta = readSchemaMeta(db)
@@ -642,6 +655,7 @@ function migrateSchema(db: Database, embeddingDim: number): void {
       throw new SchemaVersionMismatchError(SCHEMA_VERSION, currentMeta?.schemaVersion ?? 'unknown')
     }
     migrateV5ToV6Providers(db)
+    ensureActiveSessionsResponseColumn(db)
 
     if (currentMeta?.embeddingDim === undefined) {
       db.run(
@@ -680,6 +694,7 @@ export function initializeNamespaceSchema(
     existingMeta?.schemaVersion === SCHEMA_VERSION
     && existingMeta.embeddingDim === String(embeddingDim)
   ) {
+    ensureActiveSessionsResponseColumn(db)
     return
   }
   if (existingMeta?.schemaVersion === '3' || existingMeta?.schemaVersion === '4' || existingMeta?.schemaVersion === '5') {
@@ -691,6 +706,7 @@ export function initializeNamespaceSchema(
   }
 
   db.exec(SCHEMA_DDL)
+  ensureActiveSessionsResponseColumn(db)
   ensureExtractionRunsV4Columns(db)
   db.exec(SCHEMA_V4_ADDITIVE_DDL)
   db.transaction(() => migrateV5ToV6Providers(db)).immediate()

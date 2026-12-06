@@ -9,6 +9,7 @@ import {
   coerceSessionRecord,
   computeIncrementalStartIndex,
   dedupeInjectedMemories,
+  isCatchAllDirectory,
   isEphemeralWorktreePath,
   isPlainObject,
   normalizePortableProject,
@@ -845,6 +846,7 @@ export interface ObservedSessionState {
   extractedHighWater: number
   lastIngestedMsgCount: number
   lastIngestedTailHash: string
+  lastEventWasResponse: boolean
   events: CoreTranscriptEvent[]
   compactionEpoch: number
   retrievalStateVersion: number
@@ -892,6 +894,7 @@ interface ObservedSessionRow {
   extracted_high_water: number
   last_ingested_msg_count: number
   last_ingested_tail_hash: string
+  last_event_was_response: number
   events_json: string
   compaction_epoch: number
   retrieval_state_version: number
@@ -907,7 +910,7 @@ interface ObservedSessionRow {
 
 const OBSERVED_SESSION_SELECT_COLS = `session_id, provider, project, cwd, created_at, last_seen_at,
   last_extracted_event_idx, extracted_high_water, last_ingested_msg_count, last_ingested_tail_hash,
-  events_json, compaction_epoch, retrieval_state_version,
+  last_event_was_response, events_json, compaction_epoch, retrieval_state_version,
   injected_memories_json, rated_memory_ids_json, counted_memory_count, rated_memory_count,
   next_retry_at, retry_count, first_failure_at, pruned_at`
 
@@ -963,6 +966,7 @@ export class SqliteSessionObserverStore {
       extractedHighWater: Math.max(0, row.extracted_high_water ?? 0),
       lastIngestedMsgCount: Math.max(0, row.last_ingested_msg_count ?? 0),
       lastIngestedTailHash: typeof row.last_ingested_tail_hash === 'string' ? row.last_ingested_tail_hash : '',
+      lastEventWasResponse: Boolean(row.last_event_was_response),
       events: overrideEvents ?? parseTranscriptEventsArraySafe(row.events_json),
       compactionEpoch: Math.max(0, row.compaction_epoch ?? 0),
       retrievalStateVersion: Math.max(0, row.retrieval_state_version ?? 0),
@@ -1079,6 +1083,7 @@ export class SqliteSessionObserverStore {
     const now = clampSafeInt(params.nowMs ?? this.clock.now(), clampSafeInt(this.clock.now(), 0))
     const cleanProject = params.project && params.project.trim() ? params.project.trim() : null
     const cleanCwd = params.cwd && params.cwd.trim() ? params.cwd.trim() : null
+    const clearStaleProject = cleanProject === null && cleanCwd !== null && isCatchAllDirectory(cleanCwd)
     let result: ObservedSessionState | null = null
 
     const tx = db.transaction(() => {
@@ -1101,6 +1106,11 @@ export class SqliteSessionObserverStore {
       const nextIngestedTailHash = params.ingestCursor
         ? (typeof params.ingestCursor.tailHash === 'string' ? params.ingestCursor.tailHash : '')
         : (existing && typeof existing.last_ingested_tail_hash === 'string' ? existing.last_ingested_tail_hash : '')
+      const lastAddedEvent = params.events.length > 0 ? params.events[params.events.length - 1] : undefined
+      const nextLastEventWasResponse = lastAddedEvent
+        ? (lastAddedEvent.type === 'assistant' || lastAddedEvent.type === 'tool_call' ? 1 : 0)
+        : (existing?.last_event_was_response ? 1 : 0)
+      const nextProject = clearStaleProject ? null : (cleanProject ?? existing?.project ?? null)
 
       // Never reset extraction failure backoff columns (next_retry_at, retry_count, first_failure_at)
       // when appending turns — only clearExtractionFailure / advanceExtractedEventIdx / idle prune clear them.
@@ -1108,15 +1118,16 @@ export class SqliteSessionObserverStore {
         `INSERT INTO active_sessions (
           session_id, provider, project, cwd, created_at, last_seen_at,
           extracted_high_water, last_ingested_msg_count, last_ingested_tail_hash,
-          events_json, pruned_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+          last_event_was_response, events_json, pruned_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
         ON CONFLICT(session_id, provider) DO UPDATE SET
-          project = COALESCE(excluded.project, active_sessions.project),
+          project = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(excluded.project, active_sessions.project) END,
           cwd = COALESCE(excluded.cwd, active_sessions.cwd),
           last_seen_at = excluded.last_seen_at,
           extracted_high_water = MAX(active_sessions.extracted_high_water, excluded.extracted_high_water),
           last_ingested_msg_count = excluded.last_ingested_msg_count,
           last_ingested_tail_hash = excluded.last_ingested_tail_hash,
+          last_event_was_response = excluded.last_event_was_response,
           events_json = excluded.events_json,
           pruned_at = NULL`,
         params.sessionId,
@@ -1128,7 +1139,9 @@ export class SqliteSessionObserverStore {
         wmHighWater,
         nextIngestedMsgCount,
         nextIngestedTailHash,
-        JSON.stringify(mergedEvents)
+        nextLastEventWasResponse,
+        JSON.stringify(mergedEvents),
+        clearStaleProject ? 1 : 0
       )
 
       let userTurnDelta = 0
@@ -1158,12 +1171,13 @@ export class SqliteSessionObserverStore {
         result = this.rowToObservedState(
           {
             ...existing,
-            project: cleanProject ?? existing.project,
+            project: nextProject,
             cwd: cleanCwd ?? existing.cwd,
             last_seen_at: now,
             extracted_high_water: Math.max(existing.extracted_high_water ?? 0, wmHighWater),
             last_ingested_msg_count: nextIngestedMsgCount,
             last_ingested_tail_hash: nextIngestedTailHash,
+            last_event_was_response: nextLastEventWasResponse,
             pruned_at: null
           },
           mergedEvents
@@ -1172,7 +1186,7 @@ export class SqliteSessionObserverStore {
         result = {
           sessionId: params.sessionId,
           provider: params.provider,
-          project: cleanProject,
+          project: nextProject,
           cwd: cleanCwd,
           createdAt: now,
           lastSeenAt: now,
@@ -1180,6 +1194,7 @@ export class SqliteSessionObserverStore {
           extractedHighWater: wmHighWater,
           lastIngestedMsgCount: nextIngestedMsgCount,
           lastIngestedTailHash: nextIngestedTailHash,
+          lastEventWasResponse: Boolean(nextLastEventWasResponse),
           events: mergedEvents,
           compactionEpoch: 0,
           retrievalStateVersion: 0,
@@ -1608,6 +1623,7 @@ export class SqliteSessionObserverStore {
              last_extracted_event_idx = 0,
              last_ingested_msg_count = 0,
              last_ingested_tail_hash = '',
+             last_event_was_response = 0,
              extracted_high_water = MAX(extracted_high_water, last_extracted_event_idx),
              next_retry_at = NULL,
              retry_count = 0,
