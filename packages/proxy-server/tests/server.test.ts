@@ -3908,5 +3908,61 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
       'Fix systemd socket permissions for varde daemon',
       'Now verify the systemd daemon restart behavior'
     ])
+
+    // 4. Claude Code / Anthropic between-turn plugin envelope around a Varde peer message
+    //    must skip fresh retrieval while preserving replay of earlier injected anchors.
+    embeddedQueries.length = 0
+    rerankPrompts.length = 0
+    const ccPluginSuffix =
+      "This is how Claude Code surfaces a prompt a plugin submits between turns \u2014 it starts this turn in the user's place. Address the message above."
+    const ccPeerEnvelope = `The varde plugin sent a message:\n${agyPeerMsg}\n\n${ccPluginSuffix}`
+    const ccPluginT1Body = JSON.stringify({
+      model: 'claude-sonnet-5-5',
+      stream: true,
+      tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+      system: '<env>\nWorking directory: /mnt/Programming/varde\n</env>',
+      metadata: { user_id: JSON.stringify({ session_id: 'sess-cc-varde-plugin' }) },
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'Fix systemd socket permissions for varde daemon' }] }
+      ]
+    })
+    const ccPluginT1 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wrapper_replay',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: { ...ccHeaders, 'x-claude-code-session-id': 'sess-cc-varde-plugin' },
+      sessionId: 'sess-cc-varde-plugin',
+      body: ccPluginT1Body
+    })
+    expect(ccPluginT1.status).toBe(200)
+    expect(ccPluginT1.injectedIds).toEqual(['mem-varde-socket'])
+    embeddedQueries.length = 0
+    rerankPrompts.length = 0
+
+    const ccPluginT2Body = JSON.stringify({
+      model: 'claude-sonnet-5-5',
+      stream: true,
+      tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+      system: '<env>\nWorking directory: /mnt/Programming/varde\n</env>',
+      metadata: { user_id: JSON.stringify({ session_id: 'sess-cc-varde-plugin' }) },
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'Fix systemd socket permissions for varde daemon' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Checked socket.' }] },
+        { role: 'user', content: [{ type: 'text', text: ccPeerEnvelope }] }
+      ]
+    })
+    const ccPluginT2 = await postRawPrepare(baseUrl, {
+      namespace: 'ns_wrapper_replay',
+      provider: 'anthropic',
+      path: '/v1/messages',
+      headers: { ...ccHeaders, 'x-claude-code-session-id': 'sess-cc-varde-plugin' },
+      sessionId: 'sess-cc-varde-plugin',
+      body: ccPluginT2Body
+    })
+    expect(ccPluginT2.status).toBe(200)
+    expect(ccPluginT2.modified).toBe(true)
+    expect(ccPluginT2.injectedIds).toEqual([])
+    expect(embeddedQueries).toHaveLength(0)
+    expect(rerankPrompts).toHaveLength(0)
   })
 })

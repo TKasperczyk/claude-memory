@@ -754,7 +754,8 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         embedding: unitBasis(0)
       })
 
-      // 1. Fast embed (1000ms of 2500ms budget): Haiku admitted with 1400ms cap (2500 - 1000 - 100 = 1400ms)
+      // 1. Fast embed (400ms of 2500ms budget): Haiku gets the full remaining budget (2500 - 400 - 100 = 2000ms)
+      //    instead of being artificially capped at 1400ms; a 3500ms first turn caps cleanly at 2200ms.
       let nowMs = 10_000
       const clock = { now: () => nowMs }
       let observedEmbedTimeout: number | undefined
@@ -765,7 +766,7 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         dimensions: DIM,
         async embed(texts, options) {
           observedEmbedTimeout = options?.timeoutMs
-          nowMs += 1_000
+          nowMs += 400
           return texts.map(() => new Float32Array(unitBasis(0)))
         }
       }
@@ -799,8 +800,27 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       expect(rerankCalls).toBe(1)
       expect(admitted.status).toBe('injected')
       expect(admitted.telemetry?.embedOutcome).toBe('ok')
-      expect(admitted.telemetry?.rerankBudgetMs).toBe(1_400)
+      expect(admitted.telemetry?.rerankBudgetMs).toBe(2_000)
       expect(admitted.telemetry?.rerankOutcome).toBe('ok')
+
+      // 1b. Larger 3500ms initial-turn budget caps Haiku cleanly at 2200ms (INTERACTIVE_RERANK_MAX_CALL_MS)
+      nowMs = 15_000
+      const admittedFirstTurn = await runPromptRetrieval({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: fastEmbedder,
+        llm: okLlm,
+        sessionId: 'sess-budget-admit-first',
+        project: 'repo:claude-memory',
+        prompt: 'Fix OpenRouter embedding latency timeouts in claude-memory',
+        turns: [],
+        requestStartMs: 15_000,
+        retrievalBudgetMs: 3_500,
+        clock
+      })
+      expect(admittedFirstTurn.telemetry?.rerankBudgetMs).toBe(2_200)
+      expect(admittedFirstTurn.telemetry?.rerankOutcome).toBe('ok')
 
       // 2. Slow embed (1400ms of 2500ms budget -> 1000ms available after 100ms reserve < 1200ms min):
       //    Haiku is skipped immediately instead of launching a doomed call; strict local fallback still uses vector.
@@ -979,13 +999,14 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         .query<{ payload_json: string }>('SELECT payload_json FROM retrieval_telemetry ORDER BY id ASC')
         .all()
         .map(row => JSON.parse(row.payload_json) as Record<string, unknown>)
-      expect(payloads[0]).toMatchObject({ embedOutcome: 'ok', rerankBudgetMs: 1400, rerankOutcome: 'ok' })
-      expect(payloads[1]).toMatchObject({ embedOutcome: 'ok', rerankBudgetMs: 1000, rerankOutcome: 'skipped_budget' })
-      expect(payloads[2]).toMatchObject({ embedOutcome: 'timeout' })
-      expect(payloads[3]).toMatchObject({ embedOutcome: 'error' })
-      expect(payloads[4]).toMatchObject({ embedOutcome: 'ok', rerankBudgetMs: 1000, rerankOutcome: 'ok' })
-      expect(payloads[5]).toMatchObject({ embedOutcome: 'ok', rerankOutcome: 'invalid_output' })
-      expect(payloads[6]).toMatchObject({ embedOutcome: 'ok', rerankOutcome: 'timeout' })
+      expect(payloads[0]).toMatchObject({ embedOutcome: 'ok', rerankBudgetMs: 2000, rerankOutcome: 'ok' })
+      expect(payloads[1]).toMatchObject({ embedOutcome: 'ok', rerankBudgetMs: 2200, rerankOutcome: 'ok' })
+      expect(payloads[2]).toMatchObject({ embedOutcome: 'ok', rerankBudgetMs: 1000, rerankOutcome: 'skipped_budget' })
+      expect(payloads[3]).toMatchObject({ embedOutcome: 'timeout' })
+      expect(payloads[4]).toMatchObject({ embedOutcome: 'error' })
+      expect(payloads[5]).toMatchObject({ embedOutcome: 'ok', rerankBudgetMs: 1000, rerankOutcome: 'ok' })
+      expect(payloads[6]).toMatchObject({ embedOutcome: 'ok', rerankOutcome: 'invalid_output' })
+      expect(payloads[7]).toMatchObject({ embedOutcome: 'ok', rerankOutcome: 'timeout' })
       expect(observedRerankTimeout).toBeUndefined()
     } finally {
       pool.closeAll()

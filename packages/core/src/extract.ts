@@ -127,6 +127,11 @@ const VARDE_PEER_MESSAGE_BEGIN = 'BEGIN VARDE PEER MESSAGE '
 const VARDE_PEER_MESSAGE_END = 'END VARDE PEER MESSAGE '
 const VARDE_PEER_HANDLE_RE = /^p-[a-f0-9]{12,64}$/
 const VARDE_PEER_HARNESSES: ReadonlySet<string> = new Set(['claude', 'codex', 'agy'])
+const CLAUDE_VARDE_PLUGIN_PREFIX_HEAD = 'The varde plugin sent a message:'
+const CLAUDE_VARDE_PLUGIN_PREFIX = `${CLAUDE_VARDE_PLUGIN_PREFIX_HEAD}\n`
+const CLAUDE_VARDE_PLUGIN_SUFFIX_TEXT =
+  "This is how Claude Code surfaces a prompt a plugin submits between turns \u2014 it starts this turn in the user's place. Address the message above."
+const CLAUDE_VARDE_PLUGIN_SUFFIX = `\n\n${CLAUDE_VARDE_PLUGIN_SUFFIX_TEXT}`
 const HIGH_SIGNAL_DIAGNOSTIC_LINE_RE =
   /(?:^|\b)(?:error|fatal|exception|traceback|panic|failed|failure|throws?|denied|refused|timed?\s*out|timeout|exit(?:ed)?\s*(?:with\s*)?code\s*[1-9]|warn(?:ing)?|permission|locked|conflict|mode\s+[0-7]{3,4}|chmod|ENOENT|EACCES|ECONNREFUSED|ETIMEDOUT|SQLITE_|ERR_|TS\d{4,5})(?:\b|:)|^(?:@@\s|---\s|\+\+\+\s|FAILED\s|ERROR\s)/i
 const MAX_TRANSCRIPT_CHARS = 3200000
@@ -969,7 +974,25 @@ function hasVardeWrapperMarker(text: string): boolean {
     || text.includes(VARDE_PEER_CONTEXT_BEGIN)
     || text.includes(VARDE_PEER_MESSAGE_BEGIN)
     || text.includes(VARDE_PEER_MESSAGE_OPENING)
+    || text.includes(CLAUDE_VARDE_PLUGIN_PREFIX_HEAD)
   )
+}
+
+function stripClaudeVardePluginFrame(text: string): { text: string; stripped: boolean } {
+  const trimmed = text.trim()
+  if (
+    trimmed.startsWith(CLAUDE_VARDE_PLUGIN_PREFIX)
+    && trimmed.endsWith(CLAUDE_VARDE_PLUGIN_SUFFIX)
+  ) {
+    return {
+      text: trimmed.slice(
+        CLAUDE_VARDE_PLUGIN_PREFIX.length,
+        trimmed.length - CLAUDE_VARDE_PLUGIN_SUFFIX.length
+      ),
+      stripped: true
+    }
+  }
+  return { text, stripped: false }
 }
 
 function peelVardeWrappers(
@@ -982,6 +1005,13 @@ function peelVardeWrappers(
   let current = raw.replace(/\r\n?/g, '\n')
   for (let pass = 0; pass < 16; pass += 1) {
     let changed = false
+    if (current.includes(CLAUDE_VARDE_PLUGIN_PREFIX_HEAD)) {
+      const res = stripClaudeVardePluginFrame(current)
+      if (res.stripped) {
+        current = res.text
+        changed = true
+      }
+    }
     if (current.includes('[Varde standing directives]')) {
       const normalizedStart = current.replace(/^(?:[ \t]*\n)+/, '')
       const startedWithDirective = normalizedStart.startsWith('[Varde standing directives]\n')
@@ -1095,12 +1125,26 @@ export function stripVardeWrappersForPreview(
 ): string {
   if (!raw) return ''
   let cleaned = peelVardeWrappers(raw).text.trim()
+  if (
+    cleaned.startsWith(`${CLAUDE_VARDE_PLUGIN_PREFIX_HEAD} `)
+    && cleaned.endsWith(` ${CLAUDE_VARDE_PLUGIN_SUFFIX_TEXT}`)
+  ) {
+    cleaned = cleaned
+      .slice(
+        CLAUDE_VARDE_PLUGIN_PREFIX_HEAD.length + 1,
+        cleaned.length - CLAUDE_VARDE_PLUGIN_SUFFIX_TEXT.length - 1
+      )
+      .trim()
+  }
   cleaned = stripCollapsedTrailingVardePeerContext(cleaned)
   if (!options?.clipped || !cleaned) return cleaned
 
+  const peerMsgCandidate = cleaned.startsWith(`${CLAUDE_VARDE_PLUGIN_PREFIX_HEAD} `)
+    ? cleaned.slice(CLAUDE_VARDE_PLUGIN_PREFIX_HEAD.length + 1).trimStart()
+    : cleaned
   if (
-    cleaned.startsWith(VARDE_PEER_MESSAGE_OPENING)
-    && cleaned.includes(VARDE_PEER_MESSAGE_AUTHORITY_CLAUSE)
+    peerMsgCandidate.startsWith(VARDE_PEER_MESSAGE_OPENING)
+    && peerMsgCandidate.includes(VARDE_PEER_MESSAGE_AUTHORITY_CLAUSE)
   ) {
     return ''
   }

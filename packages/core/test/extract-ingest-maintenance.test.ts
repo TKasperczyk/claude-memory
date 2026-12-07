@@ -826,6 +826,26 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     expect(deriveUserPartsView([peerMsg, peerCtx])).toEqual({ viewText: '', isPeerMessage: true })
     expect(deriveUserPartsView(['Inspect this:', peerMsg]).isPeerMessage).toBe(false)
 
+    // Claude Code between-turn plugin envelope around Varde peer messages & real Varde UI prompts
+    const claudePluginSuffix =
+      "This is how Claude Code surfaces a prompt a plugin submits between turns \u2014 it starts this turn in the user's place. Address the message above."
+    const claudeWrappedPeerMsg = `The varde plugin sent a message:\n${peerMsg}\n\n${claudePluginSuffix}`
+    expect(isStandaloneVardePeerMessage(claudeWrappedPeerMsg)).toBe(true)
+    expect(stripStandaloneWrappersForView(claudeWrappedPeerMsg)).toBe('')
+    expect(deriveUserPartsView([claudeWrappedPeerMsg])).toEqual({ viewText: '', isPeerMessage: true })
+    // Real human prompt delivered via Claude Code Varde plugin peels the envelope but is NOT a peer message
+    const claudeWrappedUserPrompt = `The varde plugin sent a message:\nGo ahead and deploy\n\n${claudePluginSuffix}`
+    expect(isStandaloneVardePeerMessage(claudeWrappedUserPrompt)).toBe(false)
+    expect(stripStandaloneWrappersForView(claudeWrappedUserPrompt)).toBe('Go ahead and deploy')
+    expect(deriveUserPartsView([claudeWrappedUserPrompt])).toEqual({
+      viewText: 'Go ahead and deploy',
+      isPeerMessage: false
+    })
+    // Clipped legacy preview of Claude Code plugin peer message strips cleanly, while bare prefix literal stays intact
+    const clippedClaudePeerMsg = `The varde plugin sent a message: ${peerMsg.slice(0, 240)}…`
+    expect(stripVardeWrappersForPreview(clippedClaudePeerMsg, { clipped: true })).toBe('')
+    expect(stripVardeWrappersForPreview('The varde plugin sent a message:')).toBe('The varde plugin sent a message:')
+
     // 2. Bulky tool output compaction preserves middle diagnostic lines & tail
     const noiseLine = 'normal log line with routine filler output '.repeat(4)
     const middleDiag = 'codex-plugin update.lock THROWS permission denied mode 660 on readReleaseFile'
