@@ -14,6 +14,13 @@ export const CODEX_WRAPPER_TAGS: ReadonlySet<string> = new Set([
   'collaboration_mode'
 ])
 
+/** Memory-injected XML block tags stripped from sanitized text and trailing response suffixes. */
+export const INJECTED_BLOCK_TAGS = [
+  'known-failure-matches',
+  'prior-knowledge',
+  'known-pitfalls'
+] as const
+
 /** Machine-generated and memory-injected tags stripped from sanitized text. */
 const MACHINE_AND_INJECTED_TAGS: ReadonlySet<string> = new Set([
   'environment_context',
@@ -27,9 +34,7 @@ const MACHINE_AND_INJECTED_TAGS: ReadonlySet<string> = new Set([
   'bash-stdout',
   'bash-stderr',
   'bash-exit-code',
-  'prior-knowledge',
-  'known-pitfalls',
-  'known-failure-matches'
+  ...INJECTED_BLOCK_TAGS
 ])
 
 const LOCAL_COMMAND_TAG_PREFIX = 'local-command-'
@@ -209,6 +214,37 @@ export function stripTagBlocksLinear(
   if (!modified) return raw
   if (cursor < len) parts.push(raw.slice(cursor))
   return parts.join('')
+}
+
+/**
+ * Strip exact trailing `\n\n<injected-tag>...</injected-tag>` suffixes while
+ * preserving original whitespace, empty strings, and earlier content verbatim.
+ */
+export function stripTrailingInjectedSuffix(raw: string): string {
+  let current = raw
+  while (current.endsWith('>')) {
+    let stripped = false
+    for (const tag of INJECTED_BLOCK_TAGS) {
+      const closeTag = `</${tag}>`
+      if (!current.endsWith(closeTag)) continue
+      const openNeedle = `\n\n<${tag}>`
+      const openIdx = current.lastIndexOf(openNeedle)
+      if (openIdx === -1) continue
+      const bodyStart = openIdx + openNeedle.length
+      const bodyEnd = current.length - closeTag.length
+      if (current.indexOf(closeTag, bodyStart) !== bodyEnd) continue
+      current = current.slice(0, openIdx)
+      stripped = true
+      break
+    }
+    if (!stripped) break
+  }
+  return current
+}
+
+/** True iff `raw` is strictly one or more complete memory-injected tag blocks. */
+export function isInjectedMemoryBlock(raw: string): boolean {
+  return raw.length > 0 && stripTrailingInjectedSuffix(`\n\n${raw}`) === ''
 }
 
 export function stripInjectedAndMachineText(raw: string): string {

@@ -133,10 +133,13 @@ describe('session-observer.ts — async observer, triggers, reconciliation & rat
       })).toBe(true)
 
       const result = geminiResult()
+      const injectedResult = geminiResult(
+        `${result.functionResponse.response.output}\n\n<known-failure-matches>injected guidance</known-failure-matches>`
+      )
       const history = [
         user,
         { role: 'model', parts: [{ ...call, thoughtSignature: 'opaque' }] },
-        { role: 'model', parts: [result, { text: '<known-failure-matches>injected guidance</known-failure-matches>' }] }
+        { role: 'model', parts: [injectedResult] }
       ]
       const rawBody = JSON.stringify(geminiBody(history))
       const assistantText = 'I reproduced the contention in the test suite. Using a fresh database for each worker and waiting for the first transaction to release its lock avoids the failure in the subsequent rounds. '.repeat(3)

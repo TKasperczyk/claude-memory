@@ -8,7 +8,12 @@ import {
   type PortableProject,
   type TranscriptContextTurn
 } from '@claude-memory/core'
-import { extractGeminiHumanText, stripInjectedAndMachineText } from './text-sanitize.js'
+import {
+  extractGeminiHumanText,
+  isInjectedMemoryBlock,
+  stripInjectedAndMachineText,
+  stripTrailingInjectedSuffix
+} from './text-sanitize.js'
 import { DEFAULT_WIRE_PATHS, type ParsedAnchor, type ParsedWireRequest, type WireProvider } from './wire-types.js'
 
 export const COMPACTION_HEADER_NAMES = [
@@ -802,8 +807,34 @@ function geminiResponseFieldText(value: unknown): string {
   return ''
 }
 
+export const GEMINI_MEMORY_CONTEXT_FIELD = '_claudeMemoryContext'
+
+function omitGeminiMemoryContext(obj: Record<string, unknown>): Record<string, unknown> {
+  const val = obj[GEMINI_MEMORY_CONTEXT_FIELD]
+  if (typeof val !== 'string' || !isInjectedMemoryBlock(val)) return obj
+  const { [GEMINI_MEMORY_CONTEXT_FIELD]: _omitted, ...rest } = obj
+  return rest
+}
+
+function cleanGeminiResponse(rawResponse: Record<string, unknown>): Record<string, unknown> {
+  const cleaned = omitGeminiMemoryContext(rawResponse)
+  const next: Record<string, unknown> = cleaned === rawResponse ? { ...rawResponse } : cleaned
+  if (typeof next.output === 'string') {
+    next.output = stripTrailingInjectedSuffix(next.output)
+  } else if (isPlainObject(next.output)) {
+    next.output = omitGeminiMemoryContext(next.output)
+  }
+  if (typeof next.error === 'string') {
+    next.error = stripTrailingInjectedSuffix(next.error)
+  } else if (isPlainObject(next.error)) {
+    next.error = omitGeminiMemoryContext(next.error)
+  }
+  return next
+}
+
 export function extractGeminiResponse(result: GeminiFunction): { outputText: string; isError: boolean } {
-  const response = isPlainObject(result.response) ? result.response : {}
+  const rawResponse = isPlainObject(result.response) ? result.response : null
+  const response = rawResponse ? cleanGeminiResponse(rawResponse) : {}
   const output = geminiResponseFieldText(response.output)
   const error = response.error ?? result.error
   const errorText = geminiResponseFieldText(error)
@@ -817,7 +848,7 @@ export function extractGeminiResponse(result: GeminiFunction): { outputText: str
     || GEMINI_NONZERO_EXIT_RE.test(output)
   const outputText = [output, errorText].filter(Boolean).join('\n')
     || (nonzeroExitCode(exitCode) ? `Command exited with code ${exitCode}.` : '')
-    || (response.output === undefined ? geminiResponseFieldText(result.response) : '')
+    || (response.output === undefined ? geminiResponseFieldText(rawResponse ? response : result.response) : '')
   return { outputText, isError }
 }
 

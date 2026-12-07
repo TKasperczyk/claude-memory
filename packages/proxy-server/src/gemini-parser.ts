@@ -2,10 +2,13 @@ import { isPlainObject, normalizePortableProject, sha256Hex } from '@claude-memo
 import {
   extractGeminiHumanText,
   isGeminiCompactionPrompt,
-  stripInjectedAndMachineText
+  isInjectedMemoryBlock,
+  stripInjectedAndMachineText,
+  stripTrailingInjectedSuffix
 } from './text-sanitize.js'
 import type { ParsedFailureInfo, ParsedPromptInfo } from './wire-types.js'
 import {
+  GEMINI_MEMORY_CONTEXT_FIELD,
   createAnchorCollector,
   estimateProgressBytes,
   extractGeminiResponse,
@@ -173,7 +176,7 @@ export function analyzeGeminiRequest(params: WireAnalyzeParams): AnalyzedWireReq
       const errorText = stripInjectedAndMachineText(outputText)
       const toolUseId = geminiFunctionId(call) ?? geminiFunctionId(part.functionResponse)
         ?? `anonymous:${sha256Hex(JSON.stringify([call.name, command, errorText]))}`
-      const { anchorKey } = collector.addToolAnchor(toolUseId, content)
+      const { anchorKey } = collector.addToolAnchor(toolUseId, part.functionResponse)
       failure = { toolUseId, toolName: call.name, command, errorText, anchorKey }
     }
   }
@@ -224,11 +227,32 @@ export const geminiWireAdapter: WireProviderAdapter = {
         if (!isGeminiTextPart(part) || part.text.includes(text)) return
         return () => { part.text = `${part.text}\n\n${text}` }
       },
-      (content, text) => {
-        const parts = content.parts
-        if (!Array.isArray(parts)) return
-        if (geminiParts(content).some(part => isGeminiTextPart(part) && part.text === text)) return
-        return () => { parts.push({ text }) }
+      (fn, text) => {
+        const response = fn.response
+        if (!isPlainObject(response)) return
+        const stringField = typeof response.output === 'string' && response.output.length > 0
+          ? 'output'
+          : typeof response.error === 'string'
+            ? 'error'
+            : typeof response.output === 'string'
+              ? 'output'
+              : null
+        if (stringField) {
+          const current = response[stringField] as string
+          if (current.includes(text)) return
+          const next = `${current}\n\n${text}`
+          if (stripTrailingInjectedSuffix(next) !== stripTrailingInjectedSuffix(current)) return
+          return () => { response[stringField] = next }
+        }
+        const container = isPlainObject(response.error)
+          ? response.error
+          : isPlainObject(response.output)
+            ? response.output
+            : response.error === undefined && response.output === undefined
+              ? response
+              : null
+        if (!container || container[GEMINI_MEMORY_CONTEXT_FIELD] !== undefined || !isInjectedMemoryBlock(text)) return
+        return () => { container[GEMINI_MEMORY_CONTEXT_FIELD] = text }
       }
     )
   }

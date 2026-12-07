@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test'
-import { parseLosslessJson } from '../src/lossless-json.js'
+import { parseLosslessJson, stringifyWithGeminiTextEdits } from '../src/lossless-json.js'
+import { GEMINI_MEMORY_CONTEXT_FIELD } from '../src/wire-utils.js'
 
 describe('lossless-json.ts — parseLosslessJson', () => {
   it('preserves -0, unsafe integers, and non-canonical floats/exponents verbatim across mutations', () => {
@@ -64,5 +65,61 @@ describe('lossless-json.ts — parseLosslessJson', () => {
     for (const input of invalidInputs) {
       expect(() => parseLosslessJson(input)).toThrow(SyntaxError)
     }
+  })
+})
+
+describe('lossless-json.ts — stringifyWithGeminiTextEdits', () => {
+  it('splices response string suffixes and reserved properties while preserving escapes, formatting, and numbers', () => {
+    const raw =
+      '{\n'
+      + '  "contents": [\n'
+      + '    { "role": "user", "parts": [{ "text": "Check \\u0057AL" }] },\n'
+      + '    { "role": "model", "parts": [\n'
+      + '      { "functionResponse": { "name": "run_command", "response": { "output": "Err \\u0031\\n" } } },\n'
+      + '      { "functionResponse": { "name": "run_command", "response": { "error": { "ratio": 1.20e-2, "unsafe": 9007199254740993 } } } },\n'
+      + '      { "functionResponse": { "name": "run_command", "response": {} } }\n'
+      + '    ] }\n'
+      + '  ]\n'
+      + '}'
+    const body = JSON.parse(raw)
+    body.contents[0].parts[0].text += '\n\n<prior-knowledge>WAL</prior-knowledge>'
+    body.contents[1].parts[0].functionResponse.response.output += '\n\n<known-failure-matches>Fix 1</known-failure-matches>'
+    body.contents[1].parts[1].functionResponse.response.error[GEMINI_MEMORY_CONTEXT_FIELD] = '<known-failure-matches>Fix 2</known-failure-matches>'
+    body.contents[1].parts[2].functionResponse.response[GEMINI_MEMORY_CONTEXT_FIELD] = '<known-failure-matches>Fix 3</known-failure-matches>'
+    // Verify removed sibling-part append is ignored even if parts array grows
+    body.contents[1].parts.push({ text: 'must-not-append' })
+
+    const out = stringifyWithGeminiTextEdits(raw, body)
+    expect(out).toContain('Check \\u0057AL\\n\\n<prior-knowledge>WAL</prior-knowledge>')
+    expect(out).toContain('"output": "Err \\u0031\\n\\n\\n<known-failure-matches>Fix 1</known-failure-matches>"')
+    expect(out).toContain('"ratio": 1.20e-2, "unsafe": 9007199254740993 ,"_claudeMemoryContext":"<known-failure-matches>Fix 2</known-failure-matches>"')
+    expect(out).toContain('"response": {"_claudeMemoryContext":"<known-failure-matches>Fix 3</known-failure-matches>"}')
+    expect(out).not.toContain('must-not-append')
+
+    const reparsed = JSON.parse(out)
+    expect(reparsed.contents[1].parts).toHaveLength(3)
+    expect(reparsed.contents[1].parts[0].functionResponse.response.output).toBe('Err 1\n\n\n<known-failure-matches>Fix 1</known-failure-matches>')
+    expect(reparsed.contents[1].parts[1].functionResponse.response.error[GEMINI_MEMORY_CONTEXT_FIELD]).toBe('<known-failure-matches>Fix 2</known-failure-matches>')
+    expect(reparsed.contents[1].parts[2].functionResponse.response[GEMINI_MEMORY_CONTEXT_FIELD]).toBe('<known-failure-matches>Fix 3</known-failure-matches>')
+  })
+
+  it('resolves the last decoded occurrence of duplicate or unicode-escaped keys and sorts unordered splices', () => {
+    const raw =
+      '{"contents":[{"role":"model","parts":[{'
+      + '"functionResponse":{"name":"old","response":{"output":"stale"}},'
+      + '"\\u0066unctionResponse":{"name":"run_command","response":{"error":"stale","\\u0065rror":"boom","output":"out","\\u006futput":"real"}},'
+      + '"text":"hi"'
+      + '}]}]}'
+    const body = JSON.parse(raw)
+    body.contents[0].parts[0].functionResponse.response.error += '\n\n<known-failure-matches>E</known-failure-matches>'
+    body.contents[0].parts[0].functionResponse.response.output += '\n\n<known-failure-matches>O</known-failure-matches>'
+    body.contents[0].parts[0].text += '\n\n<prior-knowledge>T</prior-knowledge>'
+
+    const out = stringifyWithGeminiTextEdits(raw, body)
+    expect(out).toContain('"response":{"output":"stale"}')
+    expect(out).toContain('"error":"stale","\\u0065rror":"boom\\n\\n<known-failure-matches>E</known-failure-matches>"')
+    expect(out).toContain('"output":"out","\\u006futput":"real\\n\\n<known-failure-matches>O</known-failure-matches>"')
+    expect(out).toContain('"text":"hi\\n\\n<prior-knowledge>T</prior-knowledge>"')
+    expect(JSON.parse(out)).toEqual(body)
   })
 })

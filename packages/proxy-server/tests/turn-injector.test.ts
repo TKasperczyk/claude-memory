@@ -3,6 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'bun:test'
 import { NamespaceDbPool, openNamespaceDatabase } from '../src/db.js'
+import { analyzeGeminiRequest } from '../src/gemini-parser.js'
+import { extractEventsFromObservePayload } from '../src/session-wire-mapper.js'
 import { SqliteSessionObserverStore } from '../src/store-adapter.js'
 import {
   SessionInjectionStore,
@@ -11,11 +13,13 @@ import {
   type SessionInjectionRepo,
   type StoredInjectionRow
 } from '../src/turn-injector.js'
-import { extractCompactObserveSnapshot } from '../src/wire-utils.js'
+import { GEMINI_MEMORY_CONTEXT_FIELD, extractCompactObserveSnapshot, extractGeminiResponse } from '../src/wire-utils.js'
 import {
   GEMINI_COMMAND,
   GEMINI_COMPACTION_PROMPT,
+  GEMINI_FAILURE_OUTPUT,
   GEMINI_PATH,
+  GEMINI_SESSION,
   geminiBody,
   geminiCall,
   geminiResult,
@@ -103,10 +107,23 @@ describe('Gemini turn injection', () => {
         ]
       })
       expect(JSON.stringify(snapshot.requestBody)).not.toContain('__ai_proxy_number_')
+      const numericGuidance = '<known-failure-matches>Persist numeric tool guidance</known-failure-matches>'
       const injected = store.commitInjection({
-        db, ctx: first, kind: 'failure', injectedText: 'Persist numeric tool guidance', memoryIds: ['numeric']
+        db, ctx: first, kind: 'failure', injectedText: numericGuidance, memoryIds: ['numeric']
       })
       expect(injected.body).toContain(numericText)
+      expect(injected.body).toContain(
+        `"ratio":1.20e-2,"unsafe":9007199254740993,"_claudeMemoryContext":${JSON.stringify(numericGuidance)}`
+      )
+      const injectedParsed = JSON.parse(injected.body!)
+      expect(injectedParsed.contents[2].parts).toHaveLength(1)
+      expect(injectedParsed.contents[2].parts[0].functionResponse.response.error[GEMINI_MEMORY_CONTEXT_FIELD]).toBe(
+        numericGuidance
+      )
+      const reanalyzed = analyzeGeminiRequest({ path: GEMINI_PATH, headers: {}, body: injectedParsed })
+      expect(reanalyzed.failure?.anchorKey).toBe(first.failure?.anchorKey)
+      expect(reanalyzed.failure?.errorText).toBe(first.failure?.errorText)
+      expect(extractCompactObserveSnapshot(reanalyzed, injectedParsed, GEMINI_PATH)?.requestBody).toEqual(snapshot.requestBody)
     } finally {
       db.close(false)
     }
@@ -155,9 +172,17 @@ describe('Gemini turn injection', () => {
       expect(ctx.replayedIds).toEqual(['gemini-prompt'])
       const injected = store.commitInjection({ db, ctx, kind: 'failure', injectedText: knownFailure, memoryIds: ['gemini-failure'] })
       expect(injected.body?.replace(`\\n\\n${priorKnowledge}`, '')
-        .replace(`,${JSON.stringify({ text: knownFailure })}`, '')).toBe(rawBody)
+        .replace(`\\n\\n${knownFailure}`, '')).toBe(rawBody)
       const parsed = JSON.parse(injected.body!)
-      expect(parsed.contents[2]).toEqual({ role: 'model', parts: [result.parts[0], { text: knownFailure }] })
+      expect(parsed.contents[2]).toEqual({
+        role: 'model',
+        parts: [{
+          functionResponse: {
+            name: 'run_command',
+            response: { output: `${GEMINI_FAILURE_OUTPUT}\n\n${knownFailure}` }
+          }
+        }]
+      })
 
       const retry = await store.prepareTurn({ db, ...params, rawBody, mode: 'replay_only' })
       expect(store.recordNoopOrReplay({ db, ctx: retry }).body).toBe(injected.body)
@@ -165,6 +190,19 @@ describe('Gemini turn injection', () => {
       const replay = store.recordNoopOrReplay({ db, ctx: next })
       expect(next.replayedIds).toEqual(['gemini-prompt', 'gemini-failure'])
       expect(JSON.parse(replay.body!).contents.slice(0, 3)).toEqual(parsed.contents)
+      // Re-analyzing already-injected bytes stays idempotent and keeps observe cursors invariant.
+      const rePrepared = await store.prepareTurn({ db, ...params, rawBody: injected.body!, mode: 'replay_only' })
+      expect(store.recordNoopOrReplay({ db, ctx: rePrepared }).modified).toBe(false)
+      const preObs = extractEventsFromObservePayload(
+        { provider: 'google', path: GEMINI_PATH, sessionId: GEMINI_SESSION, namespace, requestBody: rawBody },
+        { existingEventCount: 0, nowMs: 1000 }
+      )
+      const postObs = extractEventsFromObservePayload(
+        { provider: 'google', path: GEMINI_PATH, sessionId: GEMINI_SESSION, namespace, requestBody: injected.body! },
+        { existingEventCount: 0, nowMs: 1000 }
+      )
+      expect(postObs.ingestCursor).toEqual(preObs.ingestCursor)
+      expect(postObs.events).toEqual(preObs.events)
     } finally {
       db.close(false)
     }
@@ -232,6 +270,198 @@ describe('Gemini turn injection', () => {
       store.recordNoopOrReplay({ db, ctx: await prepare('Investigate '.repeat(200)) })
       const after = await prepare('Continue from here')
       expect(after).toMatchObject({ compactionEpoch: 1, compactionEvent: { reason: 'progress_drop' } })
+    } finally {
+      db.close(false)
+    }
+  })
+
+  it('places nested failure guidance across response shapes and preserves replay, snapshot, and observe invariance', async () => {
+    const knownFailure = '<known-failure-matches>\n- Check lock timeout\n</known-failure-matches>'
+    const cases: Array<{
+      name: string
+      response: Record<string, unknown>
+      assertInjected: (response: Record<string, unknown>) => void
+    }> = [
+      {
+        name: 'string_output_and_error',
+        response: { output: 'stdout line', error: 'EACCES' },
+        assertInjected: r => {
+          expect(r.output).toBe(`stdout line\n\n${knownFailure}`)
+          expect(r.error).toBe('EACCES')
+        }
+      },
+      {
+        name: 'empty_output_prefers_string_error',
+        response: { output: '', error: 'EACCES' },
+        assertInjected: r => {
+          expect(r.output).toBe('')
+          expect(r.error).toBe(`EACCES\n\n${knownFailure}`)
+        }
+      },
+      {
+        name: 'empty_output_with_is_error',
+        response: { output: '', isError: true },
+        assertInjected: r => {
+          expect(r.output).toBe(`\n\n${knownFailure}`)
+        }
+      },
+      {
+        name: 'object_error_keeps_fields',
+        response: { error: { message: 'EACCES', code: 13 } },
+        assertInjected: r => {
+          expect(r.error).toEqual({ message: 'EACCES', code: 13, [GEMINI_MEMORY_CONTEXT_FIELD]: knownFailure })
+          expect('output' in r).toBe(false)
+        }
+      },
+      {
+        name: 'object_output_with_is_error',
+        response: { output: { stderr: 'boom' }, isError: true },
+        assertInjected: r => {
+          expect(r.output).toEqual({ stderr: 'boom', [GEMINI_MEMORY_CONTEXT_FIELD]: knownFailure })
+        }
+      },
+      {
+        name: 'exit_code_only_uses_response_root',
+        response: { exitCode: 1 },
+        assertInjected: r => {
+          expect(r).toEqual({ exitCode: 1, [GEMINI_MEMORY_CONTEXT_FIELD]: knownFailure })
+        }
+      },
+      {
+        name: 'details_without_output_or_error_uses_response_root',
+        response: { isError: true, details: 'EACCES' },
+        assertInjected: r => {
+          expect(r).toEqual({ isError: true, details: 'EACCES', [GEMINI_MEMORY_CONTEXT_FIELD]: knownFailure })
+        }
+      }
+    ]
+
+    for (const tc of cases) {
+      const { db } = openNamespaceDatabase(makeTempDir(), `gemini_shape_${tc.name}`)
+      try {
+        const store = new SessionInjectionStore()
+        const rawBody = JSON.stringify(geminiBody([
+          geminiUser('Run checks'),
+          { role: 'model', parts: [geminiCall()] },
+          { role: 'model', parts: [{ functionResponse: { name: 'run_command', response: tc.response } }] }
+        ]))
+        const ctx = await store.prepareTurn({ db, provider: 'google', path: GEMINI_PATH, headers: {}, rawBody })
+        expect(ctx.kind).toBe('failure')
+        const preSnapshot = extractCompactObserveSnapshot(ctx.wire!, ctx.parsedBody, GEMINI_PATH)!
+        const preObs = extractEventsFromObservePayload(
+          { provider: 'google', path: GEMINI_PATH, sessionId: GEMINI_SESSION, namespace: `gemini_shape_${tc.name}`, requestBody: rawBody },
+          { existingEventCount: 0, nowMs: 1000 }
+        )
+
+        const injected = store.commitInjection({
+          db, ctx, kind: 'failure', injectedText: knownFailure, memoryIds: [`mem-${tc.name}`]
+        })
+        expect(injected.modified).toBe(true)
+        const injectedParsed = JSON.parse(injected.body!)
+        expect(injectedParsed.contents[2].role).toBe('model')
+        expect(injectedParsed.contents[2].parts).toHaveLength(1)
+        tc.assertInjected(injectedParsed.contents[2].parts[0].functionResponse.response)
+
+        // Retry from original bytes produces the exact same wire body.
+        const retry = await store.prepareTurn({ db, provider: 'google', path: GEMINI_PATH, headers: {}, rawBody, mode: 'replay_only' })
+        expect(store.recordNoopOrReplay({ db, ctx: retry }).body).toBe(injected.body)
+
+        // Re-analysis of already-injected bytes preserves anonymous ID, errorText, snapshot, and observe cursor.
+        const postWire = analyzeGeminiRequest({ path: GEMINI_PATH, headers: {}, body: injectedParsed })
+        expect(postWire.failure?.anchorKey).toBe(ctx.failure?.anchorKey)
+        expect(postWire.failure?.toolUseId).toBe(ctx.failure?.toolUseId)
+        expect(postWire.failure?.errorText).toBe(ctx.failure?.errorText)
+        expect(extractCompactObserveSnapshot(postWire, injectedParsed, GEMINI_PATH)?.requestBody).toEqual(preSnapshot.requestBody)
+        const postObs = extractEventsFromObservePayload(
+          { provider: 'google', path: GEMINI_PATH, sessionId: GEMINI_SESSION, namespace: `gemini_shape_${tc.name}`, requestBody: injected.body! },
+          { existingEventCount: 0, nowMs: 1000 }
+        )
+        expect(postObs.ingestCursor).toEqual(preObs.ingestCursor)
+        expect(postObs.events).toEqual(preObs.events)
+
+        const rePrepared = await store.prepareTurn({
+          db, provider: 'google', path: GEMINI_PATH, headers: {}, rawBody: injected.body!, mode: 'replay_only'
+        })
+        expect(store.recordNoopOrReplay({ db, ctx: rePrepared }).modified).toBe(false)
+      } finally {
+        db.close(false)
+      }
+    }
+  })
+
+  it('anchors parallel failed functionResponses independently in one content and skips unsupported or ambiguous edits', async () => {
+    const { db } = openNamespaceDatabase(makeTempDir(), 'gemini_parallel_and_skips')
+    try {
+      const store = new SessionInjectionStore()
+      const user = geminiUser('Run both commands')
+      const call1 = geminiCall('cargo test a', 'call_a')
+      const call2 = geminiCall('cargo test b', 'call_b')
+      const fail1 = geminiResult('Output:\nerr A\nCommand exited with code 1.', 'call_a')
+      const fail2 = geminiResult('Output:\nerr B\nCommand exited with code 1.', 'call_b')
+      const matchA = '<known-failure-matches>Fix A</known-failure-matches>'
+      const matchB = '<known-failure-matches>Fix B</known-failure-matches>'
+
+      // Turn 1: first failure arrives and commits against call_a.
+      const turn1Raw = JSON.stringify(geminiBody([user, { role: 'model', parts: [call1] }, { role: 'model', parts: [fail1] }]))
+      const ctx1 = await store.prepareTurn({ db, provider: 'google', path: GEMINI_PATH, headers: {}, rawBody: turn1Raw })
+      store.commitInjection({ db, ctx: ctx1, kind: 'failure', injectedText: matchA, memoryIds: ['mem-a'] })
+
+      // Turn 2: both failed functionResponses share one model content block; each lands in its own response.
+      const combinedRaw = JSON.stringify(geminiBody([
+        user,
+        { role: 'model', parts: [call1, call2] },
+        { role: 'model', parts: [fail1, fail2] }
+      ]))
+      const ctx2 = await store.prepareTurn({ db, provider: 'google', path: GEMINI_PATH, headers: {}, rawBody: combinedRaw })
+      expect(ctx2.kind).toBe('failure')
+      expect(ctx2.failure?.toolUseId).toBe('call_b')
+      expect(ctx2.replayedIds).toEqual(['mem-a'])
+      const committed = store.commitInjection({ db, ctx: ctx2, kind: 'failure', injectedText: matchB, memoryIds: ['mem-b'] })
+      const parsed = JSON.parse(committed.body!)
+      expect(parsed.contents[2].parts).toHaveLength(2)
+      expect(parsed.contents[2].parts[0].functionResponse.response.output).toBe(
+        `${fail1.functionResponse.response.output}\n\n${matchA}`
+      )
+      expect(parsed.contents[2].parts[1].functionResponse.response.output).toBe(
+        `${fail2.functionResponse.response.output}\n\n${matchB}`
+      )
+
+      // Unsupported response shapes and ambiguous wrapper text skip cleanly without mutating body.
+      for (const [label, fnResp, injectedText] of [
+        ['numeric_error', { name: 'run_command', id: 'skip_1', response: { error: 500 } }, matchA],
+        ['occupied_reserved', { name: 'run_command', id: 'skip_2', response: { exitCode: 1, [GEMINI_MEMORY_CONTEXT_FIELD]: 'existing' } }, matchA],
+        ['missing_response', { name: 'run_command', id: 'skip_3', isError: true }, matchA],
+        ['untagged_on_string', geminiResult(undefined, 'skip_4').functionResponse, 'untagged plain text'],
+        ['nested_close_tag', geminiResult(undefined, 'skip_5').functionResponse, '<known-failure-matches>a</known-failure-matches>b</known-failure-matches>']
+      ] as const) {
+        const raw = JSON.stringify(geminiBody([
+          user,
+          { role: 'model', parts: [geminiCall('echo fail', label)] },
+          { role: 'model', parts: [{ functionResponse: { ...fnResp, id: label } }] }
+        ]))
+        const ctx = await store.prepareTurn({ db, provider: 'google', path: GEMINI_PATH, headers: {}, rawBody: raw })
+        expect(ctx.kind).toBe('failure')
+        const res = store.commitInjection({ db, ctx, kind: 'failure', injectedText, memoryIds: [`skip-${label}`] })
+        expect(res.modified).toBe(false)
+      }
+
+      // Pre-existing unwrapped _claudeMemoryContext tool data is preserved by extraction.
+      expect(extractGeminiResponse({
+        name: 'run_command',
+        response: { error: { code: 13, [GEMINI_MEMORY_CONTEXT_FIELD]: 'tool-owned diagnostic' } }
+      })).toEqual({
+        outputText: '{"code":13,"_claudeMemoryContext":"tool-owned diagnostic"}',
+        isError: true
+      })
+
+      // Injected exit-code line inside a successful output never flips isError to true.
+      const cleanSuccess = extractGeminiResponse({
+        name: 'run_command',
+        response: {
+          output: 'Output:\nCommand exited with code 0.\n\n<known-failure-matches>\nCommand exited with code 7.\n</known-failure-matches>'
+        }
+      })
+      expect(cleanSuccess).toEqual({ outputText: 'Output:\nCommand exited with code 0.', isError: false })
     } finally {
       db.close(false)
     }

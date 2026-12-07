@@ -225,11 +225,18 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
     expect(turn2.status).toBe(200)
     expect(turn2.headers.get('x-memory-kind')).toBe('failure')
     expect(turn2.headers.get('x-memory-injected-ids')).toBe(JSON.stringify([failureId]))
-    const body = await turn2.json() as { contents: Array<{ parts: Array<{ text?: string }> }> }
+    const body = await turn2.json() as {
+      contents: Array<{
+        role: string
+        parts: Array<{ text?: string; functionResponse?: { name: string; response?: { output?: string } } }>
+      }>
+    }
     expect(body.contents[0].parts[0].text).toContain('<prior-knowledge>')
-    expect(body.contents[2].parts).toHaveLength(2)
-    expect(body.contents[2].parts[0]).toEqual(result.parts[0])
-    expect(body.contents[2].parts[1].text).toContain('<known-failure-matches>')
+    expect(body.contents[2].role).toBe('model')
+    expect(body.contents[2].parts).toHaveLength(1)
+    expect(body.contents[2].parts[0].functionResponse?.name).toBe('run_command')
+    const injectedOutput = body.contents[2].parts[0].functionResponse?.response?.output ?? ''
+    expect(injectedOutput.startsWith(`${result.parts[0].functionResponse.response.output}\n\n<known-failure-matches>`)).toBe(true)
     while (server.observer.pendingCount() > 0) await Bun.sleep(5)
     const db = server.dbPool.getDb(namespace)
     expect(db.query('SELECT provider, project, first_prompt FROM session_history').get()).toEqual({
