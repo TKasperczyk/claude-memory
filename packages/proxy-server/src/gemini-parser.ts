@@ -1,4 +1,4 @@
-import { isPlainObject, normalizePortableProject, sha256Hex } from '@claude-memory/core'
+import { deriveUserPartsView, isPlainObject, normalizePortableProject, sha256Hex } from '@claude-memory/core'
 import {
   extractGeminiHumanText,
   isGeminiCompactionPrompt,
@@ -46,12 +46,16 @@ export function extractGeminiSessionMeta(systemInstruction: unknown): {
   return { sessionId, cwd, portableProject: normalizePortableProject(cwd) }
 }
 
-export function geminiContentText(content: Record<string, unknown>, compact = false): string {
+export function geminiContentTextParts(content: Record<string, unknown>, compact = false): string[] {
   return geminiParts(content).filter(isGeminiTextPart).map(part =>
     content.role === 'user' && !compact
       ? extractGeminiHumanText(part.text)
       : stripInjectedAndMachineText(part.text)
-  ).filter(Boolean).join('\n')
+  ).filter(Boolean)
+}
+
+export function geminiContentText(content: Record<string, unknown>, compact = false): string {
+  return geminiContentTextParts(content, compact).join('\n')
 }
 
 export function geminiCompactionSummary(contents: unknown[]): string | undefined {
@@ -159,9 +163,11 @@ export function analyzeGeminiRequest(params: WireAnalyzeParams): AnalyzedWireReq
         .filter(({ clean }) => clean)
       const last = humanParts.at(-1)
       if (last) {
-        const cleanText = humanParts.map(({ clean }) => clean).join('\n')
+        const cleanParts = humanParts.map(({ clean }) => clean)
+        const cleanText = cleanParts.join('\n')
         const rawText = humanParts.map(({ part }) => part.text).join('\n')
-        prompt = { cleanText, rawText, ...collector.addPromptAnchor(cleanText, last.part) }
+        const { viewText, isPeerMessage } = deriveUserPartsView(cleanParts)
+        prompt = { cleanText, rawText, viewText, isPeerMessage, ...collector.addPromptAnchor(cleanText, last.part) }
       }
     }
 
@@ -209,7 +215,8 @@ export function analyzeGeminiRequest(params: WireAnalyzeParams): AnalyzedWireReq
   const turns = extractLastTurns(contents.slice(0, -1), 4, {
     isUser: content => content.role === 'user',
     isAssistant: content => content.role === 'model',
-    extractCleanText: content => geminiContentText(content)
+    extractCleanText: content => geminiContentText(content),
+    extractUserParts: content => geminiContentTextParts(content)
   })
   return { ...eligible, kind: 'prompt', prompt: { ...prompt, turns } }
 }

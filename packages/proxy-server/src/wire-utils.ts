@@ -2,9 +2,11 @@ import {
   MAX_ERROR_TOOL_RESULT_CHARS,
   MAX_TOOL_RESULT_CHARS,
   compactToolResultForExtraction,
+  deriveUserPartsView,
   isPlainObject,
   normalizePortableProject,
   sha256Hex,
+  stripStandaloneWrappersForView,
   type PortableProject,
   type TranscriptContextTurn
 } from '@claude-memory/core'
@@ -206,15 +208,17 @@ export function createAnchorCollector(scope = ''): AnchorCollector {
 export function extractTextContent(
   content: unknown,
   allowedBlockTypes: ReadonlySet<string>
-): { rawText: string; cleanText: string } {
+): { rawText: string; cleanText: string; cleanParts: string[] } {
   if (typeof content === 'string') {
+    const cleanText = stripInjectedAndMachineText(content)
     return {
       rawText: content,
-      cleanText: stripInjectedAndMachineText(content)
+      cleanText,
+      cleanParts: cleanText.length > 0 ? [cleanText] : []
     }
   }
   if (!Array.isArray(content)) {
-    return { rawText: '', cleanText: '' }
+    return { rawText: '', cleanText: '', cleanParts: [] }
   }
   const rawParts: string[] = []
   const cleanParts: string[] = []
@@ -234,7 +238,8 @@ export function extractTextContent(
   }
   return {
     rawText: rawParts.join('\n'),
-    cleanText: cleanParts.join('\n').trim()
+    cleanText: cleanParts.join('\n').trim(),
+    cleanParts
   }
 }
 
@@ -521,6 +526,7 @@ export function extractLastTurns(
     isUser: (item: Record<string, unknown>) => boolean
     isAssistant: (item: Record<string, unknown>) => boolean
     extractCleanText: (item: Record<string, unknown>) => string
+    extractUserParts?: (item: Record<string, unknown>) => string[]
   }
 ): TranscriptContextTurn[] {
   if (count <= 0 || items.length === 0) return []
@@ -534,8 +540,16 @@ export function extractLastTurns(
       if (cleanText.length > 0) {
         if (current) {
           turns.push(current)
+          current = null
         }
-        current = { user: cleanText }
+        const parts = hooks.extractUserParts ? hooks.extractUserParts(item) : [cleanText]
+        const { viewText, isPeerMessage } = deriveUserPartsView(parts)
+        // Drop standalone peer-message turns and pure-wrapper turns (with their
+        // following assistant replies) BEFORE applying the last-N slice so bursts
+        // of peer traffic cannot evict the owner's recent context.
+        if (!isPeerMessage && viewText.length > 0) {
+          current = { user: viewText }
+        }
       }
     } else if (hooks.isAssistant(item)) {
       const cleanText = hooks.extractCleanText(item)
@@ -550,6 +564,25 @@ export function extractLastTurns(
   }
 
   return turns.slice(-count)
+}
+
+function buildSnapshotUserViewFields(
+  rawParts: readonly string[],
+  clippedParts: readonly string[]
+): Record<string, unknown> {
+  if (rawParts.length === 0) return {}
+  const derived = deriveUserPartsView(rawParts)
+  if (derived.isPeerMessage) {
+    return { snapshot_is_peer_message: true }
+  }
+  const postClipView = stripStandaloneWrappersForView(clippedParts.join('\n'))
+  const expectedView = derived.viewText.length > COMPACT_MAX_TEXT_CHARS
+    ? derived.viewText.slice(0, COMPACT_MAX_TEXT_CHARS)
+    : derived.viewText
+  if (expectedView !== postClipView) {
+    return { snapshot_view_text: expectedView }
+  }
+  return {}
 }
 
 export function sanitizeCompactText(raw: string, maxChars: number): string {
@@ -609,17 +642,34 @@ function compactAnthropicMessages(messages: unknown): Array<Record<string, unkno
   for (const msg of messages) {
     if (!isPlainObject(msg) || (msg.role !== 'user' && msg.role !== 'assistant')) continue
     if (typeof msg.content === 'string') {
-      const text = sanitizeCompactText(msg.content, COMPACT_MAX_TEXT_CHARS)
-      if (text) out.push({ role: msg.role, content: text })
+      const unclipped = stripInjectedAndMachineText(msg.content).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+      const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
+        ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS)
+        : unclipped
+      if (text) {
+        const viewFields = msg.role === 'user' ? buildSnapshotUserViewFields([unclipped], [text]) : {}
+        out.push({ role: msg.role, content: text, ...viewFields })
+      }
       continue
     }
     if (!Array.isArray(msg.content)) continue
     const blocks: Array<Record<string, unknown>> = []
+    const rawUserParts: string[] = []
+    const clippedUserParts: string[] = []
     for (const block of msg.content) {
       if (!isPlainObject(block) || typeof block.type !== 'string') continue
       if (block.type === 'text' && typeof block.text === 'string') {
-        const text = sanitizeCompactText(block.text, COMPACT_MAX_TEXT_CHARS)
-        if (text) blocks.push({ type: 'text', text })
+        const unclipped = stripInjectedAndMachineText(block.text).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+        const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
+          ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS)
+          : unclipped
+        if (text) {
+          blocks.push({ type: 'text', text })
+          if (msg.role === 'user') {
+            rawUserParts.push(unclipped)
+            clippedUserParts.push(text)
+          }
+        }
       } else if (
         (block.type === 'tool_use' || block.type === 'server_tool_use')
         && typeof block.name === 'string'
@@ -664,7 +714,8 @@ function compactAnthropicMessages(messages: unknown): Array<Record<string, unkno
       }
     }
     if (blocks.length > 0) {
-      out.push({ role: msg.role, content: blocks })
+      const viewFields = msg.role === 'user' ? buildSnapshotUserViewFields(rawUserParts, clippedUserParts) : {}
+      out.push({ role: msg.role, content: blocks, ...viewFields })
     }
   }
   return out
@@ -744,31 +795,49 @@ function compactCodexInput(input: unknown): Array<Record<string, unknown>> {
       || type === 'agent_message'
     ) {
       if (typeof item.content === 'string') {
-        const text = sanitizeCompactText(item.content, COMPACT_MAX_TEXT_CHARS)
+        const unclipped = stripInjectedAndMachineText(item.content).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+        const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
+          ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS)
+          : unclipped
         if (text) {
+          const viewFields = item.role === 'user' ? buildSnapshotUserViewFields([unclipped], [text]) : {}
           out.push({
             ...(type ? { type } : {}),
             ...(typeof item.role === 'string' ? { role: item.role } : {}),
-            content: text
+            content: text,
+            ...viewFields
           })
         }
       } else if (Array.isArray(item.content)) {
         const parts: Array<{ type: string; text: string }> = []
+        const rawUserParts: string[] = []
+        const clippedUserParts: string[] = []
         for (const p of item.content) {
           if (
             isPlainObject(p)
             && (p.type === 'input_text' || p.type === 'output_text' || p.type === 'text')
             && typeof p.text === 'string'
           ) {
-            const text = sanitizeCompactText(p.text, COMPACT_MAX_TEXT_CHARS)
-            if (text) parts.push({ type: p.type, text })
+            const unclipped = stripInjectedAndMachineText(p.text).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+            const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
+              ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS)
+              : unclipped
+            if (text) {
+              parts.push({ type: p.type, text })
+              if (item.role === 'user') {
+                rawUserParts.push(unclipped)
+                clippedUserParts.push(text)
+              }
+            }
           }
         }
         if (parts.length > 0) {
+          const viewFields = item.role === 'user' ? buildSnapshotUserViewFields(rawUserParts, clippedUserParts) : {}
           out.push({
             ...(type ? { type } : {}),
             ...(typeof item.role === 'string' ? { role: item.role } : {}),
-            content: parts
+            content: parts,
+            ...viewFields
           })
         }
       }
@@ -859,6 +928,8 @@ function compactGeminiContents(contents: unknown): Array<Record<string, unknown>
       return {}
     }
     const parts: Array<Record<string, unknown>> = []
+    const rawUserParts: string[] = []
+    const clippedUserParts: string[] = []
     for (const part of geminiParts(content)) {
       if (isGeminiFunction(part.functionCall)) {
         const { name, args } = part.functionCall
@@ -880,12 +951,24 @@ function compactGeminiContents(contents: unknown): Array<Record<string, unknown>
         })
       } else if (isGeminiTextPart(part)) {
         const rawText = content.role === 'user' ? extractGeminiHumanText(part.text) : part.text
-        const text = sanitizeCompactText(rawText, COMPACT_MAX_TEXT_CHARS)
-        if (text) parts.push({ text })
+        const unclipped = rawText
+          ? stripInjectedAndMachineText(rawText).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+          : ''
+        const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
+          ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS)
+          : unclipped
+        if (text) {
+          parts.push({ text })
+          if (content.role === 'user') {
+            rawUserParts.push(unclipped)
+            clippedUserParts.push(text)
+          }
+        }
       }
     }
+    const viewFields = content.role === 'user' ? buildSnapshotUserViewFields(rawUserParts, clippedUserParts) : {}
     // Keep empty placeholders so the ingest cursor stays aligned with raw wire bodies.
-    return { role: content.role, parts }
+    return { role: content.role, parts, ...viewFields }
   })
 }
 

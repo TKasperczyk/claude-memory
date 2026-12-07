@@ -77,7 +77,7 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
     expect(cosineSimilarity(result[1], makeVector(1024, i => (i === 5 ? 3 : 0.1)))).toBeCloseTo(1, 5)
   })
 
-  it('defaults OpenRouter provider routing to DeepInfra/SiliconFlow, ignores Nebius, and denies data collection', async () => {
+  it('defaults OpenRouter provider routing to PrimeIntellect/SiliconFlow/DeepInfra, ignores Nebius, allows fallbacks, and denies data collection', async () => {
     let capturedProvider: unknown
 
     const embedder = createOpenRouterEmbedder({
@@ -95,8 +95,9 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
     await embedder.embed(['hello'])
     expect(capturedProvider).toEqual({
       data_collection: 'deny',
-      order: ['DeepInfra', 'SiliconFlow'],
-      ignore: ['Nebius']
+      order: ['PrimeIntellect', 'SiliconFlow', 'DeepInfra'],
+      ignore: ['Nebius'],
+      allow_fallbacks: true
     })
 
     // Ensure returned arrays are fresh copies so callers cannot mutate DEFAULT_OPENROUTER_PROVIDER
@@ -105,8 +106,21 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
     ;(cfg.ignore as string[]).push('Another')
     expect(DEFAULT_OPENROUTER_PROVIDER).toEqual({
       data_collection: 'deny',
-      order: ['DeepInfra', 'SiliconFlow'],
-      ignore: ['Nebius']
+      order: ['PrimeIntellect', 'SiliconFlow', 'DeepInfra'],
+      ignore: ['Nebius'],
+      allow_fallbacks: true
+    })
+
+    // Custom provider overrides still enforce Nebius exclusion and data_collection: deny
+    expect(buildOpenRouterProviderConfig({ sort: 'latency', allow_fallbacks: true })).toEqual({
+      sort: 'latency',
+      allow_fallbacks: true,
+      ignore: ['Nebius'],
+      data_collection: 'deny'
+    })
+    expect(buildOpenRouterProviderConfig({ ignore: ['DeepInfra', 'nebius'] })).toEqual({
+      ignore: ['DeepInfra', 'nebius'],
+      data_collection: 'deny'
     })
   })
 

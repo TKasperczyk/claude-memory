@@ -3,6 +3,7 @@ import {
   getRecordSummary,
   getRunStatus,
   stripRecordEmbedding,
+  stripVardeWrappersForPreview,
   type ExtractionRun,
   type ExtractionRunStatus,
   type InjectionStatus,
@@ -137,9 +138,11 @@ export function truncateAtWord(text: string, maxChars: number): string {
  */
 export function extractHumanPromptPreview(
   raw: string | null | undefined,
-  maxChars = 240
+  maxChars = 240,
+  options?: { clipped?: boolean }
 ): string {
   if (typeof raw !== 'string' || raw.length === 0 || maxChars <= 0) return ''
+  const wasClipped = options?.clipped === true || raw.length > MAX_PROMPT_PREVIEW_SCAN_CHARS
   const bounded = raw.length > MAX_PROMPT_PREVIEW_SCAN_CHARS
     ? safeSliceUtf16(raw, MAX_PROMPT_PREVIEW_SCAN_CHARS)
     : raw
@@ -150,9 +153,28 @@ export function extractHumanPromptPreview(
   })
   cleaned = stripInjectedAndMachineText(stripGeminiPromptBoilerplate(cleaned))
   cleaned = cleaned.replace(LEADING_AGENTS_MD_HEADER_RE, '')
+  cleaned = stripVardeWrappersForPreview(cleaned, { clipped: wasClipped })
   const collapsed = cleaned.replace(/\s+/g, ' ').trim()
   if (!collapsed) return ''
   return truncateAtWord(collapsed, maxChars)
+}
+
+/**
+ * Shared read-time cleaner for already-persisted human prompt previews
+ * (`session_history.first_prompt`, `extraction_runs.first_prompt`,
+ * `session_injection_events.trigger_preview`). Enables clipped Varde cleanup
+ * ONLY when the stored string actually shows truncation (trailing `…` or
+ * reaching the stored length cap) so short intact literal quotations survive.
+ */
+export function readStoredHumanPromptPreview(
+  raw: string | null | undefined,
+  maxChars = 240
+): string {
+  if (typeof raw !== 'string' || raw.length === 0 || maxChars <= 0) return ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  const clipped = trimmed.endsWith('…') || trimmed.length >= maxChars
+  return extractHumanPromptPreview(raw, maxChars, { clipped })
 }
 
 function normalizeInline(raw: string | null | undefined): string {

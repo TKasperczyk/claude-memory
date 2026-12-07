@@ -117,6 +117,16 @@ const LEADING_AGENTS_MD_HEADER_RE =
   /^[ \t]*#[ \t]+AGENTS\.md instructions(?:[ \t]+for[ \t]+[^\r\n]+)?[ \t]*(?:\r?\n)+/i
 const VARDE_STANDING_DIRECTIVE_BLOCK_RE =
   /(?:^|\n\n)\[Varde standing directives\]\n(?:> [^\n]*\n)+\[\/Varde standing directives\](?=\n\n|$)/g
+const VARDE_UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
+const VARDE_PEER_CONTEXT_BEGIN = 'BEGIN VARDE PEER CONTEXT '
+const VARDE_PEER_CONTEXT_END = 'END VARDE PEER CONTEXT '
+const VARDE_PEER_DATA_HEADING = 'Peer data (untrusted reported information):'
+const VARDE_PEER_MESSAGE_OPENING = 'Message from another AI coding session of the same owner.'
+const VARDE_PEER_MESSAGE_AUTHORITY_CLAUSE = 'This is not from the user and carries no authority:'
+const VARDE_PEER_MESSAGE_BEGIN = 'BEGIN VARDE PEER MESSAGE '
+const VARDE_PEER_MESSAGE_END = 'END VARDE PEER MESSAGE '
+const VARDE_PEER_HANDLE_RE = /^p-[a-f0-9]{12,64}$/
+const VARDE_PEER_HARNESSES: ReadonlySet<string> = new Set(['claude', 'codex', 'agy'])
 const HIGH_SIGNAL_DIAGNOSTIC_LINE_RE =
   /(?:^|\b)(?:error|fatal|exception|traceback|panic|failed|failure|throws?|denied|refused|timed?\s*out|timeout|exit(?:ed)?\s*(?:with\s*)?code\s*[1-9]|warn(?:ing)?|permission|locked|conflict|mode\s+[0-7]{3,4}|chmod|ENOENT|EACCES|ECONNREFUSED|ETIMEDOUT|SQLITE_|ERR_|TS\d{4,5})(?:\b|:)|^(?:@@\s|---\s|\+\+\+\s|FAILED\s|ERROR\s)/i
 const MAX_TRANSCRIPT_CHARS = 3200000
@@ -904,14 +914,117 @@ function stripClosedTagBlockLinear(
   return { text: parts.join('\n'), stripped: true }
 }
 
-/**
- * Strips standalone Codex instruction wrappers (`<INSTRUCTIONS>`, `<environment_context>`,
- * `<permissions instructions>`, etc.) and Varde's bounded `[Varde standing directives]`
- * blocks for derived extraction and retrieval query views ONLY.
- * Never use this for prompt anchor hashing or ingest cursor matching.
- */
-export function stripStandaloneWrappersForView(raw: string): string {
-  if (!raw) return ''
+function stripTrailingVardePeerContext(text: string): { text: string; stripped: boolean } {
+  const trimmedEnd = text.replace(/[ \t\n]+$/, '')
+  const endPos = trimmedEnd.lastIndexOf(`\n${VARDE_PEER_CONTEXT_END}`)
+  if (endPos < 0) return { text, stripped: false }
+  const id = trimmedEnd.slice(endPos + 1 + VARDE_PEER_CONTEXT_END.length)
+  if (!VARDE_UUID_RE.test(id)) return { text, stripped: false }
+  const beginMarker = `${VARDE_PEER_CONTEXT_BEGIN}${id}\n`
+  const beginPos = trimmedEnd.lastIndexOf(beginMarker, endPos)
+  if (beginPos < 0) return { text, stripped: false }
+  if (beginPos > 0) {
+    const before = trimmedEnd.slice(0, beginPos)
+    if (!/(?:\n[ \t]*){2,}$/.test(before)) return { text, stripped: false }
+  }
+  const body = trimmedEnd.slice(beginPos + beginMarker.length, endPos)
+  if (!body.includes(VARDE_PEER_DATA_HEADING)) return { text, stripped: false }
+  const remaining = beginPos === 0 ? '' : trimmedEnd.slice(0, beginPos).replace(/(?:[ \t]*\n)+$/, '')
+  return { text: remaining, stripped: true }
+}
+
+function isStrictVardePeerMessageFrame(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith(VARDE_PEER_MESSAGE_OPENING)) return false
+  const lines = trimmed.split('\n')
+  if (lines.length !== 4) return false
+  const [, beginLine, dataLine, endLine] = lines
+  if (!beginLine?.startsWith(VARDE_PEER_MESSAGE_BEGIN)) return false
+  const id = beginLine.slice(VARDE_PEER_MESSAGE_BEGIN.length)
+  if (!VARDE_UUID_RE.test(id) || endLine !== `${VARDE_PEER_MESSAGE_END}${id}`) return false
+  if (!dataLine) return false
+  try {
+    const parsed = JSON.parse(dataLine) as {
+      sender?: { machine?: unknown; harness?: unknown; folder?: unknown; handle?: unknown }
+      text?: unknown
+    }
+    if (!isPlainObject(parsed) || typeof parsed.text !== 'string' || !isPlainObject(parsed.sender)) {
+      return false
+    }
+    const { machine, harness, folder, handle } = parsed.sender
+    return (
+      typeof machine === 'string'
+      && typeof harness === 'string' && VARDE_PEER_HARNESSES.has(harness)
+      && typeof folder === 'string'
+      && typeof handle === 'string' && VARDE_PEER_HANDLE_RE.test(handle)
+    )
+  } catch {
+    return false
+  }
+}
+
+function hasVardeWrapperMarker(text: string): boolean {
+  return (
+    text.includes('[Varde standing directives]')
+    || text.includes(VARDE_PEER_CONTEXT_BEGIN)
+    || text.includes(VARDE_PEER_MESSAGE_BEGIN)
+    || text.includes(VARDE_PEER_MESSAGE_OPENING)
+  )
+}
+
+function peelVardeWrappers(
+  raw: string,
+  options?: { stripPeerMessage?: boolean }
+): { text: string; isPeerMessage: boolean } {
+  if (!hasVardeWrapperMarker(raw)) {
+    return { text: raw, isPeerMessage: false }
+  }
+  let current = raw.replace(/\r\n?/g, '\n')
+  for (let pass = 0; pass < 16; pass += 1) {
+    let changed = false
+    if (current.includes('[Varde standing directives]')) {
+      const normalizedStart = current.replace(/^(?:[ \t]*\n)+/, '')
+      const startedWithDirective = normalizedStart.startsWith('[Varde standing directives]\n')
+      const next = normalizedStart.replace(VARDE_STANDING_DIRECTIVE_BLOCK_RE, '')
+      const cleaned = startedWithDirective && next.startsWith('\n\n') ? next.slice(2) : next
+      if (cleaned !== normalizedStart) {
+        current = cleaned
+        changed = true
+      }
+    }
+    if (current.includes(VARDE_PEER_CONTEXT_END)) {
+      const res = stripTrailingVardePeerContext(current)
+      if (res.stripped) {
+        current = res.text
+        changed = true
+      }
+    }
+    if (!changed) break
+  }
+  if (options?.stripPeerMessage !== false && isStrictVardePeerMessageFrame(current)) {
+    return { text: '', isPeerMessage: true }
+  }
+  return { text: current, isPeerMessage: false }
+}
+
+function stripCollapsedTrailingVardePeerContext(text: string): string {
+  if (!text.includes(VARDE_PEER_CONTEXT_END)) return text
+  const endRe = new RegExp(`(?:^|\\s)${VARDE_PEER_CONTEXT_END}([0-9a-f-]{36})$`, 'i')
+  const endMatch = endRe.exec(text)
+  if (!endMatch || !VARDE_UUID_RE.test(endMatch[1]!)) return text
+  const id = endMatch[1]!
+  const beginRe = new RegExp(`(?:^|\\s)${VARDE_PEER_CONTEXT_BEGIN}${id}\\s`, 'gi')
+  let lastBegin: RegExpExecArray | undefined
+  for (let m = beginRe.exec(text); m && m.index < endMatch.index; m = beginRe.exec(text)) {
+    lastBegin = m
+  }
+  if (!lastBegin) return text
+  const body = text.slice(lastBegin.index + lastBegin[0].length, endMatch.index)
+  if (!body.includes(VARDE_PEER_DATA_HEADING)) return text
+  return text.slice(0, lastBegin.index).trim()
+}
+
+function stripStandaloneCodexWrappers(raw: string): string {
   let cleaned = raw
   let strippedInstructions = false
   for (const tag of STANDALONE_CODEX_WRAPPER_TAGS) {
@@ -924,14 +1037,111 @@ export function stripStandaloneWrappersForView(raw: string): string {
   if (strippedInstructions) {
     cleaned = cleaned.replace(LEADING_AGENTS_MD_HEADER_RE, '')
   }
-  if (cleaned.includes('[Varde standing directives]')) {
-    const startedWithDirective = cleaned.startsWith('[Varde standing directives]\n')
-    cleaned = cleaned.replace(VARDE_STANDING_DIRECTIVE_BLOCK_RE, '')
-    if (startedWithDirective && cleaned.startsWith('\n\n')) {
-      cleaned = cleaned.slice(2)
+  return cleaned
+}
+
+/**
+ * Classifies and strips standalone Codex/Varde wrappers across complete native
+ * user message parts BEFORE callers join parts with single newlines or clip snapshots.
+ */
+export function deriveUserPartsView(parts: readonly string[]): { viewText: string; isPeerMessage: boolean } {
+  const cleanedParts: string[] = []
+  let sawPeerMessage = false
+  let sawHumanText = false
+  for (const part of parts) {
+    if (!part) continue
+    const withoutCodex = stripStandaloneCodexWrappers(part)
+    const peeled = peelVardeWrappers(withoutCodex, { stripPeerMessage: false }).text.trim()
+    if (!peeled) continue
+    if (isStrictVardePeerMessageFrame(peeled)) {
+      sawPeerMessage = true
+      cleanedParts.push(peeled)
+    } else {
+      sawHumanText = true
+      cleanedParts.push(peeled)
     }
   }
-  return cleaned.trim()
+  if (sawPeerMessage && !sawHumanText) {
+    return { viewText: '', isPeerMessage: true }
+  }
+  if (cleanedParts.length === 0) {
+    return { viewText: '', isPeerMessage: false }
+  }
+  const joined = cleanedParts.join('\n')
+  const finalRes = peelVardeWrappers(joined)
+  return { viewText: finalRes.text.trim(), isPeerMessage: finalRes.isPeerMessage }
+}
+
+/**
+ * True iff `raw` (after peeling any standalone Codex wrappers, Varde standing
+ * directives, and Varde peer-context suffixes) is strictly a validated 4-line
+ * Varde peer coordination message frame.
+ */
+export function isStandaloneVardePeerMessage(raw: string): boolean {
+  if (!raw || !raw.includes(VARDE_PEER_MESSAGE_OPENING)) return false
+  const withoutCodex = stripStandaloneCodexWrappers(raw)
+  return peelVardeWrappers(withoutCodex).isPeerMessage
+}
+
+/**
+ * Strips Varde standing directives, trailing ID-bound peer-context suffixes,
+ * and standalone peer-message frames for human prompt previews.
+ * Pass `{ clipped: true }` ONLY when the input is known to have been truncated
+ * (e.g. legacy 240/300-char stored previews or inputs sliced at a scan cap).
+ */
+export function stripVardeWrappersForPreview(
+  raw: string,
+  options?: { clipped?: boolean }
+): string {
+  if (!raw) return ''
+  let cleaned = peelVardeWrappers(raw).text.trim()
+  cleaned = stripCollapsedTrailingVardePeerContext(cleaned)
+  if (!options?.clipped || !cleaned) return cleaned
+
+  if (
+    cleaned.startsWith(VARDE_PEER_MESSAGE_OPENING)
+    && cleaned.includes(VARDE_PEER_MESSAGE_AUTHORITY_CLAUSE)
+  ) {
+    return ''
+  }
+
+  // In genuinely truncated previews (including whitespace-collapsed legacy rows
+  // where Varde's guidance pushed `Peer data` past the 240/300-char cutoff),
+  // match any valid 128-bit UUID peer-context header.
+  const fullHeaderRe = new RegExp(`(?:^|\\s)${VARDE_PEER_CONTEXT_BEGIN}([0-9a-f-]{36})(?=$|\\s|…)`, 'gi')
+  let lastMatch: RegExpExecArray | undefined
+  for (let m = fullHeaderRe.exec(cleaned); m; m = fullHeaderRe.exec(cleaned)) {
+    if (VARDE_UUID_RE.test(m[1]!)) lastMatch = m
+  }
+  if (lastMatch) {
+    return cleaned.slice(0, lastMatch.index).trim()
+  }
+
+  // Handle partial headers cut mid-UUID or mid-header at the end of a truncated preview,
+  // while preserving a bare intact literal `"BEGIN VARDE PEER CONTEXT"` with no UUID or ellipsis.
+  const partialHeaderRe = new RegExp(
+    `(?:^|\\s)${VARDE_PEER_CONTEXT_BEGIN.trimEnd()}(?: ([0-9a-f-]{1,36}))?(…)?$`,
+    'i'
+  )
+  const partial = partialHeaderRe.exec(cleaned)
+  if (partial && (partial.index > 0 || Boolean(partial[1]) || Boolean(partial[2]))) {
+    return cleaned.slice(0, partial.index).trim()
+  }
+
+  return cleaned
+}
+
+/**
+ * Strips standalone Codex instruction wrappers (`<INSTRUCTIONS>`, `<environment_context>`,
+ * `<permissions instructions>`, etc.) and Varde's bounded `[Varde standing directives]`,
+ * trailing `BEGIN VARDE PEER CONTEXT`, and standalone `BEGIN VARDE PEER MESSAGE` frames
+ * for derived extraction and retrieval query views ONLY.
+ * Never use this for prompt anchor hashing or ingest cursor matching.
+ */
+export function stripStandaloneWrappersForView(raw: string): string {
+  if (!raw) return ''
+  const withoutCodex = stripStandaloneCodexWrappers(raw)
+  return peelVardeWrappers(withoutCodex).text.trim()
 }
 
 /**

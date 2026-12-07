@@ -1,4 +1,4 @@
-import { isPlainObject, normalizePortableProject } from '@claude-memory/core'
+import { deriveUserPartsView, isPlainObject, normalizePortableProject } from '@claude-memory/core'
 import type {
   ParsedAnchor,
   ParsedFailureInfo,
@@ -65,7 +65,11 @@ function isCodexToolOutputItem(item: unknown): boolean {
   )
 }
 
-export function extractCodexText(content: unknown): { rawText: string; cleanText: string } {
+export function extractCodexText(content: unknown): {
+  rawText: string
+  cleanText: string
+  cleanParts: string[]
+} {
   return extractTextContent(content, CODEX_ALL_TEXT_TYPES)
 }
 
@@ -223,6 +227,8 @@ export function analyzeCodexRequest(params: WireAnalyzeParams): AnalyzedWireRequ
   let lastPromptInfo: {
     rawText: string
     cleanText: string
+    viewText: string
+    isPeerMessage: boolean
     anchorKey: string
     occurrenceIdx: number
   } | null = null
@@ -232,13 +238,16 @@ export function analyzeCodexRequest(params: WireAnalyzeParams): AnalyzedWireRequ
     if (!isPlainObject(item)) continue
 
     if (isCodexUserItem(item)) {
-      const { rawText, cleanText } = extractCodexText(item.content)
+      const { rawText, cleanText, cleanParts } = extractCodexText(item.content)
       if (cleanText.length > 0) {
         const anchor = collector.addPromptAnchor(cleanText, item)
         if (i === input.length - 1) {
+          const { viewText, isPeerMessage } = deriveUserPartsView(cleanParts)
           lastPromptInfo = {
             rawText,
             cleanText,
+            viewText,
+            isPeerMessage,
             anchorKey: anchor.anchorKey,
             occurrenceIdx: anchor.occurrenceIdx
           }
@@ -359,12 +368,15 @@ export function analyzeCodexRequest(params: WireAnalyzeParams): AnalyzedWireRequ
     const prompt: ParsedPromptInfo = {
       cleanText: lastPromptInfo.cleanText,
       rawText: lastPromptInfo.rawText,
+      viewText: lastPromptInfo.viewText,
+      isPeerMessage: lastPromptInfo.isPeerMessage,
       occurrenceIdx: lastPromptInfo.occurrenceIdx,
       anchorKey: lastPromptInfo.anchorKey,
       turns: extractLastTurns(input.slice(0, -1), 4, {
         isUser: isCodexUserItem,
         isAssistant: isCodexAssistantItem,
-        extractCleanText: item => extractCodexText(item.content).cleanText
+        extractCleanText: item => extractCodexText(item.content).cleanText,
+        extractUserParts: item => extractCodexText(item.content).cleanParts
       })
     }
     return { ...baseEligible, kind: 'prompt', prompt }

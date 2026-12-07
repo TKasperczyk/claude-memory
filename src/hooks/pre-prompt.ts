@@ -6,8 +6,10 @@ import {
   TASK_NOTIFICATION_PREFIX,
   isProvenTaskNotificationQueuedAttachment,
   isProvenTaskNotificationUserEntry,
+  isStandaloneVardePeerMessage,
   isTrailingBookkeepingEntry,
   isTrivialPrompt,
+  stripStandaloneWrappersForView,
   type TaskNotificationTranscriptEntry
 } from '@claude-memory/core'
 import { SKIP_MARKER, getCommandFilePath } from '../lib/claude-commands.js'
@@ -212,6 +214,7 @@ export async function main(runtimeOverrides: Partial<PrePromptRuntime> = {}): Pr
   const payload = await runtime.readHookInput()
   if (!payload) return
 
+  let effectivePrompt = payload.prompt ?? ''
   const emitTelemetry = (
     status: InjectionStatus,
     collection: string | undefined,
@@ -242,7 +245,7 @@ export async function main(runtimeOverrides: Partial<PrePromptRuntime> = {}): Pr
       ...(extra.project ? { project: extra.project } : {}),
       status,
       pipeline: extra.pipeline ?? 'short-circuit',
-      promptLength: payload.prompt?.length ?? 0,
+      promptLength: effectivePrompt.length,
       errorSignalCount: extra.errorSignalCount ?? 0,
       commandSignalCount: extra.commandSignalCount ?? 0,
       stage1CandidateCount: extra.stage1CandidateCount ?? 0,
@@ -277,20 +280,31 @@ export async function main(runtimeOverrides: Partial<PrePromptRuntime> = {}): Pr
       emitTelemetry('empty_prompt', undefined, { abstainReason: 'empty_prompt' })
       return
     }
-    if (shouldSkipInjection(payload.prompt)) {
-      console.error('[claude-memory] Skip marker detected; skipping injection.')
-      return
-    }
     if (isMachineGeneratedTaskNotification(payload.prompt, payload.transcript_path)) {
       console.error('[claude-memory] Machine-generated task notification detected; skipping injection.')
       return
     }
-    if (isTrivialPrompt(payload.prompt)) {
+    if (isStandaloneVardePeerMessage(payload.prompt)) {
+      console.error('[claude-memory] Standalone Varde peer message detected; skipping injection.')
+      return
+    }
+    effectivePrompt = stripStandaloneWrappersForView(payload.prompt)
+    if (!effectivePrompt) {
+      console.error('[claude-memory] Empty prompt after wrapper stripping; skipping injection.')
+      runtime.trackSession(payload.session_id, [], [], payload.cwd, effectivePrompt, 'empty_prompt')
+      emitTelemetry('empty_prompt', undefined, { abstainReason: 'empty_prompt' })
+      return
+    }
+    if (shouldSkipInjection(effectivePrompt)) {
+      console.error('[claude-memory] Skip marker detected; skipping injection.')
+      return
+    }
+    if (isTrivialPrompt(effectivePrompt)) {
       console.error('[claude-memory] Trivial prompt detected; skipping injection.')
       const projectRoot = runtime.findGitRoot(payload.cwd)
       const configRoot = projectRoot ?? (payload.cwd ? canonicalizePath(payload.cwd) : payload.cwd)
       const config = runtime.loadConfig(configRoot)
-      runtime.trackSession(payload.session_id, [], [], payload.cwd, payload.prompt, 'trivial_prompt', config.lancedb.table, config.embeddings.dimensions)
+      runtime.trackSession(payload.session_id, [], [], payload.cwd, effectivePrompt, 'trivial_prompt', config.lancedb.table, config.embeddings.dimensions)
       emitTelemetry('trivial_prompt', config.lancedb.table, {
         project: projectRoot,
         abstainReason: 'trivial_prompt'
@@ -298,6 +312,9 @@ export async function main(runtimeOverrides: Partial<PrePromptRuntime> = {}): Pr
       return
     }
 
+    const dispatchPayload = effectivePrompt === payload.prompt
+      ? payload
+      : { ...payload, prompt: effectivePrompt }
     const projectRoot = runtime.findGitRoot(payload.cwd)
     const configRoot = projectRoot ?? (payload.cwd ? canonicalizePath(payload.cwd) : payload.cwd)
     const config = runtime.loadConfig(configRoot)
@@ -309,7 +326,7 @@ export async function main(runtimeOverrides: Partial<PrePromptRuntime> = {}): Pr
     if (usingDefaultHandler && settings.enableWarmDaemon !== false) {
       const daemonResp = await queryDaemon<{ result: Awaited<ReturnType<typeof handlePrePrompt>> }>(
         '/pre-prompt',
-        { payload, projectRoot, config, settingsOverride: settings },
+        { payload: dispatchPayload, projectRoot, config, settingsOverride: settings },
         { timeoutMs: settings.prePromptTimeoutMs }
       )
       if (daemonResp?.result) {
@@ -317,7 +334,7 @@ export async function main(runtimeOverrides: Partial<PrePromptRuntime> = {}): Pr
       }
     }
     if (!result) {
-      result = await runtime.handlePrePrompt(payload, config, { projectRoot, settingsOverride: settings })
+      result = await runtime.handlePrePrompt(dispatchPayload, config, { projectRoot, settingsOverride: settings })
     }
     const tel = result.telemetry
     const baseTelemetry = {
@@ -340,21 +357,21 @@ export async function main(runtimeOverrides: Partial<PrePromptRuntime> = {}): Pr
 
     if (result.timedOut) {
       console.error(`[claude-memory] Pre-prompt timed out after ${settings.prePromptTimeoutMs}ms; skipping injection.`)
-      runtime.trackSession(payload.session_id, [], [], payload.cwd, payload.prompt, 'timeout', config.lancedb.table, config.embeddings.dimensions)
+      runtime.trackSession(payload.session_id, [], [], payload.cwd, effectivePrompt, 'timeout', config.lancedb.table, config.embeddings.dimensions)
       emitTelemetry('timeout', config.lancedb.table, { ...baseTelemetry, abstainReason: 'timeout' })
       return
     }
 
     if (result.results.length === 0) {
       console.error('[claude-memory] No matching memories found.')
-      runtime.trackSession(payload.session_id, [], [], payload.cwd, payload.prompt, 'no_matches', config.lancedb.table, config.embeddings.dimensions)
+      runtime.trackSession(payload.session_id, [], [], payload.cwd, effectivePrompt, 'no_matches', config.lancedb.table, config.embeddings.dimensions)
       emitTelemetry('no_matches', config.lancedb.table, baseTelemetry)
       return
     }
 
     if (!result.context) {
       console.error('[claude-memory] Context empty after formatting.')
-      runtime.trackSession(payload.session_id, [], [], payload.cwd, payload.prompt, 'no_matches', config.lancedb.table, config.embeddings.dimensions)
+      runtime.trackSession(payload.session_id, [], [], payload.cwd, effectivePrompt, 'no_matches', config.lancedb.table, config.embeddings.dimensions)
       emitTelemetry('no_matches', config.lancedb.table, { ...baseTelemetry, abstainReason: 'empty_context' })
       return
     }
@@ -389,7 +406,7 @@ export async function main(runtimeOverrides: Partial<PrePromptRuntime> = {}): Pr
         result.injectedRecords,
         result.results,
         payload.cwd,
-        payload.prompt,
+        effectivePrompt,
         'injected',
         config.lancedb.table,
         config.embeddings.dimensions
@@ -400,7 +417,7 @@ export async function main(runtimeOverrides: Partial<PrePromptRuntime> = {}): Pr
         contextChars: result.context.length
       })
     } else {
-      runtime.trackSession(payload.session_id, [], [], payload.cwd, payload.prompt, 'error', config.lancedb.table, config.embeddings.dimensions)
+      runtime.trackSession(payload.session_id, [], [], payload.cwd, effectivePrompt, 'error', config.lancedb.table, config.embeddings.dimensions)
       emitTelemetry('error', config.lancedb.table, { ...baseTelemetry, abstainReason: 'stdout_error' })
     }
   } finally {

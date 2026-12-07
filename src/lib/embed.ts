@@ -174,7 +174,9 @@ async function requestEmbeddings(
 
   if (!result.completed) {
     if (result.timedOut) {
-      throw new Error(`Embedding request timed out after ${timeoutMs}ms`)
+      throw Object.assign(new Error(`Embedding request timed out after ${timeoutMs}ms`), {
+        code: 'EMBEDDING_TIMEOUT'
+      })
     }
     throw new Error('Embedding request aborted')
   }

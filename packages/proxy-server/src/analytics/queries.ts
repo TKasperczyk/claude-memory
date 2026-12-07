@@ -36,7 +36,6 @@ import type { PersistedNamespaceSettings } from '../sqlite-settings.js'
 import {
   clientToProvider,
   computeEffectiveVerdict,
-  extractHumanPromptPreview,
   extractProjectDisplayName,
   finiteOrNull,
   formatMeRecordPayload,
@@ -49,6 +48,7 @@ import {
   normalizeProvider,
   normalizeRecordType,
   providerToClient,
+  readStoredHumanPromptPreview,
   sanitizePreviewText,
   stripTypePrefix,
   truncateAtWord
@@ -303,7 +303,7 @@ function parseExtractionRunRow(
       normalizedRun.skipReason === 'too_short' || normalizedRun.skipReason === 'no_records'
         ? normalizedRun.skipReason
         : null,
-    firstPrompt: extractHumanPromptPreview(normalizedRun.firstPrompt, 240) || null,
+    firstPrompt: readStoredHumanPromptPreview(normalizedRun.firstPrompt, 240) || null,
     error: normalizedRun.error ?? null,
     tokenUsage
   }
@@ -604,7 +604,7 @@ function mapSessionHistoryRow(row: RawSessionHistoryRow): SessionSummaryItem {
     client: providerToClient(provider) ?? 'claude-code',
     project: normalizeNullableText(row.project),
     cwd: normalizeNullableText(row.cwd),
-    firstPrompt: extractHumanPromptPreview(row.first_prompt, 240) || null,
+    firstPrompt: readStoredHumanPromptPreview(row.first_prompt, 240) || null,
     createdAt: row.created_at,
     lastActivityAt: row.last_activity_at,
     isActive: row.is_active !== 0,
@@ -1034,7 +1034,7 @@ export function getSessionDetail(params: GetSessionDetailParams): SessionDetailR
       triggerPreview:
         kind === 'failure'
           ? ev.trigger_preview
-          : extractHumanPromptPreview(ev.trigger_preview, 300),
+          : readStoredHumanPromptPreview(ev.trigger_preview, 300),
       abstainReason: ev.abstain_reason ?? null,
       stage1Candidates: ev.stage1_candidates,
       bm25Hits: ev.bm25_hits,

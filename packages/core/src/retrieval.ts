@@ -25,7 +25,8 @@ import {
 } from './ranked-search.js'
 import {
   rerankRetrievedCandidatesCore,
-  type RerankCandidatesResult
+  type RerankCandidatesResult,
+  type RerankFailureReason
 } from './retrieval-reranker.js'
 import { truncateText, withTimeout } from './shared.js'
 import type {
@@ -114,6 +115,25 @@ export interface RetrievalRequest {
   maxTimestamp?: number
 }
 
+export interface RetrievalStageBudgets {
+  embedMaxMs?: number
+  embedReserveMs?: number
+  rerankFinishReserveMs?: number
+  rerankMinCallMs?: number
+  rerankMaxCallMs?: number
+}
+
+export type RetrievalEmbedOutcome = 'ok' | 'timeout' | 'error' | 'skipped'
+export type RetrievalRerankOutcome =
+  | 'ok'
+  | 'abstained'
+  | 'timeout'
+  | 'error'
+  | 'invalid_output'
+  | 'aborted'
+  | 'skipped_budget'
+  | 'skipped_no_llm'
+
 export interface RetrievalTelemetry {
   pipeline: 'stage2-rerank'
   project?: string
@@ -128,6 +148,9 @@ export interface RetrievalTelemetry {
   stage1EmbedMs?: number
   stage1SearchMs?: number
   stage2RerankMs?: number
+  embedOutcome?: RetrievalEmbedOutcome
+  rerankBudgetMs?: number
+  rerankOutcome?: RetrievalRerankOutcome
 }
 
 export interface RetrievalDiagnostics {
@@ -166,6 +189,8 @@ export interface CoreRetrievalInput {
   signal?: AbortSignal
   /** Optional absolute epoch-ms deadline capping retrieval and Stage-2 rerank budgets. */
   deadlineMs?: number
+  /** Optional interactive stage-level budget policy (used by proxy-server prompt retrieval). */
+  stageBudgets?: RetrievalStageBudgets
 }
 
 export interface CoreRetrievalDeps {
@@ -416,9 +441,13 @@ export async function runStage1Stage2Retrieval(args: {
   ]
 
   const baseEmbeddingTimeoutMs = computeEmbeddingTimeoutMs(settings.prePromptTimeoutMs)
-  const embeddingTimeoutMs = deadlineMs !== undefined
-    ? Math.max(100, Math.min(baseEmbeddingTimeoutMs, Math.max(100, deadlineMs - clock.now() - 250)))
+  const embedReserveMs = Math.max(0, input.stageBudgets?.embedReserveMs ?? 250)
+  const embedCeilingMs = input.stageBudgets?.embedMaxMs !== undefined
+    ? Math.min(baseEmbeddingTimeoutMs, Math.max(100, input.stageBudgets.embedMaxMs))
     : baseEmbeddingTimeoutMs
+  const embeddingTimeoutMs = deadlineMs !== undefined
+    ? Math.max(100, Math.min(embedCeilingMs, Math.max(100, deadlineMs - clock.now() - embedReserveMs)))
+    : embedCeilingMs
   const embedStartMs = clock.now()
   let stage1EmbedMs = 0
   const rawEmbedPromise: Promise<{ embedding?: number[]; error?: unknown; aborted?: boolean }> = rawSemanticQuery
@@ -491,6 +520,17 @@ export async function runStage1Stage2Retrieval(args: {
     throw embedOutcome.error ?? new Error('Retrieval aborted')
   }
   const rawPromptEmbedding = embedOutcome.embedding
+  let embedStatus: RetrievalEmbedOutcome
+  if (!rawSemanticQuery) {
+    embedStatus = 'skipped'
+  } else if (rawPromptEmbedding) {
+    embedStatus = 'ok'
+  } else {
+    const errObj = embedOutcome.error as { code?: unknown; name?: unknown } | undefined
+    embedStatus = errObj?.code === 'EMBEDDING_TIMEOUT' || errObj?.name === 'TimeoutError'
+      ? 'timeout'
+      : 'error'
+  }
   if (embedOutcome.error) {
     console.error('[claude-memory] Stage-1 embedding failed; continuing with BM25 candidates:', embedOutcome.error)
   }
@@ -680,6 +720,8 @@ export async function runStage1Stage2Retrieval(args: {
   let rerankerFallback = false
   let abstainReason: string | undefined
   let stage2RerankMs: number | undefined
+  let rerankBudgetMs: number | undefined
+  let rerankStatus: RetrievalRerankOutcome | undefined
 
   if (remaining.length === 0) {
     rerankerAbstained = true
@@ -708,30 +750,56 @@ export async function runStage1Stage2Retrieval(args: {
       }
     } else {
       const rerankPool = remaining.slice(0, rerankCandidateLimit)
-      const remainingBudgetMs = deadlineMs !== undefined
-        ? deadlineMs - clock.now()
-        : rerankTimeoutMs + 500
-      const MIN_STAGE2_RERANK_BUDGET_MS = 850
-
       let rerankOutcome: RerankCandidatesResult | null = null
-      if (remainingBudgetMs >= MIN_STAGE2_RERANK_BUDGET_MS && deps.llm) {
-        const effectiveRerankTimeoutMs = Math.min(rerankTimeoutMs, remainingBudgetMs - 300)
-        rerankerCalled = true
-        rerankOutcome = await rerankRetrievedCandidatesCore({
-          prompt: input.prompt,
-          cwd: input.cwd,
-          project,
-          turns: input.turns,
-          transcriptProvider: deps.transcriptProvider,
-          candidates: rerankPool,
-          maxRecords: rerankMaxRecords,
-          timeoutMs: effectiveRerankTimeoutMs,
-          signal
-        }, deps.llm, clock)
+      let rerankFailureReason: RerankFailureReason | undefined
+      if (!deps.llm) {
+        rerankStatus = 'skipped_no_llm'
+      } else {
+        let shouldAdmit = false
+        let effectiveRerankTimeoutMs = 0
+        if (deadlineMs !== undefined && input.stageBudgets) {
+          const finishReserveMs = Math.max(0, input.stageBudgets.rerankFinishReserveMs ?? 100)
+          const configuredMinCallMs = Math.max(1, input.stageBudgets.rerankMinCallMs ?? 1200)
+          const maxCallMs = input.stageBudgets.rerankMaxCallMs !== undefined
+            ? Math.min(rerankTimeoutMs, Math.max(1, input.stageBudgets.rerankMaxCallMs))
+            : rerankTimeoutMs
+          const effectiveMinCallMs = Math.min(configuredMinCallMs, maxCallMs)
+          const availableMs = deadlineMs - clock.now() - finishReserveMs
+          effectiveRerankTimeoutMs = Math.min(maxCallMs, availableMs)
+          shouldAdmit = effectiveRerankTimeoutMs >= effectiveMinCallMs
+        } else {
+          const remainingBudgetMs = deadlineMs !== undefined
+            ? deadlineMs - clock.now()
+            : rerankTimeoutMs + 500
+          const MIN_STAGE2_RERANK_BUDGET_MS = 850
+          effectiveRerankTimeoutMs = Math.min(rerankTimeoutMs, remainingBudgetMs - 300)
+          shouldAdmit = remainingBudgetMs >= MIN_STAGE2_RERANK_BUDGET_MS
+        }
+        rerankBudgetMs = Math.max(0, Math.floor(effectiveRerankTimeoutMs))
+        if (shouldAdmit) {
+          rerankerCalled = true
+          const rerankStartMs = clock.now()
+          rerankOutcome = await rerankRetrievedCandidatesCore({
+            prompt: input.prompt,
+            cwd: input.cwd,
+            project,
+            turns: input.turns,
+            transcriptProvider: deps.transcriptProvider,
+            candidates: rerankPool,
+            maxRecords: rerankMaxRecords,
+            timeoutMs: effectiveRerankTimeoutMs,
+            signal,
+            onFailure: reason => {
+              rerankFailureReason = reason
+            }
+          }, deps.llm, clock)
+          stage2RerankMs = rerankOutcome?.durationMs ?? Math.max(0, clock.now() - rerankStartMs)
+        } else {
+          rerankStatus = 'skipped_budget'
+        }
       }
 
       if (rerankOutcome) {
-        stage2RerankMs = rerankOutcome.durationMs
         recordLlmUsage({
           recorder: deps.tokenUsage,
           clock,
@@ -743,6 +811,7 @@ export async function runStage1Stage2Retrieval(args: {
         finalResults = rerankOutcome.selected.slice(0, Math.max(0, rerankMaxRecords))
         rerankerAbstained = rerankOutcome.abstained || finalResults.length === 0
         abstainReason = rerankOutcome.abstainReason
+        rerankStatus = rerankerAbstained ? 'abstained' : 'ok'
         if (diagnostic && searchNearMisses) {
           const selectedSet = new Set(finalResults.map(item => item.record.id))
           for (const candidate of rerankPool) {
@@ -755,6 +824,9 @@ export async function runStage1Stage2Retrieval(args: {
           }
         }
       } else {
+        if (rerankerCalled) {
+          rerankStatus = rerankFailureReason ?? 'error'
+        }
         rerankerFallback = true
         const fallbackCandidates = rawPromptEmbedding
           ? remaining.filter(candidate => {
@@ -794,7 +866,10 @@ export async function runStage1Stage2Retrieval(args: {
     ...(abstainReason ? { abstainReason } : {}),
     stage1EmbedMs,
     stage1SearchMs,
-    ...(stage2RerankMs !== undefined ? { stage2RerankMs } : {})
+    ...(stage2RerankMs !== undefined ? { stage2RerankMs } : {}),
+    embedOutcome: embedStatus,
+    ...(rerankBudgetMs !== undefined ? { rerankBudgetMs } : {}),
+    ...(rerankStatus !== undefined ? { rerankOutcome: rerankStatus } : {})
   }
 
   const queryInfo: DiagnosticQueryInfo | undefined = diagnostic

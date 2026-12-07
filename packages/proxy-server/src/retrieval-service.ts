@@ -34,7 +34,13 @@ import { resolveArrivalDeadlineMs } from './wire-utils.js'
 
 export { SERVER_CONTEXT_PREAMBLE }
 
-const EMBED_RESERVE_MS = 200
+export const INTERACTIVE_EMBED_MAX_MS = 1_900
+export const INTERACTIVE_EMBED_RESERVE_MS = 200
+export const INTERACTIVE_STAGE2_FINISH_RESERVE_MS = 100
+export const INTERACTIVE_RERANK_MIN_CALL_MS = 1_200
+export const INTERACTIVE_RERANK_MAX_CALL_MS = 1_400
+
+const EMBED_RESERVE_MS = INTERACTIVE_EMBED_RESERVE_MS
 
 export function createScopedEmbedder(
   baseEmbedder: EmbeddingClient,
@@ -172,7 +178,9 @@ export function capSettingsForDeadline(
     rerankBudget = Math.max(minBudget, remainingMs - reserve)
   } else {
     rerankBudget =
-      remainingMs > 350 ? remainingMs - 300 : Math.max(1, Math.floor(remainingMs * 0.5))
+      remainingMs > INTERACTIVE_STAGE2_FINISH_RESERVE_MS + 50
+        ? remainingMs - INTERACTIVE_STAGE2_FINISH_RESERVE_MS
+        : Math.max(1, Math.floor(remainingMs * 0.5))
   }
   const cappedRerank = Math.min(settings.rerankTimeoutMs, rerankBudget)
   if (
@@ -293,6 +301,9 @@ export async function runPromptRetrieval(
           ...(extra.abstainReason ?? tel?.abstainReason
             ? { abstainReason: extra.abstainReason ?? tel?.abstainReason }
             : {}),
+          ...(tel?.embedOutcome ? { embedOutcome: tel.embedOutcome } : {}),
+          ...(tel?.rerankBudgetMs !== undefined ? { rerankBudgetMs: tel.rerankBudgetMs } : {}),
+          ...(tel?.rerankOutcome ? { rerankOutcome: tel.rerankOutcome } : {}),
           injectedCount: extra.injectedIds?.length ?? 0,
           injectedIds: extra.injectedIds ?? [],
           contextChars: extra.contextChars ?? 0,
@@ -439,7 +450,18 @@ export async function runPromptRetrieval(
         sessionId: params.sessionId,
         turns: params.turns,
         ...(params.signal ? { signal: params.signal } : {}),
-        ...(effectiveDeadlineMs !== undefined ? { deadlineMs: effectiveDeadlineMs } : {})
+        ...(effectiveDeadlineMs !== undefined
+          ? {
+              deadlineMs: effectiveDeadlineMs,
+              stageBudgets: {
+                embedMaxMs: INTERACTIVE_EMBED_MAX_MS,
+                embedReserveMs: INTERACTIVE_EMBED_RESERVE_MS,
+                rerankFinishReserveMs: INTERACTIVE_STAGE2_FINISH_RESERVE_MS,
+                rerankMinCallMs: INTERACTIVE_RERANK_MIN_CALL_MS,
+                rerankMaxCallMs: INTERACTIVE_RERANK_MAX_CALL_MS
+              }
+            }
+          : {})
       },
       buildRetrievalCoreDeps({
         store: adapters.store,

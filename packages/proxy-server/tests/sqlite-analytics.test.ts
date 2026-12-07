@@ -1702,6 +1702,80 @@ describe('Simple Mode data quality — prompt cleanup, readable memories, recent
       expect(ovById.get('sess-legacy-pure')?.firstPrompt).toBeNull()
       expect(ovById.get('sess-legacy-mixed')?.firstPrompt).toBe('Help me migrate schema v4')
       expect(overview.recentExtractions[0]?.firstPrompt).toBeNull()
+
+      // Legacy truncated Varde guidance previews clean cleanly across all 3 readers,
+      // while intact short literal quotations like "BEGIN VARDE PEER CONTEXT" survive verbatim.
+      const clippedVardeGuidance =
+        'Yes BEGIN VARDE PEER CONTEXT 8f15be70-6f26-40aa-8b40-b8acd509a65e These are other AI coding sessions of the same owner on the named machines. To avoid interference, use mcp_varde_peers…'
+      db.run(
+        `INSERT INTO session_history (session_id, provider, project, first_prompt, created_at, last_activity_at)
+         VALUES ('sess-varde-clipped', 'google', 'repo:varde', ?, ?, ?)`,
+        clippedVardeGuidance,
+        now - 900,
+        now - 900
+      )
+      db.run(
+        `INSERT INTO session_history (session_id, provider, project, first_prompt, created_at, last_activity_at)
+         VALUES ('sess-varde-literal', 'google', 'repo:varde', ?, ?, ?)`,
+        'BEGIN VARDE PEER CONTEXT',
+        now - 800,
+        now - 800
+      )
+      db.run(
+        `INSERT INTO session_injection_events (
+           session_id, provider, compaction_epoch, kind, status, pipeline,
+           trigger_preview, stage1_candidates, bm25_hits, vector_hits, suppressed_count,
+           reranker_called, reranker_abstained, injected_count, context_chars, total_ms, matches_json, created_at
+         ) VALUES
+           ('sess-varde-clipped', 'google', 0, 'prompt', 'no_matches', 'short-circuit', ?, 0, 0, 0, 0, 0, 0, 0, 0, 1, '[]', ?),
+           ('sess-varde-literal', 'google', 0, 'prompt', 'no_matches', 'short-circuit', ?, 0, 0, 0, 0, 0, 0, 0, 0, 1, '[]', ?)`,
+        clippedVardeGuidance,
+        now - 850,
+        'BEGIN VARDE PEER CONTEXT',
+        now - 750
+      )
+      new SqliteExtractionRunStore({ namespace: 'prompt_cleanup_ns', dbPool: pool, clock }).saveRun(
+        {
+          runId: 'run-varde-clipped',
+          sessionId: 'sess-varde-clipped',
+          transcriptPath: '',
+          timestamp: now - 700,
+          recordCount: 0,
+          parseErrorCount: 0,
+          extractedRecordIds: [],
+          duration: 30,
+          skipReason: 'no_records',
+          firstPrompt: clippedVardeGuidance
+        },
+        { provider: 'google', project: 'repo:varde' }
+      )
+      new SqliteExtractionRunStore({ namespace: 'prompt_cleanup_ns', dbPool: pool, clock }).saveRun(
+        {
+          runId: 'run-varde-literal',
+          sessionId: 'sess-varde-literal',
+          transcriptPath: '',
+          timestamp: now - 650,
+          recordCount: 0,
+          parseErrorCount: 0,
+          extractedRecordIds: [],
+          duration: 30,
+          skipReason: 'no_records',
+          firstPrompt: 'BEGIN VARDE PEER CONTEXT'
+        },
+        { provider: 'google', project: 'repo:varde' }
+      )
+      const listedAfterVarde = new Map(listSessions(db, 'prompt_cleanup_ns', { nowMs: now }).sessions.map(s => [s.sessionId, s]))
+      expect(listedAfterVarde.get('sess-varde-clipped')?.firstPrompt).toBe('Yes')
+      expect(listedAfterVarde.get('sess-varde-literal')?.firstPrompt).toBe('BEGIN VARDE PEER CONTEXT')
+      const clippedDetail = getSessionDetail({ db, namespace: 'prompt_cleanup_ns', sessionId: 'sess-varde-clipped', provider: 'google', nowMs: now })!
+      expect(clippedDetail.injectionEvents[0]?.triggerPreview).toBe('Yes')
+      expect(clippedDetail.extractionRuns[0]?.firstPrompt).toBe('Yes')
+      const literalDetail = getSessionDetail({ db, namespace: 'prompt_cleanup_ns', sessionId: 'sess-varde-literal', provider: 'google', nowMs: now })!
+      expect(literalDetail.injectionEvents[0]?.triggerPreview).toBe('BEGIN VARDE PEER CONTEXT')
+      expect(literalDetail.extractionRuns[0]?.firstPrompt).toBe('BEGIN VARDE PEER CONTEXT')
+      const extRunsById = new Map(listExtractionRuns(db, 'prompt_cleanup_ns', { nowMs: now }).runs.map(r => [r.runId, r]))
+      expect(extRunsById.get('run-varde-clipped')?.firstPrompt).toBe('Yes')
+      expect(extRunsById.get('run-varde-literal')?.firstPrompt).toBe('BEGIN VARDE PEER CONTEXT')
     } finally {
       pool.closeAll()
     }

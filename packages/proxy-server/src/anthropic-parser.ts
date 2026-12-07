@@ -1,4 +1,4 @@
-import { isPlainObject, normalizePortableProject } from '@claude-memory/core'
+import { deriveUserPartsView, isPlainObject, normalizePortableProject } from '@claude-memory/core'
 import type {
   ParsedAnchor,
   ParsedFailureInfo,
@@ -179,7 +179,11 @@ function metadataSessionId(body: Record<string, unknown>): string | null {
   return null
 }
 
-export function extractAnthropicMessageText(content: unknown): { rawText: string; cleanText: string } {
+export function extractAnthropicMessageText(content: unknown): {
+  rawText: string
+  cleanText: string
+  cleanParts: string[]
+} {
   return extractTextContent(content, ANTHROPIC_TEXT_BLOCK_TYPES)
 }
 
@@ -350,6 +354,8 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
   let lastPromptInfo: {
     rawText: string
     cleanText: string
+    viewText: string
+    isPeerMessage: boolean
     anchorKey: string
     occurrenceIdx: number
   } | null = null
@@ -358,13 +364,16 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     const msg = messages[i]
     if (!isPlainObject(msg) || msg.role !== 'user') continue
 
-    const { rawText, cleanText } = extractAnthropicMessageText(msg.content)
+    const { rawText, cleanText, cleanParts } = extractAnthropicMessageText(msg.content)
     if (cleanText.length > 0) {
       const anchor = collector.addPromptAnchor(cleanText, msg)
       if (i === lastNonSystemIdx) {
+        const { viewText, isPeerMessage } = deriveUserPartsView(cleanParts)
         lastPromptInfo = {
           rawText,
           cleanText,
+          viewText,
+          isPeerMessage,
           anchorKey: anchor.anchorKey,
           occurrenceIdx: anchor.occurrenceIdx
         }
@@ -494,12 +503,15 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     const prompt: ParsedPromptInfo = {
       cleanText: lastPromptInfo.cleanText,
       rawText: lastPromptInfo.rawText,
+      viewText: lastPromptInfo.viewText,
+      isPeerMessage: lastPromptInfo.isPeerMessage,
       occurrenceIdx: lastPromptInfo.occurrenceIdx,
       anchorKey: lastPromptInfo.anchorKey,
       turns: extractLastTurns(messages.slice(0, lastNonSystemIdx), 4, {
         isUser: msg => msg.role === 'user',
         isAssistant: msg => msg.role === 'assistant',
-        extractCleanText: msg => extractAnthropicMessageText(msg.content).cleanText
+        extractCleanText: msg => extractAnthropicMessageText(msg.content).cleanText,
+        extractUserParts: msg => extractAnthropicMessageText(msg.content).cleanParts
       })
     }
     return { ...baseEligible, kind: 'prompt', prompt }

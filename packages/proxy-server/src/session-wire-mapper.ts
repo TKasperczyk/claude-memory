@@ -2,6 +2,7 @@ import {
   MAX_ERROR_TOOL_RESULT_CHARS,
   MAX_TOOL_INPUT_CHARS,
   MAX_TOOL_RESULT_CHARS,
+  deriveUserPartsView,
   isPlainObject,
   normalizePortableProject,
   sha256Hex,
@@ -32,6 +33,7 @@ import {
 import {
   extractGeminiSessionMeta,
   geminiContentText,
+  geminiContentTextParts,
   isGeminiCompactionRequest,
   matchGeminiFunctionResponses
 } from './gemini-parser.js'
@@ -300,6 +302,26 @@ function isCodexAssistantOrCallItem(item: unknown): boolean {
 
 const GEMINI_CURSOR_TEXT_CHARS = 256
 
+function resolveObservedUserText(
+  item: Record<string, unknown>,
+  rawParts: readonly string[],
+  joinedCleanText: string,
+  isSnapshot: boolean
+): string {
+  if (isSnapshot) {
+    if (item.snapshot_is_peer_message === true) return ''
+    if (typeof item.snapshot_view_text === 'string') return item.snapshot_view_text
+    return joinedCleanText
+  }
+  if (rawParts.length > 1) {
+    const derived = deriveUserPartsView(rawParts)
+    if (derived.isPeerMessage) return ''
+    const postJoinView = stripStandaloneWrappersForView(joinedCleanText)
+    if (derived.viewText !== postJoinView) return derived.viewText
+  }
+  return joinedCleanText
+}
+
 function hashGeminiContent(item: unknown, compact: boolean): string {
   if (!isPlainObject(item)) return sha256Hex('invalid')
   const signals: unknown[] = [item.role, sanitizeCompactText(geminiContentText(item, compact), GEMINI_CURSOR_TEXT_CHARS)]
@@ -382,8 +404,15 @@ function extractGeminiObserveEvents(
         textParts.push(part)
       }
     }
-    const text = geminiContentText({ role: content.role, parts: textParts }, Boolean(snapshot))
-    if (text) events.push({ type: content.role === 'user' ? 'user' : 'assistant', text, ...eventMeta })
+    const isSnapshot = Boolean(snapshot)
+    if (content.role === 'user') {
+      const parts = geminiContentTextParts({ role: content.role, parts: textParts }, isSnapshot)
+      const text = resolveObservedUserText(content, parts, parts.join('\n'), isSnapshot)
+      if (text) events.push({ type: 'user', text, ...eventMeta })
+    } else {
+      const text = geminiContentText({ role: content.role, parts: textParts }, isSnapshot)
+      if (text) events.push({ type: 'assistant', text, ...eventMeta })
+    }
   }
   return { events, ingestCursor }
 }
@@ -481,11 +510,12 @@ export function extractEventsFromObservePayload(
               }
             }
           }
-          const { cleanText } = extractAnthropicMessageText(msg.content)
-          if (cleanText.length > 0) {
+          const { cleanText, cleanParts } = extractAnthropicMessageText(msg.content)
+          const text = resolveObservedUserText(msg, cleanParts, cleanText, Boolean(snapshot))
+          if (text.length > 0) {
             events.push({
               type: 'user',
-              text: cleanText,
+              text,
               timestampMs: nowMs,
               ...(cwd ? { cwd } : {})
             })
@@ -606,11 +636,12 @@ export function extractEventsFromObservePayload(
         if (!isPlainObject(item)) continue
 
         if (isCodexUserItem(item)) {
-          const { cleanText } = extractCodexText(item.content)
-          if (cleanText.length > 0) {
+          const { cleanText, cleanParts } = extractCodexText(item.content)
+          const text = resolveObservedUserText(item, cleanParts, cleanText, Boolean(snapshot))
+          if (text.length > 0) {
             events.push({
               type: 'user',
-              text: cleanText,
+              text,
               timestampMs: nowMs,
               ...(cwd ? { cwd } : {})
             })

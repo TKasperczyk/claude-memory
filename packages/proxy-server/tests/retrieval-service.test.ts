@@ -728,4 +728,267 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       pool.closeAll()
     }
   })
+
+  it('enforces interactive Stage-1/Stage-2 admission budgets (1900ms embed cap, 1200-1400ms Haiku window) and records accurate telemetry outcomes', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+
+    try {
+      const ns = 'ret_stage_budgets'
+      const adapters = createNamespaceAdapters({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache
+      })
+      await adapters.store.insert({
+        id: 'mem-budget-1',
+        type: 'discovery',
+        what: 'Use PrimeIntellect first for OpenRouter qwen3-embedding-8b latency',
+        where: 'packages/proxy-server/src/openrouter-embed.ts',
+        evidence: 'VPS probes showed 202-300ms steady-state vs 2.4-3.2s DeepInfra spikes',
+        project: 'repo:claude-memory',
+        scope: 'project',
+        confidence: 'verified',
+        timestamp: 1000,
+        embedding: unitBasis(0)
+      })
+
+      // 1. Fast embed (1000ms of 2500ms budget): Haiku admitted with 1400ms cap (2500 - 1000 - 100 = 1400ms)
+      let nowMs = 10_000
+      const clock = { now: () => nowMs }
+      let observedEmbedTimeout: number | undefined
+      let observedRerankTimeout: number | undefined
+      let rerankCalls = 0
+
+      const fastEmbedder: EmbeddingClient = {
+        dimensions: DIM,
+        async embed(texts, options) {
+          observedEmbedTimeout = options?.timeoutMs
+          nowMs += 1_000
+          return texts.map(() => new Float32Array(unitBasis(0)))
+        }
+      }
+      const okLlm = {
+        async complete(req: { timeoutMs?: number; tools?: Array<{ name: string }> }) {
+          rerankCalls += 1
+          observedRerankTimeout = req.timeoutMs
+          return {
+            stopReason: 'tool_use' as const,
+            toolUse: { name: req.tools?.[0]?.name ?? 'select_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 100, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      }
+
+      const admitted = await runPromptRetrieval({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: fastEmbedder,
+        llm: okLlm,
+        sessionId: 'sess-budget-admit',
+        project: 'repo:claude-memory',
+        prompt: 'Fix OpenRouter embedding latency timeouts in claude-memory',
+        turns: [],
+        requestStartMs: 10_000,
+        retrievalBudgetMs: 2_500,
+        clock
+      })
+      expect(observedEmbedTimeout).toBe(1_900)
+      expect(rerankCalls).toBe(1)
+      expect(admitted.status).toBe('injected')
+      expect(admitted.telemetry?.embedOutcome).toBe('ok')
+      expect(admitted.telemetry?.rerankBudgetMs).toBe(1_400)
+      expect(admitted.telemetry?.rerankOutcome).toBe('ok')
+
+      // 2. Slow embed (1400ms of 2500ms budget -> 1000ms available after 100ms reserve < 1200ms min):
+      //    Haiku is skipped immediately instead of launching a doomed call; strict local fallback still uses vector.
+      nowMs = 20_000
+      rerankCalls = 0
+      const slowEmbedder: EmbeddingClient = {
+        dimensions: DIM,
+        async embed(texts) {
+          nowMs += 1_400
+          return texts.map(() => new Float32Array(unitBasis(0)))
+        }
+      }
+      const skipped = await runPromptRetrieval({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: slowEmbedder,
+        llm: okLlm,
+        sessionId: 'sess-budget-skip',
+        project: 'repo:claude-memory',
+        prompt: 'Fix OpenRouter embedding latency timeouts in claude-memory',
+        turns: [],
+        requestStartMs: 20_000,
+        retrievalBudgetMs: 2_500,
+        clock
+      })
+      expect(rerankCalls).toBe(0)
+      expect(skipped.telemetry?.embedOutcome).toBe('ok')
+      expect(skipped.telemetry?.rerankerCalled).toBe(false)
+      expect(skipped.telemetry?.rerankerFallback).toBe(true)
+      expect(skipped.telemetry?.rerankBudgetMs).toBe(1_000)
+      expect(skipped.telemetry?.rerankOutcome).toBe('skipped_budget')
+      expect(skipped.status).toBe('injected')
+
+      // 3. Embedding timeout vs HTTP error attribution in persisted retrieval_telemetry
+      nowMs = 30_000
+      const timeoutEmbedder: EmbeddingClient = {
+        dimensions: DIM,
+        async embed() {
+          nowMs += 1_900
+          throw Object.assign(new Error('OpenRouter embedding request timed out after 1900ms'), {
+            code: 'EMBEDDING_TIMEOUT'
+          })
+        }
+      }
+      const timedOut = await runPromptRetrieval({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: timeoutEmbedder,
+        llm: okLlm,
+        sessionId: 'sess-embed-timeout',
+        project: 'repo:claude-memory',
+        prompt: 'Fix OpenRouter embedding latency timeouts in claude-memory',
+        turns: [],
+        requestStartMs: 30_000,
+        retrievalBudgetMs: 2_500,
+        clock
+      })
+      expect(timedOut.telemetry?.embedOutcome).toBe('timeout')
+      expect(timedOut.telemetry?.abstainReason).toBe('embedding_unavailable')
+
+      nowMs = 40_000
+      const httpErrEmbedder: EmbeddingClient = {
+        dimensions: DIM,
+        async embed() {
+          nowMs += 3
+          // Upstream 502 error text mentioning "timed out" WITHOUT typed EMBEDDING_TIMEOUT must stay 'error'
+          throw new Error('OpenRouter embedding API returned HTTP 502: Upstream request timed out')
+        }
+      }
+      const errored = await runPromptRetrieval({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: httpErrEmbedder,
+        llm: okLlm,
+        sessionId: 'sess-embed-http-err',
+        project: 'repo:claude-memory',
+        prompt: 'Fix OpenRouter embedding latency timeouts in claude-memory',
+        turns: [],
+        requestStartMs: 40_000,
+        retrievalBudgetMs: 2_500,
+        clock
+      })
+      expect(errored.telemetry?.embedOutcome).toBe('error')
+
+      // 4. Configured rerankTimeoutMs below 1200ms (e.g. 1000ms) is still admitted, not silently disabled
+      adapters.settingsStore.saveSettings({ rerankTimeoutMs: 1_000 })
+      nowMs = 50_000
+      rerankCalls = 0
+      const customTimeout = await runPromptRetrieval({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: fastEmbedder,
+        llm: okLlm,
+        sessionId: 'sess-rerank-1000ms',
+        project: 'repo:claude-memory',
+        prompt: 'Fix OpenRouter embedding latency timeouts in claude-memory',
+        turns: [],
+        requestStartMs: 50_000,
+        retrievalBudgetMs: 2_500,
+        clock
+      })
+      expect(rerankCalls).toBe(1)
+      expect(customTimeout.telemetry?.rerankBudgetMs).toBe(1_000)
+      expect(customTimeout.telemetry?.rerankOutcome).toBe('ok')
+      adapters.settingsStore.saveSettings({ rerankTimeoutMs: 4_000 })
+
+      // 5. Nonempty selectedIndices containing only out-of-range indices records 'invalid_output' + stage2RerankMs
+      nowMs = 60_000
+      const invalidIdxLlm: LlmTransport = {
+        async complete(req) {
+          nowMs += 45
+          return {
+            toolUse: { name: req.tools?.[0]?.name ?? 'emit_reranked_memories', input: { selectedIndices: [99] } },
+            usage: { inputTokens: 100, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
+        }
+      }
+      const invalidIdx = await runPromptRetrieval({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: fastEmbedder,
+        llm: invalidIdxLlm,
+        sessionId: 'sess-rerank-invalid-idx',
+        project: 'repo:claude-memory',
+        prompt: 'Fix OpenRouter embedding latency timeouts in claude-memory',
+        turns: [],
+        requestStartMs: 60_000,
+        retrievalBudgetMs: 2_500,
+        clock
+      })
+      expect(invalidIdx.telemetry?.rerankOutcome).toBe('invalid_output')
+      expect(invalidIdx.telemetry?.rerankerFallback).toBe(true)
+      expect(invalidIdx.telemetry?.stage2RerankMs).toBe(45)
+
+      // 6. Real reranker timeout still records stage2RerankMs (not undefined) alongside rerankOutcome: 'timeout'
+      adapters.settingsStore.saveSettings({ rerankTimeoutMs: 500 })
+      const realClock = { now: () => Date.now() }
+      const realTimedOut = await runPromptRetrieval({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: {
+          dimensions: DIM,
+          async embed(texts) {
+            return texts.map(() => new Float32Array(unitBasis(0)))
+          }
+        },
+        llm: {
+          async complete(req) {
+            return await new Promise((_resolve, reject) => {
+              req.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+            })
+          }
+        },
+        sessionId: 'sess-rerank-real-timeout',
+        project: 'repo:claude-memory',
+        prompt: 'Fix OpenRouter embedding latency timeouts in claude-memory',
+        turns: [],
+        requestStartMs: realClock.now(),
+        retrievalBudgetMs: 2_500,
+        clock: realClock
+      })
+      expect(realTimedOut.telemetry?.rerankOutcome).toBe('timeout')
+      expect(realTimedOut.telemetry?.stage2RerankMs).toBeGreaterThanOrEqual(450)
+      adapters.settingsStore.saveSettings({ rerankTimeoutMs: 4_000 })
+
+      // Verify persisted telemetry payloads carry embedOutcome, rerankBudgetMs, and rerankOutcome
+      const db = pool.getDb(ns)
+      const payloads = db
+        .query<{ payload_json: string }>('SELECT payload_json FROM retrieval_telemetry ORDER BY id ASC')
+        .all()
+        .map(row => JSON.parse(row.payload_json) as Record<string, unknown>)
+      expect(payloads[0]).toMatchObject({ embedOutcome: 'ok', rerankBudgetMs: 1400, rerankOutcome: 'ok' })
+      expect(payloads[1]).toMatchObject({ embedOutcome: 'ok', rerankBudgetMs: 1000, rerankOutcome: 'skipped_budget' })
+      expect(payloads[2]).toMatchObject({ embedOutcome: 'timeout' })
+      expect(payloads[3]).toMatchObject({ embedOutcome: 'error' })
+      expect(payloads[4]).toMatchObject({ embedOutcome: 'ok', rerankBudgetMs: 1000, rerankOutcome: 'ok' })
+      expect(payloads[5]).toMatchObject({ embedOutcome: 'ok', rerankOutcome: 'invalid_output' })
+      expect(payloads[6]).toMatchObject({ embedOutcome: 'ok', rerankOutcome: 'timeout' })
+      expect(observedRerankTimeout).toBeUndefined()
+    } finally {
+      pool.closeAll()
+    }
+  })
 })

@@ -12,7 +12,9 @@ import {
   isCatchAllDirectory,
   isEphemeralWorktreePath,
   isPlainObject,
+  isStandaloneVardePeerMessage,
   normalizePortableProject,
+  stripStandaloneWrappersForView,
   systemClock,
   type Clock,
   type CoreTranscriptEvent,
@@ -1148,7 +1150,9 @@ export class SqliteSessionObserverStore {
       let firstPrompt: string | null = null
       for (const ev of params.events) {
         if (ev.type === 'user' && ev.text.trim().length > 0) {
-          userTurnDelta += 1
+          if (!isStandaloneVardePeerMessage(ev.text) && stripStandaloneWrappersForView(ev.text).length > 0) {
+            userTurnDelta += 1
+          }
           if (firstPrompt === null) {
             const cleanCandidate = extractHumanPromptPreview(ev.text, 240)
             if (cleanCandidate) {

@@ -24,6 +24,10 @@ export interface ParsedAnchor {
 export interface ParsedPromptInfo {
   cleanText: string
   rawText: string
+  /** Wrapper-stripped prompt derived from complete native parts (never used for anchor hashing). */
+  viewText?: string
+  /** True iff the complete native user parts constitute a standalone Varde peer coordination message. */
+  isPeerMessage?: boolean
   occurrenceIdx: number
   anchorKey: string
   turns: TranscriptContextTurn[]

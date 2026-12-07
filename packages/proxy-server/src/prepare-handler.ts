@@ -1,6 +1,7 @@
 import {
   formatRecordSnippet,
   isPlainObject,
+  isStandaloneVardePeerMessage,
   stripStandaloneWrappersForView,
   type Clock,
   type EmbeddingClient,
@@ -611,15 +612,17 @@ export async function handlePrepareRoute(
         clock
       })
 
+    // Skip fresh prompt retrieval and prompt-eval analytics on standalone Varde peer
+    // coordination messages while still replaying any existing historical anchors.
+    const isPeerMessage = ctx.prompt.isPeerMessage ?? isStandaloneVardePeerMessage(ctx.prompt.cleanText)
+    if (isPeerMessage) {
+      return respondNoopOrReplay()
+    }
+
     // Derive cleaned retrieval query/context AFTER prepareTurn computed prompt anchors
     // so wrapper stripping never changes anchor hashes or replay behavior.
-    const retrievalPrompt = stripStandaloneWrappersForView(ctx.prompt.cleanText)
+    const retrievalPrompt = ctx.prompt.viewText ?? stripStandaloneWrappersForView(ctx.prompt.cleanText)
     const retrievalTurns = ctx.prompt.turns
-      .map(turn => ({
-        user: stripStandaloneWrappersForView(turn.user),
-        ...(turn.assistant !== undefined ? { assistant: turn.assistant } : {})
-      }))
-      .filter(turn => turn.user.length > 0 || (turn.assistant?.length ?? 0) > 0)
 
     const ret = await runPromptRetrieval({
       namespace,
@@ -655,11 +658,11 @@ export async function handlePrepareRoute(
         scoredResults: ret.results,
         settings: ret.settings,
         expectedRetrievalStateVersion: ret.suppressionWritebackVersion,
-        promptText: retrievalPrompt || ctx.prompt.cleanText,
+        promptText: retrievalPrompt,
         effectiveProject,
         effectiveCwd,
         pipeline: ret.pipeline ?? ret.telemetry?.pipeline,
-        triggerPreview: retrievalPrompt || ctx.prompt.cleanText,
+        triggerPreview: retrievalPrompt,
         telemetry: ret.telemetry,
         durationMs: ret.durationMs,
         namespace,
@@ -683,8 +686,8 @@ export async function handlePrepareRoute(
           kind: 'prompt',
           status: ret.status,
           pipeline: ret.pipeline ?? ret.telemetry?.pipeline ?? 'short-circuit',
-          triggerPreview: retrievalPrompt || ctx.prompt.cleanText,
-          firstPromptCandidate: retrievalPrompt || ctx.prompt.cleanText,
+          triggerPreview: retrievalPrompt,
+          firstPromptCandidate: retrievalPrompt,
           abstainReason: ret.abstainReason ?? ret.telemetry?.abstainReason ?? null,
           telemetry: ret.telemetry,
           injectedCount: 0,

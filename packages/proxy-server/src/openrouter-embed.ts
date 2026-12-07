@@ -10,8 +10,9 @@ export const DEFAULT_OPENROUTER_EMBEDDING_MODEL = 'qwen/qwen3-embedding-8b'
 export const DEFAULT_OPENROUTER_TIMEOUT_MS = 10_000
 export const DEFAULT_OPENROUTER_PROVIDER = {
   data_collection: 'deny',
-  order: ['DeepInfra', 'SiliconFlow'],
-  ignore: ['Nebius']
+  order: ['PrimeIntellect', 'SiliconFlow', 'DeepInfra'],
+  ignore: ['Nebius'],
+  allow_fallbacks: true
 } as const
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
@@ -124,12 +125,26 @@ async function readResponseTextWithAbort(response: Response, signal: AbortSignal
 export function buildOpenRouterProviderConfig(
   configuredProvider?: Record<string, unknown>
 ): Record<string, unknown> {
-  const base = configuredProvider ?? {
-    order: [...DEFAULT_OPENROUTER_PROVIDER.order],
-    ignore: [...DEFAULT_OPENROUTER_PROVIDER.ignore]
+  if (!configuredProvider) {
+    return {
+      order: [...DEFAULT_OPENROUTER_PROVIDER.order],
+      ignore: [...DEFAULT_OPENROUTER_PROVIDER.ignore],
+      allow_fallbacks: DEFAULT_OPENROUTER_PROVIDER.allow_fallbacks,
+      data_collection: 'deny'
+    }
+  }
+  const existingIgnore = Array.isArray(configuredProvider.ignore)
+    ? configuredProvider.ignore.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : []
+  const mergedIgnore = [...existingIgnore]
+  for (const excluded of DEFAULT_OPENROUTER_PROVIDER.ignore) {
+    if (!mergedIgnore.some(entry => entry.toLowerCase() === excluded.toLowerCase())) {
+      mergedIgnore.push(excluded)
+    }
   }
   return {
-    ...base,
+    ...configuredProvider,
+    ignore: mergedIgnore,
     data_collection: 'deny'
   }
 }
@@ -293,7 +308,10 @@ export function createOpenRouterEmbedder(
 
       if (!outcome.completed) {
         if (outcome.timedOut) {
-          throw new Error(`OpenRouter embedding request timed out after ${timeoutMs}ms`)
+          throw Object.assign(
+            new Error(`OpenRouter embedding request timed out after ${timeoutMs}ms`),
+            { code: 'EMBEDDING_TIMEOUT' }
+          )
         }
         throw new Error('OpenRouter embedding request aborted')
       }

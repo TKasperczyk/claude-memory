@@ -45,6 +45,8 @@ Strict precision & abstention rules:
 4. Never pad results to reach MAX_RECORDS. Returning 0, 1, or 2 records is often optimal.
 5. Output ONLY via the tool "${TOOL_NAME}" with integer indices from [0..N-1].`
 
+export type RerankFailureReason = 'timeout' | 'error' | 'invalid_output' | 'aborted'
+
 export interface RerankCandidatesRequest {
   prompt: string
   cwd: string
@@ -56,6 +58,8 @@ export interface RerankCandidatesRequest {
   timeoutMs?: number
   signal?: AbortSignal
   model?: string
+  /** Optional diagnostic callback reporting why a rerank call returned `null`. */
+  onFailure?: (reason: RerankFailureReason) => void
 }
 
 export interface RerankCandidatesResult {
@@ -222,7 +226,10 @@ export async function rerankRetrievedCandidatesCore(
   if (!prompt.trim() || candidates.length === 0 || maxRecords <= 0) {
     return null
   }
-  if (signal?.aborted) return null
+  if (signal?.aborted) {
+    request.onFailure?.('aborted')
+    return null
+  }
 
   const startedAt = clock.now()
 
@@ -252,6 +259,7 @@ export async function rerankRetrievedCandidatesCore(
 
       if (!isPlainObject(toolInput) || !Array.isArray(toolInput.selectedIndices)) {
         console.warn('[claude-memory] Stage-2 reranker returned invalid tool output')
+        request.onFailure?.('invalid_output')
         return null
       }
 
@@ -264,6 +272,12 @@ export async function rerankRetrievedCandidatesCore(
         seen.add(raw)
         validIndices.push(raw)
         if (validIndices.length >= maxRecords) break
+      }
+
+      if (toolInput.selectedIndices.length > 0 && validIndices.length === 0) {
+        console.warn('[claude-memory] Stage-2 reranker returned only invalid candidate indices')
+        request.onFailure?.('invalid_output')
+        return null
       }
 
       const selected = validIndices.map(idx => candidates[idx])
@@ -283,12 +297,16 @@ export async function rerankRetrievedCandidatesCore(
     if (!wrapped.completed) {
       if (wrapped.timedOut) {
         console.warn(`[claude-memory] Stage-2 retrieval reranker timed out after ${timeoutMs}ms`)
+        request.onFailure?.('timeout')
+      } else {
+        request.onFailure?.('aborted')
       }
       return null
     }
     return wrapped.value ?? null
   } catch (error) {
     console.error('[claude-memory] Stage-2 retrieval reranker failed:', error)
+    request.onFailure?.('error')
     return null
   }
 }
