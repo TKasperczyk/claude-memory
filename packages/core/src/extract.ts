@@ -10,7 +10,12 @@ import {
   asVolatility,
   isPlainObject
 } from './parsing.js'
-import { isCatchAllDirectory, isEphemeralWorktreePath } from './project-id.js'
+import {
+  extractRepoProjectCandidates,
+  isCatchAllDirectory,
+  isEphemeralWorktreePath,
+  resolveRepoProjectFromPath
+} from './project-id.js'
 import {
   systemClock,
   type Clock,
@@ -31,6 +36,7 @@ import type {
   MemoryRecord,
   MemoryWriteHintEvent,
   ProcedureRecord,
+  RecordScope,
   TokenUsage,
   WarningRecord
 } from './types.js'
@@ -50,6 +56,11 @@ export interface ExtractionContext {
   maxTranscriptChars?: number
   memoryWriteHints?: MemoryWriteHintEvent[]
   staticDocsDigest?: string
+  /**
+   * Closed list of `repo:<name>` slugs a record may be explicitly attributed to via its
+   * `project` field. When omitted, only the session's own project is accepted.
+   */
+  allowedProjects?: string[]
 }
 
 function defaultNextId(): string {
@@ -172,12 +183,11 @@ export function buildExtractionSystemPrompt(options: ExtractionSystemPromptOptio
 
 Rules:
 - Output ONLY via the tool call "${EMIT_RECORDS_TOOL_NAME}" exactly once.
-- Do NOT paraphrase commands or error messages. Copy them EXACTLY from the transcript.
+- Do NOT paraphrase error messages: copy errorText EXACTLY (verbatim) from the tool output, because it is matched against future failures.
+- Copy commands from tool calls keeping the command name, flags, and stable paths exactly as run, but replace session-specific one-off arguments (PIDs, scratch/brain paths, throwaway --out /tmp/... directories, log redirects, commit SHAs) with <placeholders> such as <pid>, <out-dir>, <log-file>, <sha>. If the command is not reusable once those values are removed, emit a discovery or procedure about the reusable part instead.
 - If you are unsure about a field, omit the record entirely.
 - Ignore chit-chat, long code listings, and private thinking blocks.
-- Commands and errors must be verbatim from tool calls/output.
 - When transcript output includes a "[truncated]" marker, do not include that marker in extracted text.
-- Project attribution is assigned automatically by the system; do not invent project paths.
 ${rememberMarkerSection}
 Admission test (CRITICAL) - drop the candidate if any answer is no:
 1. Would a different session, weeks from now, on a different task, act wrongly or lose real time without this?
@@ -186,7 +196,16 @@ Admission test (CRITICAL) - drop the candidate if any answer is no:
 4. Does it apply beyond this one task?
 Zero records is the normal result for most windows.
 Keep: user corrections and standing preferences; cause-and-fix for errors that will recur; where things live (not their contents); constraints that contradict a reasonable assumption; repeatable procedures in final form.
-Scope defaults to project for anything tied to a specific repo, app, or service (including its production cluster, DB pod, local config/state paths, or localhost port). Use environment ONLY for cross-project host, OS, shell, workstation, or shared infra facts that apply regardless of which repo is open. Use global only for third-party tool or API behavior true on any machine. Do not attach facts about a different repo to whichever repo happens to be open.
+A standing preference is an ongoing rule the user wants applied to future tasks ("always X", "never Y"). A decision that only settled how to execute the current task or migration (which option to pick, which files to touch, what order to do steps in) is not a preference: drop it.
+
+Scope and project attribution:
+- scope "project" covers anything tied to a specific repo, app, or service, including its local config/state paths (e.g. ~/.local/state/<app>), its test commands, its localhost port, and its production deployment, cluster, or DB.
+- For a project-scoped record that belongs to a different repo than the session's open project, or when the session has no open project (catch-all cwd such as ~), set "project" to the matching slug from allowed_projects in the Context section. Omit "project" when the record belongs to the session's open project.
+- Never invent a project outside allowed_projects. If a repo-specific record's repo is not listed, drop the record rather than widening it to environment.
+- scope "environment" is ONLY for cross-project host, OS, shell, workstation, or shared-infra facts that stay valid regardless of which repo is open.
+- scope "global" is only for third-party tool or API behavior true on any machine.
+- Do not attach facts about a different repo to whichever repo happens to be open.
+
 Never store secret values or personal data about third parties.
 Drop candidates tied to ad-hoc operational sweeps, throwaway or dated scripts/directories (e.g. ~/onboard-YYYY-MM-DD-*/, one-off fixes.json or result.json outputs), or single-run item/case numbers and personal names. If an operational session uncovers a genuinely reusable tool/system rule or permanent location, keep only that durable rule or location without one-off IDs, throwaway filenames, or personal names; drop candidates that cannot stand without them.
 ${staticDocsRule}
@@ -333,6 +352,8 @@ export interface ExtractRecordsResult {
   usefulnessHadUnknownIds?: boolean
   tokenUsage: TokenUsage
   error?: ExtractionFailure
+  /** Records dropped for an off-list `project`, or for `scope: "project"` with no resolvable project. */
+  droppedInvalidProjectCount?: number
 }
 
 export async function extractRecordsCore(
@@ -449,13 +470,20 @@ export async function extractRecordsCore(
         : null
     const hasMergedUsefulness = Boolean(validation?.valid)
     const helpfulMemoryIds = hasMergedUsefulness ? validation!.helpfulIds : undefined
+    const invalidProjects: Array<string | undefined> = []
+    const records = coerceExtractionResult(toolInput, resolvedContext, {
+      ids,
+      clock,
+      isCatchAllProject: deps.isCatchAllProject,
+      onInvalidProject: requested => invalidProjects.push(requested)
+    })
+    if (invalidProjects.length > 0) {
+      console.warn(`[claude-memory] Dropped ${invalidProjects.length} extracted record(s) with an off-list or missing project: ${invalidProjects.map(p => p?.slice(0, 80) ?? '(missing)').join(', ')}`)
+    }
 
     return {
-      records: coerceExtractionResult(toolInput, resolvedContext, {
-        ids,
-        clock,
-        isCatchAllProject: deps.isCatchAllProject
-      }),
+      records,
+      ...(invalidProjects.length > 0 ? { droppedInvalidProjectCount: invalidProjects.length } : {}),
       ...(hasMergedUsefulness
         ? {
             helpfulMemoryIds,
@@ -593,8 +621,12 @@ function buildUserPromptFromText(
   transcriptText: string,
   hasBoundaryMarker: boolean
 ): string {
-  const project = context.project ?? context.cwd ?? 'unknown'
-  const cwd = context.cwd ?? 'unknown'
+  const cwd = context.cwd || 'unknown'
+  const project = context.project
+    ?? (context.cwd && !isCatchAllDirectory(context.cwd) ? context.cwd : '(catch-all directory, no open repo)')
+  const allowedProjectsLine = context.allowedProjects && context.allowedProjects.length > 0
+    ? `\n- allowed_projects: ${context.allowedProjects.join(', ')}`
+    : ''
   const priorKnowledgeSection = buildPriorKnowledgeSection(
     context.injectedMemories,
     context.rateUsefulness !== false
@@ -612,7 +644,7 @@ function buildUserPromptFromText(
 
   return `Context:
 - session_id: ${context.sessionId}
-- project: ${project}
+- project: ${project}${allowedProjectsLine}
 - cwd: ${cwd}
 - transcript_path: ${context.transcriptPath ?? 'unknown'}
 - intent: ${context.intent ?? 'unknown'}
@@ -626,7 +658,7 @@ Apply the admission test strictly to every candidate — returning [] is the nor
 5) WarningRecord: concrete anti-pattern ("avoid" / "useInstead" / "reason" / "severity") where a reasonable approach fails unexpectedly.
 
 Formatting rules:
-- Keep command and errorText EXACT (verbatim).
+- Keep errorText EXACT (verbatim). Keep commands verbatim except for <placeholders> replacing one-off session-specific arguments.
 - Use short, specific intent strings.
 - If exit code is not explicit, infer 0 for success and 1 for failure.
 - Do not include the "[truncated]" marker in extracted fields.
@@ -1305,6 +1337,12 @@ export interface CoerceExtractionOptions {
   ids?: IdGenerator
   clock?: Clock
   isCatchAllProject?: (projectPath: string) => boolean
+  /**
+   * Called for each record dropped for its project attribution: an explicit `project` outside the
+   * allowlist (`requestedProject` set), or `scope: "project"` in a catch-all session that names no
+   * allowed project (`requestedProject` undefined).
+   */
+  onInvalidProject?: (requestedProject: string | undefined) => void
 }
 
 export function coerceExtractionResult(
@@ -1321,41 +1359,41 @@ export function coerceExtractionResult(
 
   for (const item of rawRecords) {
     if (!isPlainObject(item)) continue
-    const type = asString(item.type)
-    if (type === 'command') {
-      const record = coerceCommandRecord(item, context, ids, isCatchAllProject)
-      if (record) records.push(record)
+    const record = coerceRecordFields(item, context, ids, clock)
+    if (!record) continue
+    const attribution = resolveRecordAttribution(item, context, isCatchAllProject)
+    if (attribution.kind === 'drop') {
+      if (attribution.reason !== 'unresolved_worktree') options.onInvalidProject?.(attribution.requested)
       continue
     }
-    if (type === 'error') {
-      const record = coerceErrorRecord(item, context, ids, isCatchAllProject)
-      if (record) records.push(record)
-      continue
-    }
-    if (type === 'discovery') {
-      const record = coerceDiscoveryRecord(item, context, ids, isCatchAllProject)
-      if (record) records.push(record)
-      continue
-    }
-    if (type === 'procedure') {
-      const record = coerceProcedureRecord(item, context, ids, isCatchAllProject)
-      if (record) records.push(record)
-      continue
-    }
-    if (type === 'warning') {
-      const record = coerceWarningRecord(item, context, ids, clock, isCatchAllProject)
-      if (record) records.push(record)
-    }
+    if (attribution.scope) record.scope = attribution.scope
+    setRecordProject(record, attribution.project)
+    records.push(record)
   }
 
   return records
 }
 
-function coerceCommandRecord(
+function coerceRecordFields(
   input: Record<string, unknown>,
   context: ExtractionContext,
   ids: IdGenerator,
-  isCatchAllProject: (projectPath: string) => boolean
+  clock: Clock
+): MemoryRecord | null {
+  switch (asString(input.type)) {
+    case 'command': return coerceCommandRecord(input, context, ids)
+    case 'error': return coerceErrorRecord(input, context, ids)
+    case 'discovery': return coerceDiscoveryRecord(input, context, ids)
+    case 'procedure': return coerceProcedureRecord(input, context, ids)
+    case 'warning': return coerceWarningRecord(input, context, ids, clock)
+    default: return null
+  }
+}
+
+function coerceCommandRecord(
+  input: Record<string, unknown>,
+  context: ExtractionContext,
+  ids: IdGenerator
 ): CommandRecord | null {
   const commandRaw = asString(input.command)
   const command = commandRaw ? stripTruncationMarkers(commandRaw) : undefined
@@ -1385,7 +1423,7 @@ function coerceCommandRecord(
     }
   }
 
-  if (!applyCommonOptionalFields(record, input, context, isCatchAllProject)) return null
+  applyCommonOptionalFields(record, input)
 
   const truncatedOutputRaw = asString(input.truncatedOutput)
   const truncatedOutput = truncatedOutputRaw ? stripTruncationMarkers(truncatedOutputRaw) : undefined
@@ -1401,8 +1439,7 @@ function coerceCommandRecord(
 function coerceErrorRecord(
   input: Record<string, unknown>,
   context: ExtractionContext,
-  ids: IdGenerator,
-  isCatchAllProject: (projectPath: string) => boolean
+  ids: IdGenerator
 ): ErrorRecord | null {
   const errorTextRaw = asString(input.errorText)
   const errorText = errorTextRaw ? stripTruncationMarkers(errorTextRaw) : undefined
@@ -1426,7 +1463,7 @@ function coerceErrorRecord(
     }
   }
 
-  if (!applyCommonOptionalFields(record, input, context, isCatchAllProject)) return null
+  applyCommonOptionalFields(record, input)
 
   const cause = asString(input.cause)
   if (cause) record.cause = cause
@@ -1442,8 +1479,7 @@ function coerceErrorRecord(
 function coerceDiscoveryRecord(
   input: Record<string, unknown>,
   context: ExtractionContext,
-  ids: IdGenerator,
-  isCatchAllProject: (projectPath: string) => boolean
+  ids: IdGenerator
 ): DiscoveryRecord | null {
   const what = asString(input.what)
   const where = asString(input.where)
@@ -1465,7 +1501,7 @@ function coerceDiscoveryRecord(
 
   const project = pickProject(context)
   if (project) record.project = project
-  if (!applyCommonOptionalFields(record, input, context, isCatchAllProject)) return null
+  applyCommonOptionalFields(record, input)
 
   return record
 }
@@ -1473,8 +1509,7 @@ function coerceDiscoveryRecord(
 function coerceProcedureRecord(
   input: Record<string, unknown>,
   context: ExtractionContext,
-  ids: IdGenerator,
-  isCatchAllProject: (projectPath: string) => boolean
+  ids: IdGenerator
 ): ProcedureRecord | null {
   const name = asString(input.name)
   const steps = coerceStringArray(input.steps)
@@ -1493,7 +1528,7 @@ function coerceProcedureRecord(
     context: project ? { project } : {}
   }
 
-  if (!applyCommonOptionalFields(record, input, context, isCatchAllProject)) return null
+  applyCommonOptionalFields(record, input)
 
   const prerequisites = coerceStringArray(input.prerequisites)
   if (prerequisites.length > 0) record.prerequisites = prerequisites
@@ -1508,8 +1543,7 @@ function coerceWarningRecord(
   input: Record<string, unknown>,
   context: ExtractionContext,
   ids: IdGenerator,
-  clock: Clock,
-  isCatchAllProject: (projectPath: string) => boolean
+  clock: Clock
 ): WarningRecord | null {
   const avoid = asString(input.avoid)
   const useInstead = asString(input.useInstead)
@@ -1532,20 +1566,12 @@ function coerceWarningRecord(
 
   const project = pickProject(context)
   if (project) record.project = project
-  if (!applyCommonOptionalFields(record, input, context, isCatchAllProject)) return null
+  applyCommonOptionalFields(record, input)
 
   return record
 }
 
-function applyCommonOptionalFields(
-  record: MemoryRecord,
-  input: Record<string, unknown>,
-  context: ExtractionContext,
-  isCatchAllProject: (projectPath: string) => boolean
-): boolean {
-  const scope = asScope(input.scope)
-  if (scope) record.scope = scope
-
+function applyCommonOptionalFields(record: MemoryRecord, input: Record<string, unknown>): void {
   const volatility = asVolatility(input.volatility)
   if (volatility) record.volatility = volatility
 
@@ -1559,40 +1585,107 @@ function applyCommonOptionalFields(
 
   const entities = normalizeEntities(coerceStringArray(input.entities))
   if (entities.length > 0) record.entities = entities
+}
 
-  if (record.scope === 'environment' || record.scope === 'global') {
-    record.project = ''
-    if ('context' in record && record.context && 'project' in record.context) {
-      record.context.project = ''
-    }
-    return true
+function setRecordProject(record: MemoryRecord, project: string): void {
+  record.project = project
+  if ('context' in record && record.context && 'project' in record.context) {
+    record.context.project = project
   }
+}
 
-  const resolvedContextProject = context.project?.trim() || ''
-  const effectiveProject = pickProject(context)
-  const unresolvedSwarmWorktree =
-    !resolvedContextProject && isEphemeralWorktreePath(context.cwd)
+type RecordAttribution =
+  | { kind: 'keep'; scope?: RecordScope; project: string }
+  | { kind: 'drop'; reason: 'off_list' | 'missing_project' | 'unresolved_worktree'; requested?: string }
+
+/**
+ * Decides a record's final scope and project from its requested `scope`/`project` and the
+ * session context:
+ * - environment/global stay shared unless `project` names an allowlisted repo other than the
+ *   session's (the narrower claim is the safer error); echoing the session repo, a sentinel such
+ *   as "none", or an off-list label never narrows or drops a shared record.
+ * - otherwise an allowlisted `project` wins, and an off-list one drops the record rather than
+ *   silently reattributing it to the open repo.
+ * - without a project: the session repo; in a catch-all session an explicit `scope: "project"`
+ *   is dropped (its repo is unknown) while an omitted scope falls back to environment.
+ */
+function resolveRecordAttribution(
+  input: Record<string, unknown>,
+  context: ExtractionContext,
+  isCatchAllProject: (projectPath: string) => boolean
+): RecordAttribution {
+  const requestedScope = asScope(input.scope)
+  const explicit = resolveExplicitProject(input.project, context, isCatchAllProject)
+  const sessionProject = context.project?.trim() || ''
+
+  if (requestedScope === 'environment' || requestedScope === 'global') {
+    return explicit.status === 'valid' && explicit.project !== sessionProject
+      ? { kind: 'keep', scope: 'project', project: explicit.project }
+      : { kind: 'keep', scope: requestedScope, project: '' }
+  }
+  if (explicit.status === 'valid') return { kind: 'keep', scope: 'project', project: explicit.project }
+  if (explicit.status === 'invalid') return { kind: 'drop', reason: 'off_list', requested: explicit.requested }
 
   // Never promote a repo-specific candidate from an unresolved ephemeral swarm worktree
   // into namespace-wide `environment` scope; omit it unless its repo was resolved.
-  if (unresolvedSwarmWorktree) {
-    return false
-  }
+  if (!sessionProject && isEphemeralWorktreePath(context.cwd)) return { kind: 'drop', reason: 'unresolved_worktree' }
 
+  const effectiveProject = pickProject(context)
   if (!effectiveProject || isCatchAllProject(effectiveProject)) {
-    record.scope = 'environment'
-    record.project = ''
-    if ('context' in record && record.context && 'project' in record.context) {
-      record.context.project = ''
-    }
-    return true
+    return requestedScope === 'project'
+      ? { kind: 'drop', reason: 'missing_project' }
+      : { kind: 'keep', scope: 'environment', project: '' }
   }
+  return { kind: 'keep', scope: requestedScope, project: effectiveProject }
+}
 
-  record.project = effectiveProject
-  if ('context' in record && record.context && 'project' in record.context) {
-    record.context.project = effectiveProject
+type ExplicitProjectResolution =
+  | { status: 'omitted' }
+  | { status: 'valid'; project: string }
+  | { status: 'invalid'; requested: string }
+
+/** Values a model uses to say "no project"; they mean omitted, not an invented project. */
+const NO_PROJECT_SENTINEL_RE = /^\(?(?:none|n\/a|na|null|nil|undefined|unknown|no project|catch-all|-)\)?$/i
+
+function getAllowedProjects(context: ExtractionContext): string[] {
+  if (context.allowedProjects && context.allowedProjects.length > 0) return context.allowedProjects
+  const sessionProject = context.project?.trim()
+  return sessionProject ? [sessionProject] : []
+}
+
+/** Normalizes a requested `project` (bare name, `repo:<name>`, `git:` slug, or path) to `repo:<name>`. */
+function normalizeRequestedProject(requested: string): string | null {
+  if (requested.includes('/') || requested.startsWith('~')) {
+    return extractRepoProjectCandidates(requested)[0] ?? resolveRepoProjectFromPath(requested)
   }
-  return true
+  return resolveRepoProjectFromPath(requested.includes(':') ? requested : `repo:${requested}`)
+}
+
+/**
+ * Matches an LLM-provided `project` against the closed allowlist. Blank values, "no project"
+ * sentinels, and catch-all directories count as omitted.
+ */
+function resolveExplicitProject(
+  raw: unknown,
+  context: ExtractionContext,
+  isCatchAllProject: (projectPath: string) => boolean
+): ExplicitProjectResolution {
+  const requested = asString(raw)?.trim()
+  if (!requested || NO_PROJECT_SENTINEL_RE.test(requested) || isCatchAllProject(requested)) {
+    return { status: 'omitted' }
+  }
+  const candidate = normalizeRequestedProject(requested)?.toLowerCase()
+  if (candidate) {
+    for (const allowed of getAllowedProjects(context)) {
+      if (
+        allowed.toLowerCase() === candidate
+        || resolveRepoProjectFromPath(allowed)?.toLowerCase() === candidate
+      ) {
+        return { status: 'valid', project: allowed }
+      }
+    }
+  }
+  return { status: 'invalid', requested }
 }
 
 export function inferIntent(transcript: CoreTranscript): string | undefined {

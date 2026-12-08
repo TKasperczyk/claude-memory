@@ -310,8 +310,15 @@ describe('consolidation runner no-merge verdict cache and atomic patches', () =>
       }),
       TEST_CONFIG
     )
+    // The keeper received synthesized text, so only the deprecated duplicate is stamped;
+    // the keeper stays unchecked and seeds the next consolidation run.
     expect(patchRecordsByIds).toHaveBeenCalledWith(
-      expect.arrayContaining(['keeper', 'dup']),
+      ['dup'],
+      { lastConsolidationCheck: expect.any(Number) },
+      TEST_CONFIG
+    )
+    expect(patchRecordsByIds).not.toHaveBeenCalledWith(
+      expect.arrayContaining(['keeper']),
       { lastConsolidationCheck: expect.any(Number) },
       TEST_CONFIG
     )

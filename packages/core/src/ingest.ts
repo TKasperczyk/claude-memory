@@ -7,7 +7,8 @@ import {
   type MemoryIngestStore,
   type TokenUsageRecorder
 } from './ports.js'
-import { buildEmbeddingInput } from './records.js'
+import { normalizeScope } from './parsing.js'
+import { buildEmbeddingInput, resolveProject } from './records.js'
 import { addTokenUsage, emptyTokenUsage } from './token-usage.js'
 import type { ExtractionRecordOutcome, MemoryRecord, TokenUsage } from './types.js'
 import {
@@ -34,6 +35,11 @@ export interface IngestExtractedRecordsInput {
   records: MemoryRecord[]
   sessionId?: string
   runId?: string
+  /**
+   * Projects the records were observed in: the session's open repo plus repos its tool calls
+   * touched. Empty or omitted for a catch-all session that touched no repo.
+   */
+  observedProjects?: string[]
   settings: IngestExtractedRecordsSettings
   initialTokenUsage?: TokenUsage
 }
@@ -115,6 +121,33 @@ export function hasIdenticalCoreStatement(existing: MemoryRecord, incoming: Memo
         && (!inc.reason || existing.reason === inc.reason)
     }
   }
+}
+
+/** Deterministic dedup shortcuts may only fold records that share both scope and project. */
+export function isSameScopeAndProject(a: MemoryRecord, b: MemoryRecord): boolean {
+  return normalizeScope(a.scope) === normalizeScope(b.scope)
+    && (resolveProject(a) ?? '') === (resolveProject(b) ?? '')
+}
+
+/**
+ * Returns the shared scope a project-scoped target should widen to when an environment/global
+ * fact matches it, or null to leave it alone. Widening needs evidence from outside the target's
+ * repo: the session must have observed at least one project and none of them may be the target's
+ * (a session that touched the target repo, or a catch-all session that touched nothing, proves
+ * nothing). Project-scoped incoming never narrows a shared target.
+ */
+export function shouldWidenTargetToSharedScope(
+  incoming: MemoryRecord,
+  target: MemoryRecord,
+  observedProjects: readonly string[] = []
+): 'environment' | 'global' | null {
+  const incomingScope = normalizeScope(incoming.scope)
+  if ((incomingScope !== 'environment' && incomingScope !== 'global') || normalizeScope(target.scope) !== 'project') {
+    return null
+  }
+  const targetProject = resolveProject(target)
+  if (!targetProject || observedProjects.length === 0 || observedProjects.includes(targetProject)) return null
+  return incomingScope
 }
 
 export function buildRecordOutcome(
@@ -315,12 +348,15 @@ export async function ingestExtractedRecords(
           clock,
           tokenUsage: deps.tokenUsage,
           sessionId: input.sessionId,
-          runId: input.runId
+          runId: input.runId,
+          observedProjects: input.observedProjects
         })
     : async () => null
 
   const insertFn = (record: MemoryRecord) => deps.store.insert(record)
   const updateFn = (id: string, updates: Partial<MemoryRecord>) => deps.store.update(id, updates)
+  const widenScopeFn = async (id: string, scope: 'environment' | 'global'): Promise<boolean> =>
+    (await deps.store.patchMany([id], { scope, project: '' })) > 0
 
   const applySupersedesWithOutcome = async (
     outcome: PostSessionRecordOutcome,
@@ -383,8 +419,11 @@ export async function ingestExtractedRecords(
       )
 
       if (matches.length > 0) {
-        const topMatch = matches[0]
-        const sameTypeMatch = matches.find(m => m.record.type === record.type)
+        // Cross-scope neighbors are for the reconcile LLM only; deterministic skip/fold
+        // shortcuts never cross a scope or project boundary.
+        const scopedMatches = matches.filter(m => isSameScopeAndProject(m.record, record))
+        const topScopedMatch = scopedMatches[0]
+        const sameTypeMatch = scopedMatches.find(m => m.record.type === record.type)
         const deterministicUpdates = sameTypeMatch ? buildUpdates(sameTypeMatch.record, record, clock.now()) : null
 
         const coreIdentical = Boolean(sameTypeMatch && hasIdenticalCoreStatement(sameTypeMatch.record, record))
@@ -420,25 +459,24 @@ export async function ingestExtractedRecords(
             if (decision.tokenUsage) {
               totalTokenUsage = addTokenUsage(totalTokenUsage, decision.tokenUsage)
             }
-            if (decision.action === 'NOOP' && decision.targetRecord) {
-              skipped += 1
-              const outcome = buildRecordOutcome(record, 'skipped', {
-                storedRecordId: decision.targetRecord.id,
-                dedupSimilarity: decision.targetSimilarity
-              })
-              recordOutcomes.push(outcome)
-              await applySupersedesWithOutcome(outcome, record, decision.targetRecord.id, c => { supersedesMissing += c }, () => { failed += 1 })
-              continue
-            }
 
-            if (decision.action === 'UPDATE' && decision.targetRecord) {
+            // NOOP carries no content edits, so it either skips or only widens the target's scope.
+            if ((decision.action === 'UPDATE' || decision.action === 'NOOP') && decision.targetRecord) {
               const target = decision.targetRecord
-              const baseUpdates = target.type === record.type ? buildUpdates(target, record, clock.now()) : {}
+              const widenTo = shouldWidenTargetToSharedScope(record, target, input.observedProjects)
+              // Deterministic field copies (project, context.cwd/intent, ...) only make sense within
+              // one scope; a cross-scope UPDATE applies just the LLM's merged text.
+              const baseUpdates = decision.action === 'UPDATE'
+                && target.type === record.type
+                && isSameScopeAndProject(target, record)
+                ? buildUpdates(target, record, clock.now())
+                : {}
               const substantiveUpdates = {
                 ...baseUpdates,
                 ...(decision.mergedUpdates ?? {})
               } as Partial<MemoryRecord>
-              if (Object.keys(substantiveUpdates).length === 0) {
+              const hasContentUpdates = Object.keys(substantiveUpdates).length > 0
+              if (!hasContentUpdates && !widenTo) {
                 skipped += 1
                 const outcome = buildRecordOutcome(record, 'skipped', {
                   storedRecordId: target.id,
@@ -448,14 +486,20 @@ export async function ingestExtractedRecords(
                 await applySupersedesWithOutcome(outcome, record, target.id, c => { supersedesMissing += c }, () => { failed += 1 })
                 continue
               }
-              const mergedUpdates = {
-                ...substantiveUpdates,
-                lastUsed: clock.now()
-              } as Partial<MemoryRecord>
-              const stored = await updateFn(target.id, mergedUpdates)
-              if (!stored) {
+              if (hasContentUpdates) {
+                const stored = await updateFn(target.id, {
+                  ...substantiveUpdates,
+                  lastUsed: clock.now()
+                } as Partial<MemoryRecord>)
+                if (!stored) {
+                  failed += 1
+                  recordOutcomes.push({ id: record.id, outcome: 'failed', storeError: 'record disappeared during update' })
+                  continue
+                }
+              }
+              if (widenTo && !(await widenScopeFn(target.id, widenTo))) {
                 failed += 1
-                recordOutcomes.push({ id: record.id, outcome: 'failed', storeError: 'record disappeared during update' })
+                recordOutcomes.push({ id: record.id, outcome: 'failed', storeError: 'record disappeared during scope widening' })
                 continue
               }
               updated += 1
@@ -562,11 +606,15 @@ export async function ingestExtractedRecords(
           continue
         }
 
-        if (!useWriteReconciliation && topMatch.similarity >= settings.extractionDedupThreshold) {
+        if (
+          !useWriteReconciliation
+          && topScopedMatch
+          && topScopedMatch.similarity >= settings.extractionDedupThreshold
+        ) {
           skipped += 1
           recordOutcomes.push(buildRecordOutcome(record, 'skipped', {
-            storedRecordId: topMatch.record.id,
-            dedupSimilarity: topMatch.similarity
+            storedRecordId: topScopedMatch.record.id,
+            dedupSimilarity: topScopedMatch.similarity
           }))
           continue
         }

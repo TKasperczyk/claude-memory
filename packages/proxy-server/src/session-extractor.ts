@@ -6,6 +6,7 @@ import {
   dedupeInjectedMemories,
   emptyTokenUsage,
   extractRecordsCore,
+  extractRepoProjectCandidates,
   hasTokenUsage,
   ingestExtractedRecords,
   isCatchAllDirectory,
@@ -52,7 +53,9 @@ import type { WireProvider } from './wire-types.js'
 export const DEFAULT_EXTRACTION_MAX_TOKENS = 128_000
 export const DEFAULT_EXTRACTION_CHUNK_MAX_CHARS = 480_000
 export const MAX_INCREMENTAL_OVERLAP_CHARS = 12_000
+export const MAX_EXTRACTION_ALLOWED_PROJECTS = 48
 const MAX_TOKEN_SPLIT_RETRIES = 2
+const MAX_TOOL_INPUT_STRING_DEPTH = 6
 
 export type FlushReason = ExtractionFlushReason
 
@@ -134,6 +137,46 @@ function trimOverlapStartIndexByChars(
     chosenStart = i
   }
   return chosenStart
+}
+
+function collectStringLeaves(value: unknown, out: string[], depth = 0): void {
+  if (typeof value === 'string') {
+    out.push(value)
+  } else if (depth < MAX_TOOL_INPUT_STRING_DEPTH && value && typeof value === 'object') {
+    for (const child of Object.values(value)) collectStringLeaves(child, out, depth + 1)
+  }
+}
+
+/**
+ * Repos referenced by workspace paths in tool-call INPUTS only. Tool results are excluded
+ * on purpose: listings such as `ls /mnt/Programming` would otherwise allowlist every repo.
+ */
+export function collectToolInputRepoProjects(events: readonly CoreTranscriptEvent[]): string[] {
+  const strings: string[] = []
+  for (const event of events) {
+    if (event.type === 'tool_call') collectStringLeaves(event.input, strings)
+  }
+  return extractRepoProjectCandidates(strings.join('\n'))
+}
+
+/** Projects a session window worked in: its open repo plus repos its tool calls touched. */
+export function collectObservedProjects(
+  sessionProject: string,
+  events: readonly CoreTranscriptEvent[]
+): string[] {
+  return [...new Set([sessionProject, ...collectToolInputRepoProjects(events)].filter(Boolean))]
+}
+
+/**
+ * Closed list of projects an extracted record may be explicitly attributed to: the projects the
+ * session worked in first, then other repos already known in the namespace.
+ */
+export function buildExtractionAllowedProjects(
+  observedProjects: readonly string[],
+  knownProjects: readonly string[]
+): string[] {
+  return [...new Set([...observedProjects, ...knownProjects].filter(Boolean))]
+    .slice(0, MAX_EXTRACTION_ALLOWED_PROJECTS)
 }
 
 /**
@@ -314,6 +357,9 @@ export async function extractSessionDelta(
           ? normalizePortableProject(session.project).project
           : ''
 
+  const knownRepoProjects = adapters.store.listActiveRepoProjects()
+  let observedProjects: string[] = []
+
   let extractResult!: Awaited<ReturnType<typeof extractRecordsCore>>
   let accumulatedExtractUsage = emptyTokenUsage()
   let ingestResult: Awaited<ReturnType<typeof ingestExtractedRecords>> | null = null
@@ -326,6 +372,7 @@ export async function extractSessionDelta(
     let tokenSplitRetries = 0
     for (;;) {
       const overlapEventCount = Math.max(0, lastExtractedIdx - startIdx)
+      observedProjects = collectObservedProjects(normalizedSessionProject, transcript.events)
       extractResult = await extractRecordsCore(
         transcript,
         {
@@ -337,7 +384,8 @@ export async function extractSessionDelta(
           rateUsefulness: includeInjectedMemories,
           isIncremental,
           overlapEventCount,
-          maxTranscriptChars: persisted.settings.maxTranscriptChars
+          maxTranscriptChars: persisted.settings.maxTranscriptChars,
+          allowedProjects: buildExtractionAllowedProjects(observedProjects, knownRepoProjects)
         },
         {
           llm,
@@ -432,6 +480,7 @@ export async function extractSessionDelta(
             records: augmented,
             sessionId,
             runId,
+            observedProjects,
             settings: {
               enableWriteReconciliation: persisted.settings.enableWriteReconciliation,
               writeReconciliationThreshold: persisted.settings.writeReconciliationThreshold,

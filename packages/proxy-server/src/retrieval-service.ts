@@ -1,5 +1,6 @@
 import {
   SERVER_CONTEXT_PREAMBLE,
+  extractRepoProjectCandidates,
   extractSignalsFromPrompt,
   formatPortableProjectLabel,
   isTrivialPrompt,
@@ -249,8 +250,9 @@ export async function runPromptRetrieval(
   const projectInput =
     params.project && params.project.trim().length > 0 ? params.project : params.cwd
   const normalized = normalizePortableProject(projectInput)
-  const project = normalized.scope === 'project' && normalized.project ? normalized.project : undefined
-  const onlySharedScopes = params.onlySharedScopes ?? (normalized.scope === 'environment')
+  let project = normalized.scope === 'project' && normalized.project ? normalized.project : undefined
+  let linkedWorkspaces: string[] = []
+  let onlySharedScopes = params.onlySharedScopes ?? (normalized.scope === 'environment')
 
   const telemetryStore = new SqliteRetrievalTelemetryStore({
     namespace,
@@ -425,6 +427,20 @@ export async function runPromptRetrieval(
     }
   }
 
+  // No project and shared-only scopes means a catch-all cwd (e.g. `~`), whether the caller
+  // derived `onlySharedScopes` itself (prepare-handler) or left it to the default. Scope to known
+  // repos the prompt explicitly names so their project memories are reachable.
+  if (!project && onlySharedScopes) {
+    const mentioned = extractRepoProjectCandidates(params.prompt, {
+      knownProjects: adapters.store.listActiveRepoProjects()
+    })
+    if (mentioned.length > 0) {
+      project = mentioned[0]
+      linkedWorkspaces = mentioned.slice(1)
+      onlySharedScopes = false
+    }
+  }
+
   const effectiveSettings = capSettingsForDeadline(
     persisted.settings,
     effectiveDeadlineMs,
@@ -445,7 +461,7 @@ export async function runPromptRetrieval(
         },
         project,
         ancestorProjects: [],
-        linkedWorkspaces: [],
+        linkedWorkspaces,
         onlySharedScopes,
         sessionId: params.sessionId,
         turns: params.turns,

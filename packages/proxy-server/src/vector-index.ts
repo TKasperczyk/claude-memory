@@ -42,6 +42,8 @@ export interface VectorSearchOptions {
   includeGlobal?: boolean
   includeEnvironment?: boolean
   onlySharedScopes?: boolean
+  /** Restricts hits to these scopes on top of the project/shared-scope filter. */
+  scopes?: RecordScope[]
   type?: RecordType
   types?: RecordType[]
   excludeType?: RecordType
@@ -582,6 +584,7 @@ export class VectorIndexCache {
       : null
     const hasMaxTimestamp = normalizedFilter.maxTimestamp !== undefined
     const maxTimestamp = normalizedFilter.maxTimestamp ?? 0
+    const scopeSet = options.scopes && options.scopes.length > 0 ? new Set(options.scopes) : null
 
     const qualified: ScoredVectorCandidate[] = []
     const belowThreshold: VectorSearchHit[] = []
@@ -601,6 +604,7 @@ export class VectorIndexCache {
       if (hasMaxTimestamp && buf.timestamps[slot] >= maxTimestamp) continue
 
       const scope = buf.scopes[slot]
+      if (scopeSet && !scopeSet.has(scope)) continue
       if (projectSet) {
         const matchesProject = projectSet.has(buf.projects[slot])
         const matchesShared = (includeGlobal && scope === 'global') || (includeEnv && scope === 'environment')

@@ -11,6 +11,7 @@ import {
   buildEmbeddingInput,
   buildExactText,
   buildSearchText,
+  CROSS_SCOPE_RECONCILE_THRESHOLD,
   computeSmoothedUtility,
   finalizeMemoryStats,
   fuseHybridSearchCandidates,
@@ -76,6 +77,13 @@ const UNCHECKED_FIELD_COLUMNS = {
   lastCrossTypeConsolidationCheck: 'last_cross_type_consolidation_check',
   lastConflictCheck: 'last_conflict_check'
 } as const
+
+const CONTENT_DEPENDENT_CHECK_FIELDS = [
+  'lastConsolidationCheck',
+  'lastCrossTypeConsolidationCheck',
+  'lastConflictCheck',
+  'lastCurrentnessCheck'
+] as const satisfies ReadonlyArray<keyof MemoryRecord>
 
 const BASE_SELECT_COLUMNS = [
   'id',
@@ -619,6 +627,19 @@ export function listDistinctMemoryProjects(db: Database): string[] {
     .map(r => r.project)
 }
 
+/** Distinct `repo:*` projects that still have at least one active memory. */
+export function listActiveRepoMemoryProjects(db: Database): string[] {
+  return db
+    .query<{ project: string }, []>(
+      `SELECT DISTINCT project
+       FROM memories
+       WHERE deprecated = 0 AND project >= 'repo:' AND project < 'repo;'
+       ORDER BY project ASC`
+    )
+    .all()
+    .map(r => r.project)
+}
+
 export function computeMemoryStats(db: Database): ExtendedMemoryStats {
   const totals = db
     .query<{
@@ -1011,8 +1032,13 @@ export class SqliteMemoryStore implements MemoryStore {
 
         const shouldReembedFresh = needsEmbeddingRefresh(fresh, merged)
         const now = this.clock.now()
-        if ((initialShouldReembed || shouldReembedFresh) && updates.timestamp === undefined) {
-          merged.timestamp = now
+        if (initialShouldReembed || shouldReembedFresh) {
+          if (updates.timestamp === undefined) merged.timestamp = now
+          // New content invalidates earlier pairwise maintenance verdicts, so the record
+          // must re-enter consolidation/conflict/currentness scans as unchecked.
+          for (const field of CONTENT_DEPENDENT_CHECK_FIELDS) {
+            if (updates[field] === undefined) merged[field] = 0
+          }
         }
 
         const normalized = normalizeRecord(merged, now)
@@ -1735,6 +1761,7 @@ export class SqliteMemoryStore implements MemoryStore {
       includeGlobal?: boolean
       includeEnvironment?: boolean
       onlySharedScopes?: boolean
+      scopes?: RecordScope[]
       type?: RecordType
       types?: RecordType[]
       excludeType?: RecordType
@@ -1762,6 +1789,7 @@ export class SqliteMemoryStore implements MemoryStore {
       includeGlobal: options.includeGlobal,
       includeEnvironment: options.includeEnvironment,
       onlySharedScopes: options.onlySharedScopes,
+      scopes: options.scopes,
       type: options.type,
       types: options.types,
       excludeType: options.excludeType,
@@ -1777,6 +1805,13 @@ export class SqliteMemoryStore implements MemoryStore {
 
   async vectorSearchSimilar(
     query: VectorSimilarQuery
+  ): Promise<Array<{ record: MemoryRecord; similarity: number }>> {
+    return this.searchSimilarRecords(query)
+  }
+
+  private async searchSimilarRecords(
+    query: VectorSimilarQuery,
+    scopes?: RecordScope[]
   ): Promise<Array<{ record: MemoryRecord; similarity: number }>> {
     const limit = clampSafeNonNegativeInt(query.limit, 0)
     if (limit === 0) return []
@@ -1795,6 +1830,7 @@ export class SqliteMemoryStore implements MemoryStore {
       includeGlobal,
       includeEnvironment,
       onlySharedScopes,
+      scopes,
       type: query.crossType ? undefined : query.type,
       excludeType: query.excludeType,
       excludeId: query.excludeId,
@@ -1823,6 +1859,7 @@ export class SqliteMemoryStore implements MemoryStore {
       excludeId?: string
       crossType?: boolean
       includeSharedScopes?: boolean
+      crossScopeThreshold?: number
     }
   ): Promise<Array<{ record: MemoryRecord; similarity: number }>> {
     let embedding: EmbeddingVector | undefined = record.embedding
@@ -1835,18 +1872,36 @@ export class SqliteMemoryStore implements MemoryStore {
     }
 
     const project = resolveProject(record)
-    return this.vectorSearchSimilar({
+    const includeSharedScopes = options?.includeSharedScopes === true
+    const query: VectorSimilarQuery = {
       embedding,
       limit,
       similarityThreshold: threshold,
       project,
       type: options?.crossType ? undefined : record.type,
       excludeId: options?.excludeId ?? record.id,
-      includeGlobal: options?.includeSharedScopes === true,
-      includeSharedScopes: options?.includeSharedScopes === true,
+      includeGlobal: includeSharedScopes,
+      includeSharedScopes,
       crossType: options?.crossType,
       excludeDeprecated: true
-    })
+    }
+    const sameScope = await this.searchSimilarRecords(query)
+    // Only a project-less (environment/global) record looks across project scopes, and at a
+    // stricter floor; one repo's record never pulls in another repo's neighbors.
+    if (!includeSharedScopes || project) return sameScope
+
+    const crossScope = await this.searchSimilarRecords(
+      {
+        ...query,
+        similarityThreshold: Math.max(threshold, options?.crossScopeThreshold ?? CROSS_SCOPE_RECONCILE_THRESHOLD),
+        includeGlobal: false,
+        includeSharedScopes: false
+      },
+      ['project']
+    )
+    return [...sameScope, ...crossScope]
+      .sort((a, b) => b.similarity - a.similarity)
+      .slice(0, limit)
   }
 
   hybridSearch(params: HybridSearchParamsWithDiagnostic): Promise<DiagnosticSearchResults>
@@ -2014,6 +2069,10 @@ export class SqliteMemoryStore implements MemoryStore {
 
   listDistinctProjects(): string[] {
     return listDistinctMemoryProjects(this.getDb())
+  }
+
+  listActiveRepoProjects(): string[] {
+    return listActiveRepoMemoryProjects(this.getDb())
   }
 
   listRecordsPage(options: ListRecordsPageOptions = {}): ListRecordsPageResult {

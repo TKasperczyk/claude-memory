@@ -546,7 +546,7 @@ export const MAINTENANCE_FIELDS: SettingsFieldDefinition<keyof MaintenanceSettin
     label: 'Max cluster size',
     description: 'Max records allowed in a single cluster.',
     step: 1,
-    min: 1,
+    min: 2,
     kind: 'int',
     default: 8,
     group: MAINTENANCE_GROUPS_META.consolidation

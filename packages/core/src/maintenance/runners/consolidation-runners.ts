@@ -503,6 +503,8 @@ async function runConsolidationInternal(
       const cluster = clusters[i]
       const clusterRecords = cluster.members.map(member => member.record)
       const buildDeprecatedRecords = buildDeprecatedRecordsById(clusterRecords)
+      // Keepers with freshly synthesized text stay unchecked so the next run re-scans them.
+      const synthesizedKeeperIds = new Set<string>()
       let checkedAt: number | null = null
       const types = [...new Set(clusterRecords.map(r => r.type))].join(', ')
       log.info(`Processing ${isCrossType ? 'cross-type ' : ''}cluster ${i + 1}/${clusters.length} (${clusterRecords.length} records, types: ${types})`)
@@ -585,7 +587,10 @@ async function runConsolidationInternal(
             let synthesized = false
             if (synth && Object.keys(synth).length > 0) {
               synthesized = await applySynthesized(result.keptId, synth, clusterRecords)
-              if (synthesized) log.info(`  -> Synthesized ${Object.keys(synth).length} fields into keeper`)
+              if (synthesized) {
+                synthesizedKeeperIds.add(result.keptId)
+                log.info(`  -> Synthesized ${Object.keys(synth).length} fields into keeper`)
+              }
             }
 
             actions.push(buildAction({
@@ -615,10 +620,11 @@ async function runConsolidationInternal(
         log.warn(`  -> Error processing cluster: ${toErrorMessage(error)}`)
       } finally {
         if (!dryRun && checkedAt) {
-          const failed = await markChecked(clusterRecords, checkedAt)
+          const toMark = clusterRecords.filter(r => !synthesizedKeeperIds.has(r.id))
+          const failed = await markChecked(toMark, checkedAt)
           if (failed > 0) {
             counters.errors += failed
-            log.warn(`  -> Failed to mark ${failed}/${clusterRecords.length} records as ${reasonPrefix}-checked`)
+            log.warn(`  -> Failed to mark ${failed}/${toMark.length} records as ${reasonPrefix}-checked`)
           }
         }
       }

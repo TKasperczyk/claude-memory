@@ -14,17 +14,22 @@ import type { MemoryRecord, TokenUsage } from './types.js'
 const TOOL_NAME = 'emit_reconciliation_decision'
 const RECONCILE_MAX_TOKENS = 600
 const DEFAULT_TIMEOUT_MS = 15_000
+/** Stricter similarity floor for project-scoped neighbors of an incoming record without a project. */
+export const CROSS_SCOPE_RECONCILE_THRESHOLD = 0.80
+const CATCH_ALL_OBSERVATION_SITE = 'catch-all'
 
 export const RECONCILE_SYSTEM_PROMPT = `You reconcile a newly extracted memory record against existing similar memories in a technical knowledge base.
 
 You will receive:
-- INCOMING: a newly extracted memory candidate.
-- NEIGHBORS: existing active records in the same project/environment/global scope that are semantically similar (cosine >= 0.70), numbered [0]..[N-1] with their IDs.
+- INCOMING: a newly extracted memory candidate. Its observedIn field lists the projects the session worked in ("${CATCH_ALL_OBSERVATION_SITE}" when none).
+- NEIGHBORS: existing active records that are semantically similar, numbered [0]..[N-1] with their IDs. Neighbors may come from project, environment, or global scope: same-scope neighbors at cosine >= 0.70, and, for an INCOMING without a project, project-scoped neighbors from any project at cosine >= ${CROSS_SCOPE_RECONCILE_THRESHOLD.toFixed(2)}.
+
+Judge sameness and contradiction only. Scope changes (e.g. widening a repo-specific record that turns out to hold across projects) are handled by the system after your decision, so never choose an action just to change a record's scope.
 
 Choose EXACTLY ONE action:
 1. NOOP: An existing neighbor ALREADY captures the same technical fact/command/fix/warning accurately and completely. Do not insert a duplicate. Set targetIndex to that neighbor.
 2. UPDATE: An existing neighbor covers the SAME topic/fact/command/error, and INCOMING adds useful refinements, concrete details, or clearer resolution without contradicting it. Set targetIndex to that neighbor and provide concise merged text fields (only fields valid for the neighbor's type) if needed.
-3. SUPERSEDE: INCOMING replaces or contradicts an outdated/incorrect/obsolete neighbor (e.g. architecture changed, setting default changed, new command replaced old one). Set targetIndex to the obsolete neighbor so it will be deprecated and replaced by INCOMING.
+3. SUPERSEDE: INCOMING contradicts a neighbor or makes it obsolete (e.g. architecture changed, setting default changed, new command replaced old one). Set targetIndex to the obsolete neighbor so it will be deprecated and replaced by INCOMING. Never use SUPERSEDE merely because INCOMING has a different scope or project than the neighbor.
 4. ADD: INCOMING is genuinely distinct knowledge (different root cause, different subsystem, different command/constraint) that should coexist alongside all neighbors.
 
 Rules:
@@ -32,6 +37,7 @@ Rules:
 - Neighbors may have a different record type (e.g. discovery vs warning, error, or procedure). If INCOMING restates the same root cause, constraint, or fix already covered by a neighbor of ANY type with no durable new evidence, prefer NOOP (or UPDATE the existing neighbor with any missing concrete detail) rather than ADD.
 - Prefer SUPERSEDE over ADD whenever keeping both records would confuse future sessions with conflicting facts - especially when INCOMING brings stronger verified evidence (or a later finding from the same session, marked sameSession: true) that refutes or corrects an earlier inferred hypothesis neighbor.
 - Respect scope boundaries: a repo-specific exception should not supersede a cross-project environment or global fact that remains valid elsewhere.
+- When INCOMING states the same fact as a neighbor from a different scope, choose NOOP (or UPDATE for genuinely new detail); the system decides whether the neighbor's scope should widen.
 - Prefer UPDATE when enriching an existing record (keep neighbor's identity and usage history).
 - Output ONLY via the tool "${TOOL_NAME}" exactly once.`
 
@@ -86,13 +92,14 @@ export function buildReconcileTool(maxNeighborIndex: number): CoreToolDefinition
 
 export function describeRecordForReconcile(
   record: MemoryRecord,
-  options?: { incomingSessionId?: string }
+  options?: { incomingSessionId?: string; observedIn?: string }
 ): string {
   const snippet = formatRecordSnippet(record) ?? ''
   const fields: Record<string, unknown> = {
     type: record.type,
     scope: record.scope ?? 'project',
     ...(record.project ? { project: record.project } : {}),
+    ...(options?.observedIn ? { observedIn: options.observedIn } : {}),
     ...(record.volatility ? { volatility: record.volatility } : {}),
     ...(record.ttlDays ? { ttlDays: record.ttlDays } : {}),
     ...(options?.incomingSessionId && record.sourceSessionId === options.incomingSessionId
@@ -200,6 +207,8 @@ export interface ReconcileIncomingRecordDeps {
   sessionId?: string
   runId?: string
   timeoutMs?: number
+  /** Projects the session INCOMING came from worked in; empty for a catch-all session. */
+  observedProjects?: string[]
 }
 
 export async function reconcileIncomingRecordCore(
@@ -226,7 +235,10 @@ export async function reconcileIncomingRecordCore(
         `[${idx}] (sim=${n.similarity.toFixed(3)}, id=${n.record.id.slice(0, 8)}, used=${n.record.usageCount ?? 0}) ${describeRecordForReconcile(n.record, { incomingSessionId })}`
       ).join('\n')
 
-      const userPrompt = `INCOMING:\n${describeRecordForReconcile(incoming)}\n\nNEIGHBORS:\n${neighborBlock}`
+      const incomingBlock = describeRecordForReconcile(incoming, {
+        observedIn: deps.observedProjects?.join(', ') || CATCH_ALL_OBSERVATION_SITE
+      })
+      const userPrompt = `INCOMING:\n${incomingBlock}\n\nNEIGHBORS:\n${neighborBlock}`
       const { toolInput, usage: tokenUsage } = await completeWithTool({
         llm: deps.llm,
         model,

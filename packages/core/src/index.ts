@@ -413,12 +413,16 @@ export {
 } from './records.js'
 
 export {
+  MAX_REPO_PROJECT_CANDIDATES,
   extractGitRemoteSlug,
+  extractRepoProjectCandidates,
   formatPortableProjectLabel,
   isCatchAllDirectory,
   isEphemeralWorktreePath,
   normalizePortableProject,
-  type PortableProject
+  resolveRepoProjectFromPath,
+  type PortableProject,
+  type RepoProjectCandidateOptions
 } from './project-id.js'
 
 export {
@@ -555,6 +559,9 @@ export {
 } from './extract.js'
 
 export {
+  CROSS_SCOPE_RECONCILE_THRESHOLD,
+  RECONCILE_SYSTEM_PROMPT,
+  describeRecordForReconcile,
   reconcileIncomingRecordCore,
   sanitizeMergedUpdates,
   selectReconcileTarget,

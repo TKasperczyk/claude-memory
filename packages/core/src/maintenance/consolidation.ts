@@ -7,7 +7,8 @@ import {
   type LlmTransport,
   type MemoryDeprecationStore,
   type MemoryStore,
-  type TokenUsageRecorder
+  type TokenUsageRecorder,
+  type VectorSimilarQuery
 } from '../ports.js'
 import { buildRecordSnippet } from '../shared.js'
 import type { MaintenanceSettings, MemoryRecord, RecordType } from '../types.js'
@@ -64,12 +65,12 @@ export const CROSS_TYPE_PRIORITY: Record<RecordType, number> = {
 
 export class UnionFind {
   private parent = new Map<string, string>()
-  private rank = new Map<string, number>()
+  private componentSize = new Map<string, number>()
 
   find(x: string): string {
     if (!this.parent.has(x)) {
       this.parent.set(x, x)
-      this.rank.set(x, 0)
+      this.componentSize.set(x, 1)
     }
     let root = x
     while (this.parent.get(root) !== root) root = this.parent.get(root)!
@@ -82,20 +83,26 @@ export class UnionFind {
     return root
   }
 
-  union(a: string, b: string): void {
+  size(x: string): number {
+    return this.componentSize.get(this.find(x)) ?? 1
+  }
+
+  /**
+   * Merges the components of `a` and `b` unless the merged component would exceed
+   * `maxSize`. Returns true when both end up in the same component.
+   */
+  union(a: string, b: string, maxSize: number = Number.POSITIVE_INFINITY): boolean {
     const rootA = this.find(a)
     const rootB = this.find(b)
-    if (rootA === rootB) return
-    const rankA = this.rank.get(rootA) ?? 0
-    const rankB = this.rank.get(rootB) ?? 0
-    if (rankA < rankB) {
-      this.parent.set(rootA, rootB)
-    } else if (rankA > rankB) {
-      this.parent.set(rootB, rootA)
-    } else {
-      this.parent.set(rootB, rootA)
-      this.rank.set(rootA, rankA + 1)
-    }
+    if (rootA === rootB) return true
+    const sizeA = this.componentSize.get(rootA) ?? 1
+    const sizeB = this.componentSize.get(rootB) ?? 1
+    if (sizeA + sizeB > maxSize) return false
+    const [larger, smaller] = sizeA >= sizeB ? [rootA, rootB] : [rootB, rootA]
+    this.parent.set(smaller, larger)
+    this.componentSize.set(larger, sizeA + sizeB)
+    this.componentSize.delete(smaller)
+    return true
   }
 
   components(): Map<string, string[]> {
@@ -109,235 +116,203 @@ export class UnionFind {
   }
 }
 
-export function buildClustersFromComponents(
-  uf: UnionFind,
-  recordById: Map<string, MemoryRecord>,
-  bestSimilarity: Map<string, number>,
-  maxClusterSize: number,
-  requireMultipleTypes: boolean
-): ConsolidationCluster[] {
-  const clusters: ConsolidationCluster[] = []
+export interface ConsolidationEdge {
+  /** Lexicographically smaller record ID. */
+  a: string
+  b: string
+  similarity: number
+}
 
+/** Similarity descending, then IDs ascending, so cluster membership (and verdict cache keys) stay stable. */
+export function compareConsolidationEdges(x: ConsolidationEdge, y: ConsolidationEdge): number {
+  if (x.similarity !== y.similarity) return y.similarity - x.similarity
+  if (x.a !== y.a) return x.a < y.a ? -1 : 1
+  if (x.b !== y.b) return x.b < y.b ? -1 : 1
+  return 0
+}
+
+/**
+ * Greedy bounded partitioning: walks edges strongest-first and joins two components only
+ * while the result stays within `maxClusterSize`. Members carry their strongest edge
+ * similarity inside their final cluster.
+ */
+export function partitionConsolidationEdges(
+  edges: ConsolidationEdge[],
+  recordById: Map<string, MemoryRecord>,
+  maxClusterSize: number
+): ConsolidationCluster[] {
+  const sorted = [...edges].sort(compareConsolidationEdges)
+  const uf = new UnionFind()
+  for (const edge of sorted) uf.union(edge.a, edge.b, maxClusterSize)
+
+  const bestSimilarity = new Map<string, number>()
+  for (const edge of sorted) {
+    if (uf.find(edge.a) !== uf.find(edge.b)) continue
+    for (const id of [edge.a, edge.b]) {
+      bestSimilarity.set(id, Math.max(bestSimilarity.get(id) ?? 0, edge.similarity))
+    }
+  }
+
+  const clusters: ConsolidationCluster[] = []
   for (const memberIds of uf.components().values()) {
     if (memberIds.length < 2) continue
-
-    const allMembers = memberIds
+    const members: ConsolidationClusterMember[] = memberIds
       .map(id => ({ record: recordById.get(id)!, similarity: bestSimilarity.get(id) ?? 0 }))
-      .filter(m => m.record)
+      .filter(member => member.record)
+      .sort((x, y) => {
+        if (x.similarity !== y.similarity) return y.similarity - x.similarity
+        return x.record.id < y.record.id ? -1 : 1
+      })
+    if (members.length < 2) continue
 
-    if (allMembers.length < 2) continue
-
-    if (requireMultipleTypes) {
-      const types = new Set(allMembers.map(m => m.record.type))
-      if (types.size < 2) continue
-    }
-
-    const sorted = allMembers.sort((a, b) => {
-      const simDiff = b.similarity - a.similarity
-      if (simDiff !== 0) return simDiff
-      return a.record.id < b.record.id ? -1 : 1
-    })
-
-    let capped: typeof sorted
-    if (requireMultipleTypes && sorted.length > maxClusterSize) {
-      capped = sorted.slice(0, maxClusterSize)
-      const initialTypes = new Set(capped.map(m => m.record.type))
-      if (initialTypes.size < 2 && capped.length > 0) {
-        const replacement = sorted
-          .slice(maxClusterSize)
-          .find(m => !initialTypes.has(m.record.type))
-        if (replacement) capped[capped.length - 1] = replacement
-      }
-    } else {
-      capped = sorted.slice(0, maxClusterSize)
-    }
-    if (capped.length < 2) continue
-
-    if (requireMultipleTypes) {
-      const typesIncluded = new Set(capped.map(m => m.record.type))
-      if (typesIncluded.size < 2) continue
-    }
-
-    const members: ConsolidationClusterMember[] = capped.map(m => ({
-      record: m.record,
-      similarity: m.similarity
-    }))
-
-    const cluster = capped.map(m => m.record) as ConsolidationCluster
-    cluster.seedId = capped[0].record.id
+    const cluster = members.map(member => member.record) as ConsolidationCluster
+    cluster.seedId = members[0].record.id
     cluster.members = members
     clusters.push(cluster)
   }
 
+  return clusters.sort((x, y) => {
+    const simDiff = y.members[0].similarity - x.members[0].similarity
+    if (simDiff !== 0) return simDiff
+    return x.seedId < y.seedId ? -1 : 1
+  })
+}
+
+type ConsolidationCheckField = 'lastConsolidationCheck' | 'lastCrossTypeConsolidationCheck'
+
+interface ConsolidationClusterSearchOptions {
+  embedder: Pick<EmbeddingClient, 'dimensions'>
+  similarityThreshold?: number
+  clock?: Clock
+  /**
+   * Receives scanned seeds that are not an endpoint of any qualifying edge (found from
+   * either side). Seeds with neighbors that were left out of every capped cluster are NOT
+   * reported, so they stay unchecked and get another chance on the next run.
+   */
+  onScannedSingletons?: (singletons: MemoryRecord[]) => void
+}
+
+async function findConsolidationClusters(
+  store: Pick<MemoryStore, 'query' | 'vectorSearchSimilar'>,
+  maintenance: MaintenanceSettings,
+  options: ConsolidationClusterSearchOptions,
+  mode: {
+    checkField: ConsolidationCheckField
+    defaultThreshold: number
+    buildQuery: (seed: MemoryRecord, threshold: number) => VectorSimilarQuery
+    acceptMatch: (seed: MemoryRecord, match: MemoryRecord) => boolean
+  }
+): Promise<ConsolidationCluster[]> {
+  const clock = options.clock ?? systemClock
+  const embeddingDim = options.embedder.dimensions
+  const resolvedThreshold = typeof options.similarityThreshold === 'number'
+    ? options.similarityThreshold
+    : mode.defaultThreshold
+  const recheckCutoffValue = Math.trunc(
+    clock.now() - maintenance.consolidationRecheckDays * 24 * 60 * 60 * 1000
+  )
+
+  const recordById = new Map<string, MemoryRecord>()
+  const edgeByKey = new Map<string, ConsolidationEdge>()
+  const scannedSeeds: MemoryRecord[] = []
+  // Both endpoints count: top-k neighbor lists are not symmetric, so a seed can be another
+  // seed's qualifying neighbor even when its own search came back empty.
+  const idsWithQualifyingEdge = new Set<string>()
+  let offset = 0
+
+  while (true) {
+    const batch = await store.query({
+      filter: {
+        excludeDeprecated: true,
+        uncheckedField: mode.checkField,
+        uncheckedBefore: recheckCutoffValue
+      },
+      limit: QUERY_PAGE_SIZE,
+      offset,
+      includeEmbeddings: true
+    })
+
+    if (batch.length === 0) break
+
+    for (const record of batch) {
+      const lastCheck = record[mode.checkField] ?? 0
+      if (lastCheck !== 0 && lastCheck >= recheckCutoffValue) continue
+      if (!isValidEmbedding(record.embedding, embeddingDim)) continue
+
+      scannedSeeds.push(record)
+      recordById.set(record.id, record)
+
+      const matches = await store.vectorSearchSimilar(mode.buildQuery(record, resolvedThreshold))
+      for (const match of matches) {
+        if (match.record.deprecated || match.record.id === record.id) continue
+        if (match.similarity < resolvedThreshold) continue
+        if (!mode.acceptMatch(record, match.record)) continue
+
+        idsWithQualifyingEdge.add(record.id)
+        idsWithQualifyingEdge.add(match.record.id)
+        recordById.set(match.record.id, match.record)
+        const [a, b] = record.id < match.record.id ? [record.id, match.record.id] : [match.record.id, record.id]
+        const key = `${a}\u0000${b}`
+        const existing = edgeByKey.get(key)
+        if (!existing || match.similarity > existing.similarity) {
+          edgeByKey.set(key, { a, b, similarity: match.similarity })
+        }
+      }
+    }
+
+    if (batch.length < QUERY_PAGE_SIZE) break
+    offset += batch.length
+  }
+
+  const clusters = partitionConsolidationEdges(
+    [...edgeByKey.values()],
+    recordById,
+    maintenance.consolidationMaxClusterSize
+  )
+  options.onScannedSingletons?.(scannedSeeds.filter(seed => !idsWithQualifyingEdge.has(seed.id)))
   return clusters
 }
 
 export async function findSimilarClustersCore(
   store: Pick<MemoryStore, 'query' | 'vectorSearchSimilar'>,
   maintenance: MaintenanceSettings,
-  options: {
-    embedder: Pick<EmbeddingClient, 'dimensions'>
-    similarityThreshold?: number
-    clock?: Clock
-    onScannedSingletons?: (singletons: MemoryRecord[]) => void
-  }
+  options: ConsolidationClusterSearchOptions
 ): Promise<ConsolidationCluster[]> {
-  const clock = options.clock ?? systemClock
-  const embeddingDim = options.embedder.dimensions
-  const resolvedThreshold = typeof options.similarityThreshold === 'number'
-    ? options.similarityThreshold
-    : maintenance.consolidationThreshold
-  const recheckCutoffValue = Math.trunc(
-    clock.now() - maintenance.consolidationRecheckDays * 24 * 60 * 60 * 1000
-  )
-
-  const uf = new UnionFind()
-  const recordById = new Map<string, MemoryRecord>()
-  const bestSimilarity = new Map<string, number>()
-  const scannedSeeds: MemoryRecord[] = []
-  let offset = 0
-
-  while (true) {
-    const batch = await store.query({
-      filter: {
-        excludeDeprecated: true,
-        uncheckedField: 'lastConsolidationCheck',
-        uncheckedBefore: recheckCutoffValue
-      },
-      limit: QUERY_PAGE_SIZE,
-      offset,
-      includeEmbeddings: true
-    })
-
-    if (batch.length === 0) break
-
-    for (const record of batch) {
-      if (wasRecentlyConsolidationChecked(record, recheckCutoffValue)) continue
-      if (!isValidEmbedding(record.embedding, embeddingDim)) continue
-
-      scannedSeeds.push(record)
-      recordById.set(record.id, record)
-      bestSimilarity.set(record.id, Math.max(bestSimilarity.get(record.id) ?? 0, 1))
-
-      const matches = await store.vectorSearchSimilar({
-        embedding: record.embedding,
-        type: record.type,
-        excludeId: record.id,
-        excludeDeprecated: true,
-        limit: maintenance.consolidationSearchLimit,
-        similarityThreshold: resolvedThreshold
-      })
-
-      for (const match of matches) {
-        if (match.record.deprecated) continue
-        recordById.set(match.record.id, match.record)
-        bestSimilarity.set(match.record.id, Math.max(
-          bestSimilarity.get(match.record.id) ?? 0,
-          match.similarity
-        ))
-        uf.union(record.id, match.record.id)
-      }
-    }
-
-    if (batch.length < QUERY_PAGE_SIZE) break
-    offset += batch.length
-  }
-
-  const clusters = buildClustersFromComponents(
-    uf, recordById, bestSimilarity,
-    maintenance.consolidationMaxClusterSize, false
-  )
-  if (options.onScannedSingletons) {
-    const clusteredIds = new Set(clusters.flatMap(cluster => cluster.members.map(member => member.record.id)))
-    const singletons = scannedSeeds.filter(seed => !clusteredIds.has(seed.id))
-    options.onScannedSingletons(singletons)
-  }
-  return clusters
+  return findConsolidationClusters(store, maintenance, options, {
+    checkField: 'lastConsolidationCheck',
+    defaultThreshold: maintenance.consolidationThreshold,
+    buildQuery: (seed, threshold) => ({
+      embedding: seed.embedding!,
+      type: seed.type,
+      excludeId: seed.id,
+      excludeDeprecated: true,
+      limit: maintenance.consolidationSearchLimit,
+      similarityThreshold: threshold
+    }),
+    acceptMatch: () => true
+  })
 }
 
 export async function findCrossTypeClustersCore(
   store: Pick<MemoryStore, 'query' | 'vectorSearchSimilar'>,
   maintenance: MaintenanceSettings,
-  options: {
-    embedder: Pick<EmbeddingClient, 'dimensions'>
-    similarityThreshold?: number
-    clock?: Clock
-    onScannedSingletons?: (singletons: MemoryRecord[]) => void
-  }
+  options: ConsolidationClusterSearchOptions
 ): Promise<ConsolidationCluster[]> {
-  const clock = options.clock ?? systemClock
-  const embeddingDim = options.embedder.dimensions
-  const resolvedThreshold = typeof options.similarityThreshold === 'number'
-    ? options.similarityThreshold
-    : maintenance.crossTypeConsolidationThreshold
-  const recheckCutoffValue = Math.trunc(
-    clock.now() - maintenance.consolidationRecheckDays * 24 * 60 * 60 * 1000
-  )
-
-  const uf = new UnionFind()
-  const recordById = new Map<string, MemoryRecord>()
-  const bestSimilarity = new Map<string, number>()
-  const scannedSeeds: MemoryRecord[] = []
-  let offset = 0
-
-  while (true) {
-    const batch = await store.query({
-      filter: {
-        excludeDeprecated: true,
-        uncheckedField: 'lastCrossTypeConsolidationCheck',
-        uncheckedBefore: recheckCutoffValue
-      },
-      limit: QUERY_PAGE_SIZE,
-      offset,
-      includeEmbeddings: true
-    })
-
-    if (batch.length === 0) break
-
-    for (const record of batch) {
-      if (wasRecentlyCrossTypeConsolidationChecked(record, recheckCutoffValue)) continue
-      if (!isValidEmbedding(record.embedding, embeddingDim)) continue
-
-      scannedSeeds.push(record)
-      recordById.set(record.id, record)
-      bestSimilarity.set(record.id, Math.max(bestSimilarity.get(record.id) ?? 0, 1))
-
-      const matches = await store.vectorSearchSimilar({
-        embedding: record.embedding,
-        excludeId: record.id,
-        excludeType: record.type,
-        excludeDeprecated: true,
-        crossType: true,
-        limit: maintenance.consolidationSearchLimit,
-        similarityThreshold: resolvedThreshold
-      })
-
-      for (const match of matches) {
-        if (match.record.deprecated) continue
-        if (match.record.type === record.type) continue
-        recordById.set(match.record.id, match.record)
-        bestSimilarity.set(match.record.id, Math.max(
-          bestSimilarity.get(match.record.id) ?? 0,
-          match.similarity
-        ))
-        uf.union(record.id, match.record.id)
-      }
-    }
-
-    if (batch.length < QUERY_PAGE_SIZE) break
-    offset += batch.length
-  }
-
-  const clusters = buildClustersFromComponents(
-    uf, recordById, bestSimilarity,
-    maintenance.consolidationMaxClusterSize, true
-  )
-  if (options.onScannedSingletons) {
-    const clusteredIds = new Set(clusters.flatMap(cluster => cluster.members.map(member => member.record.id)))
-    const singletons = scannedSeeds.filter(seed => !clusteredIds.has(seed.id))
-    options.onScannedSingletons(singletons)
-  }
-  return clusters
+  return findConsolidationClusters(store, maintenance, options, {
+    checkField: 'lastCrossTypeConsolidationCheck',
+    defaultThreshold: maintenance.crossTypeConsolidationThreshold,
+    buildQuery: (seed, threshold) => ({
+      embedding: seed.embedding!,
+      excludeId: seed.id,
+      excludeType: seed.type,
+      excludeDeprecated: true,
+      crossType: true,
+      limit: maintenance.consolidationSearchLimit,
+      similarityThreshold: threshold
+    }),
+    // Every accepted edge spans two types, so any component of size >= 2 is multi-type.
+    acceptMatch: (seed, match) => match.type !== seed.type
+  })
 }
 
 export async function consolidateClusterCore(
@@ -602,14 +577,4 @@ export async function llmVerifyConsolidationCore(
   }
 
   return parsed
-}
-
-function wasRecentlyConsolidationChecked(record: MemoryRecord, cutoff: number): boolean {
-  const lastCheck = record.lastConsolidationCheck ?? 0
-  return lastCheck !== 0 && lastCheck >= cutoff
-}
-
-function wasRecentlyCrossTypeConsolidationChecked(record: MemoryRecord, cutoff: number): boolean {
-  const lastCheck = record.lastCrossTypeConsolidationCheck ?? 0
-  return lastCheck !== 0 && lastCheck >= cutoff
 }

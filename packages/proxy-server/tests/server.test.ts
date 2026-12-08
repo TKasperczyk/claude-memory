@@ -3528,7 +3528,9 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
     })
 
     // 1a. Anthropic Turn 1 WITHOUT a verified DB slug mapping stays on shared scope even if
-    //     messages[0] contains a CLAUDE.md reminder claiming /mnt/Programming/varde.
+    //     messages[0] contains a CLAUDE.md reminder claiming /mnt/Programming/varde. The user's
+    //     own text avoids naming the repo: naming a known repo is an explicit catch-all scope
+    //     request, while the harness reminder must not establish scope on its own.
     const ccHeaders = { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.336' }
     const ccSystem = [
       {
@@ -3549,13 +3551,23 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
         }
       ]
     }
+    const ccUnseenUserMessage = {
+      ...ccTurn1UserMessage,
+      content: [
+        ccTurn1UserMessage.content[0],
+        {
+          type: 'text',
+          text: '[Varde standing directives]\n> Always keep summaries concise.\n[/Varde standing directives]\n\nFix systemd socket permissions for the daemon'
+        }
+      ]
+    }
     const ccTurn1Body = JSON.stringify({
       model: 'claude-opus-5-5',
       stream: true,
       tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
       system: ccSystem,
       metadata: { user_id: JSON.stringify({ session_id: 'sess-wrapper-unseen' }) },
-      messages: [ccTurn1UserMessage]
+      messages: [ccUnseenUserMessage]
     })
     const ccUnseen = await postRawPrepare(baseUrl, {
       namespace: 'ns_wrapper_replay',

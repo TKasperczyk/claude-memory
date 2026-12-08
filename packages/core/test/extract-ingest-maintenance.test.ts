@@ -424,44 +424,49 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     expect(extracted.usefulnessRated).toBe(true)
 
     // Catch-all session context downgrades to environment with empty project, and global scope clears project
-    const catchAllCoerced = coerceExtractionResult(
+    const catchAllInput = [
       {
-        records: [
-          {
-            type: 'discovery',
-            what: 'Catch-all session fact',
-            where: 'host',
-            evidence: 'observed',
-            confidence: 'verified',
-            scope: 'project',
-            project: '/llm-invented-repo',
-            sourceExcerpt: 'observed'
-          },
-          {
-            type: 'warning',
-            avoid: 'old flag',
-            useInstead: 'new flag',
-            reason: 'breaks on v2',
-            severity: 'warning',
-            scope: 'global',
-            project: '/llm-invented-repo',
-            sourceExcerpt: 'breaks on v2'
-          }
-        ]
+        type: 'discovery',
+        what: 'Catch-all session fact',
+        where: 'host',
+        evidence: 'observed',
+        confidence: 'verified',
+        sourceExcerpt: 'observed'
       },
-      { sessionId: 's-ca', cwd: '/catch-all', project: '/catch-all' },
-      { isCatchAllProject: p => p === '/catch-all' }
-    )
+      {
+        type: 'warning',
+        avoid: 'old flag',
+        useInstead: 'new flag',
+        reason: 'breaks on v2',
+        severity: 'warning',
+        scope: 'global',
+        sourceExcerpt: 'breaks on v2'
+      }
+    ]
+    const catchAllContext = { sessionId: 's-ca', cwd: '/catch-all', project: '/catch-all' }
+    const isCatchAllProject = (p: string) => p === '/catch-all'
+    const catchAllCoerced = coerceExtractionResult({ records: catchAllInput }, catchAllContext, { isCatchAllProject })
     expect(catchAllCoerced).toHaveLength(2)
     expect(catchAllCoerced[0].scope).toBe('environment')
     expect(catchAllCoerced[0].project).toBe('')
     expect(catchAllCoerced[1].scope).toBe('global')
     expect(catchAllCoerced[1].project).toBe('')
 
-    // Tool schema omits project field and ephemeral volatility
+    // An LLM-invented project drops a project-bound record instead of reattributing it, but is
+    // ignored on an explicitly global record, which stays shared
+    const invented: Array<string | undefined> = []
+    const inventedCoerced = coerceExtractionResult(
+      { records: catchAllInput.map(item => ({ ...item, project: '/llm-invented-repo' })) },
+      catchAllContext,
+      { isCatchAllProject, onInvalidProject: requested => invented.push(requested) }
+    )
+    expect(inventedCoerced.map(r => [r.type, r.scope, r.project])).toEqual([['warning', 'global', '']])
+    expect(invented).toEqual(['/llm-invented-repo'])
+
+    // Tool schema exposes a static top-level project field (never inside context) and omits ephemeral volatility
     for (const schema of getRecordSchemaOneOf()) {
       const props = (schema.properties ?? {}) as Record<string, any>
-      expect(props.project).toBeUndefined()
+      expect(props.project).toMatchObject({ type: 'string' })
       expect(props.volatility?.enum).toEqual(['stable', 'evolving'])
       if (props.context?.properties) {
         expect(props.context.properties.project).toBeUndefined()

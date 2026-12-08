@@ -23,7 +23,11 @@ const COMMON_OPTIONAL_PROPERTIES = {
   scope: {
     type: 'string',
     enum: ['global', 'environment', 'project'],
-    description: 'project = specific repository/workspace (default); environment = this local host/OS/hardware/paths/proxy/credentials shared across projects; global = third-party tool/library behavior true on any machine.'
+    description: 'project = tied to a specific repo/app/service, including its local config/state paths, test commands, and deployments (default); environment = cross-project host/OS/shell/workstation/shared-infra facts valid regardless of which repo is open; global = third-party tool/library behavior true on any machine.'
+  },
+  project: {
+    type: 'string',
+    description: 'Only with scope=project: the slug from allowed_projects that this record belongs to, when that differs from the session\'s open project or the session has no open project. Omit when the record belongs to the open project. Never use a value outside allowed_projects.'
   },
   volatility: {
     type: 'string',

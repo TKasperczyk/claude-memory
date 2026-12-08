@@ -2294,7 +2294,9 @@ describe('store-adapter.ts — SqliteMemoryStore & auxiliary port adapters', () 
       expect(finalRec?.deprecatedReason).toBe('Deprecated mid-edit by maintenance')
       expect(finalRec?.retrievalCount).toBe(7)
       expect(finalRec?.usageCount).toBe(4)
-      expect(finalRec?.lastConsolidationCheck).toBe(99_999)
+      // The concurrent consolidation stamp judged the OLD text; new content landing afterwards
+      // invalidates it so the record re-enters the next consolidation scan.
+      expect(finalRec?.lastConsolidationCheck).toBe(0)
       // Must remain absent from active vector index
       expect(
         await store.vectorSearchSimilar({

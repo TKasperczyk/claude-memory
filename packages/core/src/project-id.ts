@@ -238,6 +238,97 @@ export function normalizePortableProject(
   }
 }
 
+export const MAX_REPO_PROJECT_CANDIDATES = 16
+const MIN_BARE_PROJECT_MENTION_CHARS = 3
+
+/**
+ * `<workspace root>/<repo>` where the root is a known catch-all code directory. Group 2
+ * captures a following `/`, which marks the segment as a directory rather than a file.
+ */
+const WORKSPACE_REPO_PATH_RE =
+  /(?<![\w.~/-])((?:~|\/root|\/mnt|\/(?:home|Users)\/[\w.-]+)\/(?:Programming|Projects|Repos|Workspaces)\/[\w.-]*[\w-])(\/)?/gi
+/** A bare segment ending in an extension (`CLAUDE.md`) is a workspace-root file, not a repo. */
+const FILE_LIKE_SEGMENT_RE = /\.[A-Za-z][A-Za-z0-9]{0,7}$/
+const SWARM_WORKTREE_CONTAINER_RE = /^(?:codex|claude|antigravity)-swarm(?:-worktrees)?$/i
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** Resolves a workspace path (or `repo:`/`git:` slug) to its canonical `repo:<name>`, if any. */
+export function resolveRepoProjectFromPath(pathOrSlug: string): string | null {
+  const trimmed = pathOrSlug.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('git:')) {
+    const name = trimmed.slice(4).split('/').filter(Boolean).pop()
+    return name ? `repo:${name}` : null
+  }
+  const normalized = normalizePortableProject(trimmed)
+  if (normalized.scope !== 'project' || !normalized.project.startsWith('repo:')) return null
+  const name = normalized.project.slice(5)
+  if (!name || name.startsWith('.') || SWARM_WORKTREE_CONTAINER_RE.test(name)) return null
+  return normalized.project
+}
+
+export interface RepoProjectCandidateOptions {
+  /**
+   * Active `repo:<name>` projects. When given, explicit `repo:<name>` and word-boundary bare
+   * `<name>` mentions also count, and path candidates are restricted to these projects and
+   * returned in their canonical casing.
+   */
+  knownProjects?: readonly string[]
+  limit?: number
+}
+
+/**
+ * Derives `repo:<name>` candidates from free text (prompt or tool-call inputs), ordered
+ * by first appearance. Only paths under a workspace root (`~/Programming/<repo>`,
+ * `/mnt/Projects/<repo>`, ...) count, so worktrees and nested files map to their repo
+ * while catch-all directories and unresolvable swarm worktrees are ignored.
+ */
+export function extractRepoProjectCandidates(
+  text: string,
+  options: RepoProjectCandidateOptions = {}
+): string[] {
+  if (typeof text !== 'string' || !text) return []
+  const limit = options.limit ?? MAX_REPO_PROJECT_CANDIDATES
+  const knownByLowerCase = options.knownProjects
+    ? new Map(options.knownProjects.map(known => [known.toLowerCase(), known]))
+    : null
+  const hits: Array<{ index: number; project: string }> = []
+
+  for (const match of text.matchAll(WORKSPACE_REPO_PATH_RE)) {
+    const [, repoPath, trailingSlash] = match
+    if (!trailingSlash && FILE_LIKE_SEGMENT_RE.test(repoPath)) continue
+    const resolved = resolveRepoProjectFromPath(repoPath)
+    const project = resolved && knownByLowerCase ? knownByLowerCase.get(resolved.toLowerCase()) : resolved
+    if (project) hits.push({ index: match.index ?? 0, project })
+  }
+
+  for (const known of options.knownProjects ?? []) {
+    if (!known.startsWith('repo:')) continue
+    const name = known.slice(5)
+    if (name.length < MIN_BARE_PROJECT_MENTION_CHARS) continue
+    const mention = new RegExp(
+      `(?<![\\w-])(?:repo:)?${escapeRegExp(name)}(?![\\w-]|\\.\\w)`,
+      'i'
+    ).exec(text)
+    if (mention) hits.push({ index: mention.index, project: known })
+  }
+
+  hits.sort((a, b) => a.index - b.index || (a.project < b.project ? -1 : a.project > b.project ? 1 : 0))
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const hit of hits) {
+    const key = hit.project.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(hit.project)
+    if (result.length >= limit) break
+  }
+  return result
+}
+
 export function formatPortableProjectLabel(project: string): string {
   if (typeof project !== 'string') return ''
   const trimmed = project.trim()

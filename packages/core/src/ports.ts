@@ -163,7 +163,13 @@ export interface MemoryStore {
     options?: {
       excludeId?: string
       crossType?: boolean
+      /**
+       * Write-time reconciliation: also return environment/global neighbors. For an incoming
+       * record without a project, additionally returns project-scoped neighbors from any
+       * project at `crossScopeThreshold` (default `CROSS_SCOPE_RECONCILE_THRESHOLD`).
+       */
       includeSharedScopes?: boolean
+      crossScopeThreshold?: number
     }
   ): Promise<Array<{ record: MemoryRecord; similarity: number }>>
 
