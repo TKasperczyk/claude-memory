@@ -477,6 +477,54 @@ describe('failure-lookup.ts — deterministic <50ms failed-Bash lookup', () => {
         cwd: '/mnt/Programming/ai-proxy'
       })
       expect(res.matchedIds).toEqual([])
+
+      // Excludes warnings, alreadyInjectedIds, and self-session errors while matching genuine error recurrences
+      await adapters.store.insert({
+        id: 'err-self-1',
+        type: 'error',
+        errorText: 'SQLiteError: no such column: is_memory_account',
+        errorType: 'sqlite',
+        resolution: 'Use migrated snapshot',
+        context: { project: 'repo:ai-proxy' },
+        scope: 'project',
+        project: 'repo:ai-proxy',
+        sourceSessionId: 'sess-origin',
+        timestamp: 3000,
+        embedding: unitBasis(3)
+      })
+      const selfRes = await runFailedBashLookup({
+        store: adapters.store,
+        settingsStore: adapters.settingsStore,
+        toolName: 'Bash',
+        command: 'bun test',
+        errorText: 'Exit code 1\nSQLiteError: no such column: is_memory_account',
+        cwd: '/mnt/Programming/ai-proxy',
+        sessionId: 'sess-origin'
+      })
+      expect(selfRes.matchedIds).toEqual([])
+
+      const otherRes = await runFailedBashLookup({
+        store: adapters.store,
+        settingsStore: adapters.settingsStore,
+        toolName: 'Bash',
+        command: 'bun test',
+        errorText: 'Exit code 1\nSQLiteError: no such column: is_memory_account',
+        cwd: '/mnt/Programming/ai-proxy',
+        sessionId: 'sess-other'
+      })
+      expect(otherRes.matchedIds).toEqual(['err-self-1'])
+
+      const alreadyInjectedRes = await runFailedBashLookup({
+        store: adapters.store,
+        settingsStore: adapters.settingsStore,
+        toolName: 'Bash',
+        command: 'bun test',
+        errorText: 'Exit code 1\nSQLiteError: no such column: is_memory_account',
+        cwd: '/mnt/Programming/ai-proxy',
+        sessionId: 'sess-other',
+        alreadyInjectedIds: ['err-self-1']
+      })
+      expect(alreadyInjectedRes.matchedIds).toEqual([])
     } finally {
       pool.closeAll()
     }

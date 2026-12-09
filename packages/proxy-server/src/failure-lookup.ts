@@ -27,6 +27,8 @@ export interface RunFailedBashLookupParams {
   sessionId?: string
   provider?: WireProvider
   sessionStore?: SqliteSessionSuppressionStore
+  /** Memory IDs already injected in this session epoch (prevents repeat failure injections). */
+  alreadyInjectedIds?: Iterable<string>
   signal?: AbortSignal
   /** Proxy arrival timestamp in epoch ms (`X-Memory-Request-Start-Ms`). */
   requestStartMs?: number
@@ -99,7 +101,12 @@ export async function runFailedBashLookup(
     project = normalized.project || undefined
   }
 
-  let suppressedIds: Set<string> | undefined
+  const suppressedSet = new Set<string>()
+  if (params.alreadyInjectedIds) {
+    for (const id of params.alreadyInjectedIds) {
+      if (id) suppressedSet.add(id)
+    }
+  }
   const windowSize = persisted.settings.recentlyInjectedWindow
   if (
     params.sessionId
@@ -112,10 +119,11 @@ export async function runFailedBashLookup(
       params.provider ?? params.sessionStore.provider
     )
     const ids = (session?.recentlyInjectedIds ?? []).slice(-windowSize)
-    if (ids.length > 0) {
-      suppressedIds = new Set(ids)
+    for (const id of ids) {
+      if (id) suppressedSet.add(id)
     }
   }
+  const suppressedIds = suppressedSet.size > 0 ? suppressedSet : undefined
 
   // Check arrival budget BEFORE starting BM25 search so expired budgets skip work cleanly.
   if (
@@ -144,6 +152,7 @@ export async function runFailedBashLookup(
       linkedWorkspaces: [],
       onlySharedScopes,
       suppressedIds,
+      ...(params.sessionId ? { currentSessionId: params.sessionId } : {}),
       ...(params.signal ? { signal: params.signal } : {}),
       normalizeProject: (p: string) => normalizePortableProject(p).project || p
     },

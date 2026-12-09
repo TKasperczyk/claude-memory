@@ -46,6 +46,8 @@ const COMPACT_MAX_TOOL_INPUT_CHARS = 16 * 1024
 const COMPACT_MAX_SNAPSHOT_CHARS = 512 * 1024
 const BASE64_DATA_URI_RE = /data:[^;\s,"']+;base64,[A-Za-z0-9+/=]{64,}/g
 const GEMINI_NONZERO_EXIT_RE = /(?:^|\n)[ \t]*Command exited with code -?0*[1-9]\d*\./i
+const GEMINI_ZERO_EXIT_HEADER_RE = /^\s*(?:Command exited with code 0\.|Tool is running as a background task\b)/i
+const GEMINI_OUTPUT_BODY_MARKER_RE = /(?:^|\n)[ \t]*(?:Command output|Log output|Output):[ \t]*(?:\n|$)/i
 const BINARY_FIELD_NAMES = new Set(['data', 'file_data', 'base64', 'image_url'])
 
 export interface AnchorTarget {
@@ -910,11 +912,33 @@ export function extractGeminiResponse(result: GeminiFunction): { outputText: str
   const exitCode = response.exitCode ?? response.exit_code
   const nonzeroExitCode = (code: unknown): boolean =>
     (typeof code === 'number' || (typeof code === 'string' && /^-?\d+$/.test(code))) && Number(code) !== 0
+  const hasGeminiNonzeroExit = (text: string): boolean => {
+    const trimmed = text.trim()
+    if (!trimmed) return false
+    // Antigravity runner headers (`Command exited with code 0.` or background-task notices)
+    // mean the shell invocation itself did not fail, even if captured stdout/logs quote
+    // an inner `Command exited with code 1.` line.
+    if (GEMINI_ZERO_EXIT_HEADER_RE.test(trimmed)) return false
+    const bodyIdx = trimmed.search(GEMINI_OUTPUT_BODY_MARKER_RE)
+    if (bodyIdx > 0) {
+      const headerSlice = trimmed.slice(0, bodyIdx)
+      if (GEMINI_NONZERO_EXIT_RE.test(headerSlice)) return true
+    } else if (bodyIdx === -1) {
+      const headerSlice = trimmed.split(/\r?\n/, 4).join('\n')
+      if (GEMINI_NONZERO_EXIT_RE.test(headerSlice)) return true
+    }
+    // Support trailing runner footer (`Output:\n...\nCommand exited with code 1.`)
+    // without misclassifying `Output:\nCommand exited with code 1.\nCommand exited with code 0.`.
+    const lastLine = trimmed.split(/\r?\n/).reverse().find(line => line.trim().length > 0) ?? ''
+    if (GEMINI_ZERO_EXIT_HEADER_RE.test(lastLine)) return false
+    return GEMINI_NONZERO_EXIT_RE.test(lastLine)
+  }
+
   const isError = result.isError === true || result.is_error === true
     || response.isError === true || response.is_error === true
     || (error !== undefined && error !== null && error !== false && error !== '' && error !== 0)
     || nonzeroExitCode(exitCode)
-    || GEMINI_NONZERO_EXIT_RE.test(output)
+    || hasGeminiNonzeroExit(output)
   const outputText = [output, errorText].filter(Boolean).join('\n')
     || (nonzeroExitCode(exitCode) ? `Command exited with code ${exitCode}.` : '')
     || (response.output === undefined ? geminiResponseFieldText(rawResponse ? response : result.response) : '')

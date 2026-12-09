@@ -92,6 +92,8 @@ export interface RunPromptRetrievalParams {
   openRouterApiKey?: string
   llm?: LlmTransport
   sessionId: string
+  /** Current compaction epoch; uncompacted turns (epoch 0) exclude self-session extractions. */
+  compactionEpoch?: number
   provider?: WireProvider
   prompt: string
   turns: TranscriptContextTurn[]
@@ -481,6 +483,9 @@ export async function runPromptRetrieval(
         linkedWorkspaces,
         onlySharedScopes,
         sessionId: params.sessionId,
+        ...(params.sessionId && (params.compactionEpoch ?? 0) === 0
+          ? { excludeSourceSessionId: params.sessionId }
+          : {}),
         turns: params.turns,
         ...(params.signal ? { signal: params.signal } : {}),
         ...(effectiveDeadlineMs !== undefined

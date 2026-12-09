@@ -532,6 +532,7 @@ export async function handlePrepareRoute(
       sessionId: ctx.sessionId,
       provider,
       sessionStore: adapters.sessionStore,
+      alreadyInjectedIds: ctx.epochInjectedIds,
       signal: req.signal,
       ...(requestStartMs !== undefined ? { requestStartMs } : {}),
       ...(retrievalBudgetMs !== undefined ? { retrievalBudgetMs } : {}),
@@ -613,15 +614,14 @@ export async function handlePrepareRoute(
       })
 
     // Skip fresh prompt retrieval and prompt-eval analytics on standalone Varde peer
-    // coordination messages while still replaying any existing historical anchors.
+    // messages and pure wrapper/skill-expansion turns whose derived view is empty,
+    // while still replaying any existing historical anchors.
     const isPeerMessage = ctx.prompt.isPeerMessage ?? isStandaloneVardePeerMessage(ctx.prompt.cleanText)
-    if (isPeerMessage) {
+    const retrievalPrompt = ctx.prompt.viewText ?? stripStandaloneWrappersForView(ctx.prompt.cleanText)
+    if (isPeerMessage || retrievalPrompt.trim().length === 0) {
       return respondNoopOrReplay()
     }
 
-    // Derive cleaned retrieval query/context AFTER prepareTurn computed prompt anchors
-    // so wrapper stripping never changes anchor hashes or replay behavior.
-    const retrievalPrompt = ctx.prompt.viewText ?? stripStandaloneWrappersForView(ctx.prompt.cleanText)
     const retrievalTurns = ctx.prompt.turns
 
     const ret = await runPromptRetrieval({
@@ -632,6 +632,7 @@ export async function handlePrepareRoute(
       openRouterApiKey,
       llm,
       sessionId: ctx.sessionId,
+      compactionEpoch: ctx.compactionEpoch,
       provider,
       prompt: retrievalPrompt,
       turns: retrievalTurns,

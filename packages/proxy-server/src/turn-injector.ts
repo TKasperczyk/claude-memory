@@ -108,6 +108,8 @@ export interface PrepareContext {
   replayedIds: string[]
   replayedCount: number
   replayedAny: boolean
+  /** Distinct memory IDs already injected in `(sessionId, provider, compactionEpoch)`. */
+  epochInjectedIds?: string[]
   prunedAnchorCount: number
   progressBytes: number
   itemCount: number
@@ -650,6 +652,7 @@ export class SessionInjectionStore {
 
     const effectiveKind: TurnKind = alreadyAnchoredCurrentTurn ? 'replay' : wire.kind
     const replayedIds = Array.from(replayedIdSet)
+    const epochInjectedIds = Array.from(new Set(storedRows.flatMap(r => r.memoryIds)))
 
     return {
       provider: params.provider,
@@ -675,6 +678,7 @@ export class SessionInjectionStore {
       replayedIds,
       replayedCount: replayedIds.length,
       replayedAny,
+      epochInjectedIds,
       prunedAnchorCount,
       progressBytes: wire.progressBytes,
       itemCount: wire.itemCount,

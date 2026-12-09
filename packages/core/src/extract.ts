@@ -1102,8 +1102,28 @@ function stripStandaloneCodexWrappers(raw: string): string {
   return cleaned
 }
 
+const CLAUDE_SKILL_EXPANSION_PREFIX_RE = /^\s*Base directory for this skill:[ \t]+\S+[^\r\n]*(?:\r?\n|$)/
+const CLAUDE_SKILL_ARGUMENTS_MARKER_RE = /\r?\n[ \t]*\r?\nARGUMENTS:[ \t]*/g
+
 /**
- * Classifies and strips standalone Codex/Varde wrappers across complete native
+ * Peels Claude Code skill-expansion boilerplate (`Base directory for this skill: <path>\n\n...`)
+ * for derived retrieval/preview/extraction views. When the expansion ends with an
+ * `ARGUMENTS: ...` section (e.g. a user-typed `/skill <prompt>`), preserves only the text
+ * after the last `\n\nARGUMENTS:` marker; otherwise returns `''`.
+ */
+export function peelClaudeSkillExpansion(raw: string): string {
+  if (!raw || !CLAUDE_SKILL_EXPANSION_PREFIX_RE.test(raw)) return raw
+  let lastEnd = -1
+  CLAUDE_SKILL_ARGUMENTS_MARKER_RE.lastIndex = 0
+  for (let m = CLAUDE_SKILL_ARGUMENTS_MARKER_RE.exec(raw); m; m = CLAUDE_SKILL_ARGUMENTS_MARKER_RE.exec(raw)) {
+    lastEnd = m.index + m[0].length
+  }
+  if (lastEnd === -1) return ''
+  return raw.slice(lastEnd).trim()
+}
+
+/**
+ * Classifies and strips standalone Codex/Varde/Claude-skill wrappers across complete native
  * user message parts BEFORE callers join parts with single newlines or clip snapshots.
  */
 export function deriveUserPartsView(parts: readonly string[]): { viewText: string; isPeerMessage: boolean } {
@@ -1113,7 +1133,8 @@ export function deriveUserPartsView(parts: readonly string[]): { viewText: strin
   for (const part of parts) {
     if (!part) continue
     const withoutCodex = stripStandaloneCodexWrappers(part)
-    const peeled = peelVardeWrappers(withoutCodex, { stripPeerMessage: false }).text.trim()
+    const withoutSkill = peelClaudeSkillExpansion(withoutCodex)
+    const peeled = peelVardeWrappers(withoutSkill, { stripPeerMessage: false }).text.trim()
     if (!peeled) continue
     if (isStrictVardePeerMessageFrame(peeled)) {
       sawPeerMessage = true
@@ -1217,7 +1238,8 @@ export function stripVardeWrappersForPreview(
 export function stripStandaloneWrappersForView(raw: string): string {
   if (!raw) return ''
   const withoutCodex = stripStandaloneCodexWrappers(raw)
-  return peelVardeWrappers(withoutCodex).text.trim()
+  const withoutSkill = peelClaudeSkillExpansion(withoutCodex)
+  return peelVardeWrappers(withoutSkill).text.trim()
 }
 
 /**

@@ -111,6 +111,8 @@ export interface RetrievalRequest {
   cwd: string
   transcriptPath?: string
   sessionId?: string
+  /** Optional session ID whose newly extracted records should be excluded (avoids uncompacted self-injection). */
+  excludeSourceSessionId?: string
   skipSuppressionWriteback?: boolean
   maxTimestamp?: number
 }
@@ -181,6 +183,8 @@ export interface CoreRetrievalInput {
   linkedWorkspaces?: string[]
   onlySharedScopes?: boolean
   sessionId?: string
+  /** Optional session ID whose newly extracted records should be excluded (avoids uncompacted self-injection). */
+  excludeSourceSessionId?: string
   skipSuppressionWriteback?: boolean
   maxTimestamp?: number
   diagnostic?: boolean
@@ -677,8 +681,18 @@ export async function runStage1Stage2Retrieval(args: {
   const stage1Eligible: Stage1Entry[] = []
   let sharedScopeFilteredCount = 0
 
+  const excludeSourceSessionId = input.excludeSourceSessionId?.trim() || undefined
   for (const entry of merged.values()) {
     const rec = entry.item.record
+    if (excludeSourceSessionId && rec.sourceSessionId === excludeSourceSessionId) {
+      if (diagnostic && searchNearMisses) {
+        searchNearMisses.set(rec.id, {
+          record: entry.item,
+          exclusionReasons: [buildExclusionReason('recently_injected_suppression', entry.item.score, 0)]
+        })
+      }
+      continue
+    }
     const isSharedScope = rec.scope === 'global' || rec.scope === 'environment'
     if (isSharedScope && !entry.signalMatch && entry.item.similarity < sharedScopeMinSimilarity) {
       sharedScopeFilteredCount += 1

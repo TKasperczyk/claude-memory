@@ -480,8 +480,11 @@ export {
 } from './context.js'
 
 export {
+  MIN_EXACT_RECURRENCE_CHARS,
   extractFailureSignature,
+  extractRecordFailureNeedle,
   lookupFailureMemoriesCore,
+  normalizeFailureText,
   type FailureEventPayload,
   type FailureLookupResult,
   type FailureSignature,
@@ -543,6 +546,7 @@ export {
   formatTranscript,
   deriveUserPartsView,
   isStandaloneVardePeerMessage,
+  peelClaudeSkillExpansion,
   parsePromptTooLong,
   rateInjectedMemoriesCore,
   sanitizeExtractionFailure,

@@ -1086,7 +1086,7 @@ describe('store-adapter.ts — SqliteMemoryStore & auxiliary port adapters', () 
       expect(cafeAccentedQuery.map(h => h.record.id)).toEqual(['diacritic-cafe-3'])
       expect(cafeAccentedQuery[0].bm25Score).toBeGreaterThan(0.2)
 
-      // lookupFailureMemoriesCore passes BM25 threshold on Porter-inflected error text
+      // lookupFailureMemoriesCore matches literal normalized error recurrences on small corpora
       const failureRes = await lookupFailureMemoriesCore(
         {
           payload: {
@@ -1097,7 +1097,7 @@ describe('store-adapter.ts — SqliteMemoryStore & auxiliary port adapters', () 
             permission_mode: 'default',
             tool_name: 'Bash',
             tool_input: { command: 'psql' },
-            error: 'Exit code 1\nFATAL: Postgres pool connecting exhausted during startup'
+            error: 'Exit code 1\nFATAL: Postgres pool connections exhausted during startup'
           },
           project: '/srv/app'
         },

@@ -46,6 +46,19 @@ const ANTHROPIC_ENVIRONMENT_HEADING_RE = /^[ \t]*#[ \t]+Environment\b/im
 const ANTHROPIC_SYSTEM_MEMORY_SLUG_RE =
   /persistent (?:file-based|auto) memory(?: directory)? at `?[^\r\n`]*\/\.claude\/projects\/([A-Za-z0-9._-]+)\/memory\/?`?/i
 const ANTHROPIC_TOOL_LOADED_ONLY_RE = /^(?:Tool loaded\.?(?:\s+|$))+$/i
+const ANTHROPIC_WEB_SEARCH_SUBREQUEST_RE = /^Perform a web search for the query:/i
+
+/** True iff an Anthropic `messages` list is a single-turn Claude Code internal WebSearch sub-request. */
+export function isAnthropicWebSearchSubrequest(messages: unknown[]): boolean {
+  const nonSystem = messages.filter(m => !(isPlainObject(m) && m.role === 'system'))
+  if (nonSystem.length !== 1) return false
+  const only = nonSystem[0]
+  if (!isPlainObject(only) || only.role !== 'user') return false
+  const { cleanParts } = extractAnthropicMessageText(only.content)
+  if (cleanParts.length === 0) return false
+  const { viewText } = deriveUserPartsView(cleanParts)
+  return ANTHROPIC_WEB_SEARCH_SUBREQUEST_RE.test(viewText.trim())
+}
 const PLAUSIBLE_CWD_PATH_RE = /^(?:\/|~(?:\/|$)|[A-Za-z]:[\\/])/
 const ANTHROPIC_TEXT_BLOCK_TYPES: ReadonlySet<string> = new Set(['text'])
 
@@ -419,9 +432,12 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     }
   }
 
+  const isWebSearchSubrequest = isAnthropicWebSearchSubrequest(messages)
+
   const outputConfig = isPlainObject(body.output_config) ? body.output_config : null
   const eligibleForFresh =
     !isSubagent
+    && !isWebSearchSubrequest
     && (rawReqClass === undefined || rawReqClass === 'main')
     && body.stream === true
     && Array.isArray(body.tools)
@@ -489,11 +505,15 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
         return { ...baseEligible, kind: 'failure', failure }
       }
 
-      // Claude Code ToolSearch returns `[tool_result, { type: "text", text: "Tool loaded." }]`.
-      // Classify mixed tool-result envelopes without genuine human prompt text as replay so
-      // synthetic tool-loading notices never trigger prompt retrieval while preserving real
-      // accompanying user steering text and all collected anchors.
-      if (!lastPromptInfo || ANTHROPIC_TOOL_LOADED_ONLY_RE.test(lastPromptInfo.cleanText.trim())) {
+      // Claude Code ToolSearch (`Tool loaded.`) and pure Skill loads (`Base directory for this skill:...`
+      // without `ARGUMENTS:`) append synthetic text alongside `tool_result`. Classify them as replay
+      // when derived human view text is empty so they never trigger prompt retrieval while preserving
+      // real accompanying user steering text and all collected anchors.
+      if (
+        !lastPromptInfo
+        || ANTHROPIC_TOOL_LOADED_ONLY_RE.test(lastPromptInfo.cleanText.trim())
+        || lastPromptInfo.viewText.trim().length === 0
+      ) {
         return { ...baseEligible, kind: 'replay' }
       }
     }

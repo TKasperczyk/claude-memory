@@ -177,12 +177,14 @@ export function analyzeGeminiRequest(params: WireAnalyzeParams): AnalyzedWireReq
       const call = toolMatches.get(part)
       if (!call || !isShellToolName(call.name) || !isGeminiFunction(part.functionResponse)) continue
       const { outputText, isError } = extractGeminiResponse(part.functionResponse)
-      if (!isError) continue
       const command = extractGeminiCommand(call.args)
       const errorText = stripInjectedAndMachineText(outputText)
       const toolUseId = geminiFunctionId(call) ?? geminiFunctionId(part.functionResponse)
         ?? `anonymous:${sha256Hex(JSON.stringify([call.name, command, errorText]))}`
+      // Register tool anchor on every matched shell response so historical injections
+      // remain replayable even if error classification rules tighten across deploys.
       const { anchorKey } = collector.addToolAnchor(toolUseId, part.functionResponse)
+      if (!isError) continue
       failure = { toolUseId, toolName: call.name, command, errorText, anchorKey }
     }
   }

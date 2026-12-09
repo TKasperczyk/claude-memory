@@ -10,6 +10,7 @@ import {
   type LlmCompletionResponse,
   type LlmTransport
 } from '@claude-memory/core'
+import { isAnthropicWebSearchSubrequest } from './anthropic-parser.js'
 import {
   DatabasePoolClosedError,
   validateNamespace,
@@ -1009,6 +1010,15 @@ export class SessionObserver {
   ) {
     // Always consume any cached snapshot even if autoExtract is disabled so it does not leak.
     const snapshot = this.takePayloadSnapshot(observerStore.namespace, payload)
+
+    // Skip single-turn Claude Code internal WebSearch sub-requests so they never append
+    // synthetic turns or reset the parent session's multi-turn ingest cursor.
+    if (payload.provider === 'anthropic') {
+      const body = snapshot ? snapshot.requestBody : safeParseRequestBody(payload.requestBody)
+      if (body && Array.isArray(body.messages) && isAnthropicWebSearchSubrequest(body.messages)) {
+        return null
+      }
+    }
 
     // Bug #3c: Skip transcript persistence completely when autoExtract is disabled.
     const persisted = new SqliteSettingsStore({

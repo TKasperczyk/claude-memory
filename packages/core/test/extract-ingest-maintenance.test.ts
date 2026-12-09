@@ -17,6 +17,7 @@ import {
   mergeRecords,
   normalizePortableProject,
   normalizeRecord,
+  peelClaudeSkillExpansion,
   rateInjectedMemoriesCore,
   reconcileIncomingRecordCore,
   sanitizeRecordUpdates,
@@ -850,6 +851,25 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     const clippedClaudePeerMsg = `The varde plugin sent a message: ${peerMsg.slice(0, 240)}…`
     expect(stripVardeWrappersForPreview(clippedClaudePeerMsg, { clipped: true })).toBe('')
     expect(stripVardeWrappersForPreview('The varde plugin sent a message:')).toBe('The varde plugin sent a message:')
+
+    // Claude Code skill-expansion view peeling: drops boilerplate-only loads, keeps text after last ARGUMENTS:
+    const pureSkillLoad =
+      'Base directory for this skill: /home/u/.claude/skills/deploying-p4-services\n\n# Deploying P4 AI services\n\nGitLab -> Tekton -> ArgoCD.'
+    expect(peelClaudeSkillExpansion(pureSkillLoad)).toBe('')
+    expect(stripStandaloneWrappersForView(pureSkillLoad)).toBe('')
+    expect(deriveUserPartsView([pureSkillLoad])).toEqual({ viewText: '', isPeerMessage: false })
+
+    const skillWithArgs =
+      'Base directory for this skill: /home/u/.claude/skills/codex-workflow\n\n# Codex Workflow\nExample:\n\nARGUMENTS: doc example\n\n\nARGUMENTS: Go ahead with the build on p4 vm'
+    expect(peelClaudeSkillExpansion(skillWithArgs)).toBe('Go ahead with the build on p4 vm')
+    expect(stripStandaloneWrappersForView(skillWithArgs)).toBe('Go ahead with the build on p4 vm')
+    expect(deriveUserPartsView([skillWithArgs])).toEqual({
+      viewText: 'Go ahead with the build on p4 vm',
+      isPeerMessage: false
+    })
+
+    const proseMentionSkill = 'When Claude emits "Base directory for this skill: /x", strip it.'
+    expect(peelClaudeSkillExpansion(proseMentionSkill)).toBe(proseMentionSkill)
 
     // 2. Bulky tool output compaction preserves middle diagnostic lines & tail
     const noiseLine = 'normal log line with routine filler output '.repeat(4)

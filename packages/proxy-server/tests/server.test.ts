@@ -4010,7 +4010,7 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
             auth: String(headers?.Authorization ?? ''),
             body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
           })
-          return Response.json({ data: [{ index: 0, embedding: unitBasis(0, DEFAULT_SERVER_EMBEDDING_DIM) }] })
+          return Response.json({ data: [{ index: 0, embedding: unitBasis(0) }] })
         }
       }
     )
@@ -4032,7 +4032,7 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
       scope: 'global',
       project: '',
       timestamp: 1000,
-      embedding: unitBasis(0, DEFAULT_SERVER_EMBEDDING_DIM)
+      embedding: unitBasis(0)
     })
 
     const res = await server.handleRequest(new Request('http://localhost/v1/memory/prepare', {
@@ -4093,7 +4093,7 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
       }),
       {
         fetchFn: async () =>
-          Response.json({ data: [{ index: 0, embedding: unitBasis(0, DEFAULT_SERVER_EMBEDDING_DIM) }] })
+          Response.json({ data: [{ index: 0, embedding: unitBasis(0) }] })
       }
     )
     runningServers.push(noLlmServer)
@@ -4113,7 +4113,7 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
       scope: 'global',
       project: '',
       timestamp: 1000,
-      embedding: unitBasis(0, DEFAULT_SERVER_EMBEDDING_DIM)
+      embedding: unitBasis(0)
     })
     const noLlmRes = await noLlmServer.handleRequest(new Request('http://localhost/v1/memory/prepare', {
       method: 'POST',
@@ -4138,5 +4138,291 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
     expect(noLlmRes.status).toBe(200)
     expect(noLlmRes.headers.get('X-Memory-Modified')).toBe('1')
     expect(JSON.parse(noLlmRes.headers.get('X-Memory-Injected-Ids') || '[]')).toEqual(['mem-no-llm-1'])
+  })
+
+  it('peels Claude skill expansions, skips WebSearch sub-requests, and suppresses uncompacted self-session memories', async () => {
+    const tmpDir = makeTempDir()
+    const dbDir = path.join(tmpDir, 'data')
+    fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 })
+
+    const embeddedInputs: string[] = []
+    const server = createSidecarServer(
+      loadProxyServerConfig({
+        MEMORY_DATA_DIR: dbDir,
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        EMBEDDING_BASE_URL: 'https://api.deepinfra.com/v1/openai',
+        EMBEDDING_MODEL: 'Qwen/Qwen3-Embedding-8B',
+        EMBEDDING_API_KEY: 'sk-di-server-only'
+      }),
+      {
+        llm: {
+          async complete() {
+            return {
+              toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+              usage: { inputTokens: 40, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+              stopReason: 'tool_use'
+            }
+          }
+        },
+        fetchFn: async (_input, init) => {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { input?: string[] }
+          for (const s of parsed.input ?? []) embeddedInputs.push(s)
+          return Response.json({ data: [{ index: 0, embedding: unitBasis(0) }] })
+        }
+      }
+    )
+    runningServers.push(server)
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_skill_self',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embeddingDim: DEFAULT_SERVER_EMBEDDING_DIM
+    })
+    await adapters.store.insert({
+      id: 'mem-other-sess',
+      type: 'discovery',
+      what: 'P4 VM deploy uses Tekton Pipeline 2.0 and ArgoCD',
+      where: 'deploy.md',
+      evidence: 'probe',
+      confidence: 'verified',
+      scope: 'global',
+      project: '',
+      sourceSessionId: 'sess-other',
+      timestamp: 1000,
+      embedding: unitBasis(0)
+    })
+    await adapters.store.insert({
+      id: 'mem-same-sess',
+      type: 'discovery',
+      what: 'Local self-session finding about billing retention flags',
+      where: 'billing.py',
+      evidence: 'probe',
+      confidence: 'verified',
+      scope: 'global',
+      project: '',
+      sourceSessionId: 'sess-self-1',
+      timestamp: 2000,
+      embedding: unitBasis(1)
+    })
+
+    const sendPrepare = (sessionId: string, messages: unknown[], extraWireHeaders: Record<string, string> = {}) =>
+      server.handleRequest(new Request('http://localhost/v1/memory/prepare', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+          'X-Memory-Namespace': 'ns_skill_self',
+          'X-Memory-Wire-Format': 'raw',
+          'X-Memory-Provider': 'anthropic',
+          'X-Memory-Path': '/v1/messages',
+          'X-Memory-Session-Id': sessionId,
+          'X-Memory-Headers': JSON.stringify({ 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330', ...extraWireHeaders })
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          stream: true,
+          tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+          system: [{ type: 'text', text: '<env>\nWorking directory: /mnt/Programming/app\n</env>' }],
+          messages
+        })
+      }))
+
+    // 1. Pure skill expansion without ARGUMENTS -> skips retrieval (0 embed calls, no empty_prompt event)
+    const pureSkillRes = await sendPrepare('sess-skill-pure', [
+      {
+        role: 'user',
+        content: [{ type: 'text', text: 'Base directory for this skill: /home/u/.claude/skills/deploying-p4-services\n\n# Deploying P4 AI services\nTekton and ArgoCD' }]
+      }
+    ])
+    expect(pureSkillRes.status).toBe(204)
+    expect(embeddedInputs).toHaveLength(0)
+
+    // 2. Skill expansion WITH ARGUMENTS -> embeds ONLY the ARGUMENTS tail, not SKILL.md boilerplate
+    const skillArgsRes = await sendPrepare('sess-skill-args', [
+      {
+        role: 'user',
+        content: [{
+          type: 'text',
+          text: 'Base directory for this skill: /home/u/.claude/skills/deploying-p4-services\n\n# Deploying P4 AI services\nSECRET_SKILL_BOILERPLATE\n\n\nARGUMENTS: Check Tekton deploy pipeline'
+        }]
+      }
+    ])
+    expect(skillArgsRes.status).toBe(200)
+    expect(skillArgsRes.headers.get('X-Memory-Modified')).toBe('1')
+    expect(embeddedInputs).toHaveLength(1)
+    expect(embeddedInputs[0]).toContain('Check Tekton deploy pipeline')
+    expect(embeddedInputs[0]).not.toContain('SECRET_SKILL_BOILERPLATE')
+
+    // 3. Claude Code internal WebSearch sub-request -> ineligible on /prepare AND ignored by /observe
+    const beforeWs = embeddedInputs.length
+    const wsRes = await sendPrepare('sess-websearch', [
+      { role: 'user', content: [{ type: 'text', text: 'Perform a web search for the query: Tekton Pipeline ArgoCD' }] }
+    ])
+    expect(wsRes.status).toBe(204)
+    expect(embeddedInputs.length).toBe(beforeWs)
+
+    const parentBody = JSON.stringify({
+      model: 'claude-sonnet-5-5',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'Investigate GPW brokers' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'Checking GPW brokers.' }] },
+        { role: 'user', content: [{ type: 'text', text: 'Compare fees too' }] }
+      ]
+    })
+    const parentObs = await server.handleRequest(new Request('http://localhost/v1/memory/observe', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_skill_self'
+      },
+      body: JSON.stringify({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-websearch',
+        requestBody: parentBody,
+        assistantText: 'Starting web search.'
+      })
+    }))
+    expect(parentObs.status).toBe(202)
+    for (let i = 0; i < 30 && server.observer.pendingCount() > 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const readSessionRow = () =>
+      server.dbPool
+        .getDb('ns_skill_self')
+        .query<{ last_ingested_msg_count: number; events_json: string }, [string, string]>(
+          'SELECT last_ingested_msg_count, events_json FROM active_sessions WHERE session_id = ? AND provider = ?'
+        )
+        .get('sess-websearch', 'anthropic')
+    const beforeWsCursor = readSessionRow()
+    expect(beforeWsCursor?.last_ingested_msg_count).toBe(3)
+    const beforeWsEventCount = (JSON.parse(beforeWsCursor?.events_json ?? '[]') as unknown[]).length
+
+    const wsObs = await server.handleRequest(new Request('http://localhost/v1/memory/observe', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_skill_self'
+      },
+      body: JSON.stringify({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        sessionId: 'sess-websearch',
+        requestBody: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          messages: [
+            { role: 'user', content: [{ type: 'text', text: 'Perform a web search for the query: GPW broker API' }] }
+          ]
+        }),
+        assistantText: 'Web search results...'
+      })
+    }))
+    expect(wsObs.status).toBe(202)
+    for (let i = 0; i < 30 && server.observer.pendingCount() > 0; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const afterWsCursor = readSessionRow()
+    expect(afterWsCursor?.last_ingested_msg_count).toBe(3)
+    expect((JSON.parse(afterWsCursor?.events_json ?? '[]') as unknown[]).length).toBe(beforeWsEventCount)
+
+    // 4. Uncompacted prompt in sess-self-1 excludes mem-same-sess (sourceSessionId === sess-self-1)
+    const selfServer = createSidecarServer(
+      loadProxyServerConfig({
+        MEMORY_DATA_DIR: path.join(tmpDir, 'data-self-only'),
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        EMBEDDING_BASE_URL: 'https://api.deepinfra.com/v1/openai',
+        EMBEDDING_MODEL: 'Qwen/Qwen3-Embedding-8B',
+        EMBEDDING_API_KEY: 'sk-di-server-only'
+      }),
+      {
+        llm: {
+          async complete() {
+            return {
+              toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+              usage: { inputTokens: 40, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+              stopReason: 'tool_use'
+            }
+          }
+        },
+        fetchFn: async () =>
+          Response.json({ data: [{ index: 0, embedding: unitBasis(1) }] })
+      }
+    )
+    runningServers.push(selfServer)
+    const selfAdapters = createNamespaceAdapters({
+      namespace: 'ns_self_only',
+      dbPool: selfServer.dbPool,
+      vectorCache: selfServer.vectorCache,
+      embeddingDim: DEFAULT_SERVER_EMBEDDING_DIM
+    })
+    await selfAdapters.store.insert({
+      id: 'mem-same-sess-only',
+      type: 'discovery',
+      what: 'Local self-session finding about billing retention flags',
+      where: 'billing.py',
+      evidence: 'probe',
+      confidence: 'verified',
+      scope: 'global',
+      project: '',
+      sourceSessionId: 'sess-self-1',
+      timestamp: 2000,
+      embedding: unitBasis(1)
+    })
+
+    const sendSelf = (promptText = 'Check billing retention flags in billing.py', extraWireHeaders: Record<string, string> = {}) =>
+      selfServer.handleRequest(new Request('http://localhost/v1/memory/prepare', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+          'X-Memory-Namespace': 'ns_self_only',
+          'X-Memory-Wire-Format': 'raw',
+          'X-Memory-Provider': 'anthropic',
+          'X-Memory-Path': '/v1/messages',
+          'X-Memory-Session-Id': 'sess-self-1',
+          'X-Memory-Headers': JSON.stringify({ 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330', ...extraWireHeaders })
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          stream: true,
+          tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+          system: [{ type: 'text', text: '<env>\nWorking directory: /mnt/Programming/app\n</env>' }],
+          messages: [{ role: 'user', content: [{ type: 'text', text: promptText }] }]
+        })
+      }))
+
+    // Epoch 0 -> self-session record excluded (204)
+    const epoch0Res = await sendSelf()
+    expect(epoch0Res.status).toBe(204)
+
+    // Seed a prior epoch-0 anchor from another record so explicit post-compaction bumps epoch 0 -> 1
+    await selfAdapters.store.insert({
+      id: 'mem-other-sess-anchor',
+      type: 'discovery',
+      what: 'Initial anchor memory from another session for compaction test',
+      where: 'anchor.ts',
+      evidence: 'probe',
+      confidence: 'verified',
+      scope: 'global',
+      project: '',
+      sourceSessionId: 'sess-other-anchor',
+      timestamp: 1500,
+      embedding: unitBasis(1)
+    })
+    const anchorRes = await sendSelf()
+    expect(anchorRes.status).toBe(200)
+    expect(JSON.parse(anchorRes.headers.get('X-Memory-Injected-Ids') || '[]')).toEqual(['mem-other-sess-anchor'])
+    await selfAdapters.store.update('mem-other-sess-anchor', { deprecated: true })
+
+    // Post-compaction (epoch 1, old Turn-1 anchor replaced) -> self-session record IS allowed again
+    const postCompactRes = await sendSelf('Continue billing retention flags after compaction', {
+      'x-claude-code-context-compacted': 'manual'
+    })
+    expect(postCompactRes.status).toBe(200)
+    expect(postCompactRes.headers.get('X-Memory-Modified')).toBe('1')
+    expect(JSON.parse(postCompactRes.headers.get('X-Memory-Injected-Ids') || '[]')).toEqual(['mem-same-sess-only'])
   })
 })

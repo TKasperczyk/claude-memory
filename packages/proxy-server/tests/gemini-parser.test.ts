@@ -115,6 +115,52 @@ describe('Gemini Developer API wire adapter', () => {
       { role: 'model', parts: [geminiCall(undefined, 'read', 'read_file')] },
       { role: 'model', parts: [geminiResult(undefined, 'read', 'read_file')] }
     ])).kind).toBe('replay')
+
+    // Successful run_command or background-task notice quoting an inner `Command exited with code 1.` is NOT a failure
+    const okQuotingError = {
+      role: 'model',
+      parts: [
+        geminiResult(
+          'Command exited with code 0.\n\nCommand output:\nReading failure log:\nCommand exited with code 1.\n',
+          'ok-quoted'
+        )
+      ]
+    }
+    const okAnalyzed = analyze(geminiBody([
+      first,
+      { role: 'model', parts: [geminiCall('cat test.log', 'ok-quoted')] },
+      okQuotingError
+    ]))
+    expect(okAnalyzed.kind).toBe('replay')
+    // Historical tool anchor stays addressable so pre-existing replays never trigger missing_anchors
+    expect(okAnalyzed.anchorsInRequest.some(a => a.anchorKey === 'tool:ok-quoted')).toBe(true)
+
+    const okFooterQuotingError = {
+      role: 'model',
+      parts: [
+        geminiResult('Output:\nCommand exited with code 1.\nCommand exited with code 0.', 'ok-footer')
+      ]
+    }
+    expect(analyze(geminiBody([
+      first,
+      { role: 'model', parts: [geminiCall('cat test.log', 'ok-footer')] },
+      okFooterQuotingError
+    ])).kind).toBe('replay')
+
+    const bgNoticeQuotingError = {
+      role: 'model',
+      parts: [
+        geminiResult(
+          'Tool is running as a background task with task id: abc\nLog output:\nCommand exited with code 1.\n',
+          'bg-quoted'
+        )
+      ]
+    }
+    expect(analyze(geminiBody([
+      first,
+      { role: 'model', parts: [geminiCall('bun test', 'bg-quoted')] },
+      bgNoticeQuotingError
+    ])).kind).toBe('replay')
   })
 
   it('recognizes compaction requests and anchors repeated prompts under the new summary prefix', () => {
