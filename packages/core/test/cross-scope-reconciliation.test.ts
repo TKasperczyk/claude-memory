@@ -249,6 +249,20 @@ describe('ingestExtractedRecords cross-scope reconciliation', () => {
     expect(result.failed).toBe(1)
     expect(result.recordOutcomes[0]).toMatchObject({ outcome: 'failed', storeError: 'record disappeared during scope widening' })
   })
+
+  it('preserves long discovery clauses beyond 280 chars in the write-reconciliation prompt', async () => {
+    const tailClause = 'Planned fix: replace the hardcoded display name in context-build.ts'
+    const longTarget: DiscoveryRecord = {
+      ...discovery('long-target', 'project', REPO_A),
+      what: `${'Background diagnostic details about frame anomaly handling. '.repeat(9)}${tailClause}`
+    }
+    const { requests } = await ingest(discovery('incoming-update', 'project', REPO_A), [longTarget], {
+      action: 'NOOP',
+      observedProjects: [REPO_A]
+    })
+    expect(requests).toHaveLength(1)
+    expect(requests[0].messages[0].content).toContain(tailClause)
+  })
 })
 
 describe('reconcile prompt', () => {

@@ -59,7 +59,7 @@ export interface HandlePrepareRouteContext {
   dbPool: NamespaceDbPool
   vectorCache: VectorIndexCache
   baseEmbedder: EmbeddingClient
-  llm: LlmTransport
+  llm?: LlmTransport
   injectionStore: SessionInjectionStore
   observer: SessionObserver
   clock: Clock

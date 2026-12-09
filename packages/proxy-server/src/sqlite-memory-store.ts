@@ -2075,6 +2075,13 @@ export class SqliteMemoryStore implements MemoryStore {
     return listActiveRepoMemoryProjects(this.getDb())
   }
 
+  hasActiveRecords(): boolean {
+    const row = this.getDb()
+      .query<{ hit: number }, []>('SELECT 1 AS hit FROM memories WHERE deprecated = 0 LIMIT 1')
+      .get()
+    return row !== null && row !== undefined
+  }
+
   listRecordsPage(options: ListRecordsPageOptions = {}): ListRecordsPageResult {
     const db = this.getDb()
     const limit = options.limit !== undefined ? clampSafeNonNegativeInt(options.limit, 0) : 25

@@ -827,27 +827,39 @@ export async function runStage1Stage2Retrieval(args: {
         if (rerankerCalled) {
           rerankStatus = rerankFailureReason ?? 'error'
         }
-        rerankerFallback = true
-        const fallbackCandidates = rawPromptEmbedding
-          ? remaining.filter(candidate => {
-              if (signalBm25Ids.has(candidate.record.id)) return true
-              const entry = merged.get(candidate.record.id)
-              const relevance = entry?.relevance ?? candidate.score
-              return candidate.similarity >= settings.minSemanticSimilarity && relevance >= settings.minScore
-            })
-          : []
-        if (diagnostic && fallbackCandidates.length > 1) {
-          const mmrOutcome = applyMMR(fallbackCandidates, settings.mmrLambda, rerankMaxRecords, { diagnostic: true })
-          finalResults = mmrOutcome.selected
-          mmrExclusions = mmrOutcome.exclusions
+        if (!deps.llm) {
+          rerankerFallback = true
+          const fallbackCandidates = rawPromptEmbedding
+            ? remaining.filter(candidate => {
+                if (signalBm25Ids.has(candidate.record.id)) return true
+                const entry = merged.get(candidate.record.id)
+                const relevance = entry?.relevance ?? candidate.score
+                return candidate.similarity >= settings.minSemanticSimilarity && relevance >= settings.minScore
+              })
+            : []
+          if (diagnostic && fallbackCandidates.length > 1) {
+            const mmrOutcome = applyMMR(fallbackCandidates, settings.mmrLambda, rerankMaxRecords, { diagnostic: true })
+            finalResults = mmrOutcome.selected
+            mmrExclusions = mmrOutcome.exclusions
+          } else {
+            finalResults = fallbackCandidates.length > 1
+              ? applyMMR(fallbackCandidates, settings.mmrLambda, rerankMaxRecords)
+              : fallbackCandidates.slice(0, rerankMaxRecords)
+          }
+          if (finalResults.length === 0) {
+            rerankerAbstained = true
+            abstainReason = !rawPromptEmbedding ? 'embedding_unavailable' : 'reranker_fallback_empty'
+          }
         } else {
-          finalResults = fallbackCandidates.length > 1
-            ? applyMMR(fallbackCandidates, settings.mmrLambda, rerankMaxRecords)
-            : fallbackCandidates.slice(0, rerankMaxRecords)
-        }
-        if (finalResults.length === 0) {
+          // Fail closed whenever Stage-2 reranking is configured but did not produce a valid
+          // selection (skipped_budget, timeout, error, invalid_output, aborted) rather than
+          // injecting un-reranked Stage-1 candidates.
+          rerankerFallback = false
+          finalResults = []
           rerankerAbstained = true
-          abstainReason = !rawPromptEmbedding ? 'embedding_unavailable' : 'reranker_fallback_empty'
+          abstainReason = !rawPromptEmbedding
+            ? 'embedding_unavailable'
+            : (rerankStatus ?? 'reranker_unavailable')
         }
       }
     }

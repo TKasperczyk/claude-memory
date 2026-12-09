@@ -17,7 +17,15 @@ import {
 } from './helpers.js'
 import { initLanceDB, insertRecord, hybridSearch } from '../src/lib/lancedb.js'
 import { handlePrePrompt } from '../src/hooks/pre-prompt.js'
+import { loadCredentials } from '../src/lib/anthropic.js'
 import type { UserPromptSubmitInput } from '../src/lib/types.js'
+
+const hasAnthropicAuth = !!(
+  process.env.ANTHROPIC_API_KEY ||
+  process.env.OPENCODE_API_KEY ||
+  process.env.ANTHROPIC_AUTH_TOKEN ||
+  loadCredentials()
+)
 
 const embeddingAvailability = await checkEmbeddingAvailability(TEST_CONFIG, { timeoutMs: 800 })
 const hasEmbeddings = embeddingAvailability.available
@@ -160,7 +168,7 @@ describe('Injection E2E', () => {
   })
 
   describe('Pre-Prompt Hook Integration', () => {
-    it.skipIf(!hasEmbeddings)(`should inject context for matching memories${embeddingSkipSuffix}`, async () => {
+    it.skipIf(!hasEmbeddings || !hasAnthropicAuth)(`should inject context for matching memories${embeddingSkipSuffix}`, async () => {
       // Pre-populate with known records
       const commandRecord = createMockCommandRecord({
         command: 'pnpm prisma migrate deploy',

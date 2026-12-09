@@ -121,7 +121,10 @@ export const RECORD_TYPE_DEFINITIONS: Record<string, RecordTypeDefinition> = {
       required: ['type', 'what', 'where', 'evidence', 'confidence', 'sourceExcerpt'],
       properties: {
         type: { const: 'discovery' },
-        what: { type: 'string' },
+        what: {
+          type: 'string',
+          description: 'One atomic, settled finding. Omit tentative "planned fix", "next step", "work in progress", or "cause not established" clauses.'
+        },
         where: { type: 'string' },
         evidence: { type: 'string' },
         confidence: { type: 'string', enum: ['verified', 'inferred', 'tentative'] },

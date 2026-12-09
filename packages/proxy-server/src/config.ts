@@ -9,6 +9,7 @@ import {
 } from './maintenance-scheduler.js'
 import {
   DEFAULT_OPENROUTER_BASE_URL,
+  DEFAULT_OPENROUTER_EMBEDDING_MODEL,
   DEFAULT_OPENROUTER_TIMEOUT_MS
 } from './openrouter-embed.js'
 import {
@@ -41,6 +42,11 @@ export interface ProxyServerConfig {
   openRouterApiKey?: string
   openRouterBaseUrl: string
   openRouterProvider?: Record<string, unknown>
+  embeddingApiKey?: string
+  embeddingBaseUrl?: string
+  embeddingModel?: string
+  /** True when using a direct OpenAI-compatible embedding endpoint (e.g. DeepInfra) instead of OpenRouter routing/user keys. */
+  directEmbedding?: boolean
   aiProxyInternalUrl: string
   memoryProxyApiKey: string
   sessionIdleMs: number
@@ -163,6 +169,51 @@ export function loadProxyServerConfig(
   const openRouterBaseUrl = validateHttpUrl('OPENROUTER_BASE_URL', rawOpenRouterBaseUrl)
   const openRouterProvider = parseOptionalJsonObject('OPENROUTER_PROVIDER', env.OPENROUTER_PROVIDER)
 
+  const explicitEmbeddingBaseUrl = env.EMBEDDING_BASE_URL?.trim() || undefined
+  const explicitEmbeddingApiKey = env.EMBEDDING_API_KEY?.trim() || undefined
+  const rawDirectEmbedding = env.EMBEDDING_DIRECT?.trim().toLowerCase()
+  if (
+    rawDirectEmbedding !== undefined
+    && rawDirectEmbedding.length > 0
+    && !['0', '1', 'true', 'false'].includes(rawDirectEmbedding)
+  ) {
+    throw new ProxyConfigError(
+      `Invalid EMBEDDING_DIRECT: expected boolean (true/false/1/0), got "${env.EMBEDDING_DIRECT}"`
+    )
+  }
+  const hasExplicitDirectVar = Boolean(explicitEmbeddingBaseUrl || explicitEmbeddingApiKey)
+  if ((rawDirectEmbedding === '0' || rawDirectEmbedding === 'false') && hasExplicitDirectVar) {
+    throw new ProxyConfigError(
+      'Invalid embedding config: EMBEDDING_DIRECT=false cannot be combined with EMBEDDING_BASE_URL or EMBEDDING_API_KEY'
+    )
+  }
+  const directEmbedding =
+    rawDirectEmbedding === '1' || rawDirectEmbedding === 'true'
+      ? true
+      : rawDirectEmbedding === '0' || rawDirectEmbedding === 'false'
+        ? false
+        : hasExplicitDirectVar
+
+  let embeddingBaseUrl: string
+  let embeddingApiKey: string | undefined
+  if (directEmbedding) {
+    if (!explicitEmbeddingBaseUrl) {
+      throw new ProxyConfigError('Invalid embedding config: direct embedding mode requires EMBEDDING_BASE_URL')
+    }
+    if (!explicitEmbeddingApiKey) {
+      throw new ProxyConfigError('Invalid embedding config: direct embedding mode requires EMBEDDING_API_KEY')
+    }
+    embeddingBaseUrl = validateHttpUrl('EMBEDDING_BASE_URL', explicitEmbeddingBaseUrl)
+    embeddingApiKey = explicitEmbeddingApiKey
+  } else {
+    embeddingBaseUrl = openRouterBaseUrl
+    embeddingApiKey = openRouterApiKey
+  }
+  const embeddingModel =
+    env.EMBEDDING_MODEL?.trim()
+    || env.OPENROUTER_EMBEDDING_MODEL?.trim()
+    || DEFAULT_OPENROUTER_EMBEDDING_MODEL
+
   const rawAiProxyInternalUrl = env.AI_PROXY_INTERNAL_URL?.trim() || ''
   const aiProxyInternalUrl = rawAiProxyInternalUrl.length > 0
     ? validateHttpUrl('AI_PROXY_INTERNAL_URL', rawAiProxyInternalUrl)
@@ -231,6 +282,10 @@ export function loadProxyServerConfig(
     ...(openRouterApiKey ? { openRouterApiKey } : {}),
     openRouterBaseUrl,
     ...(openRouterProvider ? { openRouterProvider } : {}),
+    ...(embeddingApiKey ? { embeddingApiKey } : {}),
+    embeddingBaseUrl,
+    embeddingModel,
+    directEmbedding,
     aiProxyInternalUrl,
     memoryProxyApiKey,
     sessionIdleMs,

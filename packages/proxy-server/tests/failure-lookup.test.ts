@@ -429,4 +429,56 @@ describe('failure-lookup.ts — deterministic <50ms failed-Bash lookup', () => {
       pool.closeAll()
     }
   })
+
+  it('excludes command records and ignores command-head-only token overlap on unrelated failures', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+
+    try {
+      const adapters = createNamespaceAdapters({
+        namespace: 'fail_no_cmd_ns',
+        dbPool: pool,
+        vectorCache
+      })
+
+      await adapters.store.insert({
+        id: 'cmd-backfill-1',
+        type: 'command',
+        command: 'ssh cproxy@10.0.6.22 /home/cproxy/.bun/bin/bun run /opt/ai-proxy/scripts/backfill-attribution.ts',
+        exitCode: 0,
+        outcome: 'success',
+        resolution: 'Set DB_PATH when targeting personal DB',
+        context: { cwd: '/mnt/Programming/ai-proxy', intent: 'backfill attribution on VPS', project: 'repo:ai-proxy' },
+        scope: 'project',
+        project: 'repo:ai-proxy',
+        timestamp: 1000,
+        embedding: unitBasis(1)
+      })
+      await adapters.store.insert({
+        id: 'warn-ssh-1',
+        type: 'warning',
+        avoid: 'Running ssh cproxy@10.0.6.22 bun scripts without process.exit(0)',
+        useInstead: 'End scripts with process.exit(0)',
+        reason: 'Event loop timer hangs SSH session',
+        severity: 'warning',
+        scope: 'project',
+        project: 'repo:ai-proxy',
+        timestamp: 2000,
+        embedding: unitBasis(2)
+      })
+
+      const res = await runFailedBashLookup({
+        store: adapters.store,
+        settingsStore: adapters.settingsStore,
+        toolName: 'Bash',
+        command: 'ssh cproxy@10.0.6.22 /home/cproxy/.bun/bin/bun -e "SELECT active FROM users"',
+        errorText: 'Exit code 1\nSQLiteError: no such column: active',
+        cwd: '/mnt/Programming/ai-proxy'
+      })
+      expect(res.matchedIds).toEqual([])
+    } finally {
+      pool.closeAll()
+    }
+  })
 })

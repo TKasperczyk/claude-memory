@@ -407,6 +407,23 @@ export async function runPromptRetrieval(
     }
   }
 
+  if (!adapters.store.hasActiveRecords()) {
+    const durationMs = recordTelemetrySafe('no_matches', {
+      pipeline: 'short-circuit',
+      abstainReason: 'empty_store'
+    })
+    return {
+      context: '',
+      injectedIds: [],
+      injectedRecords: [],
+      status: 'no_matches',
+      pipeline: 'short-circuit',
+      abstainReason: 'empty_store',
+      settings: persisted,
+      durationMs
+    }
+  }
+
   const defaultPipeline = 'stage2-rerank'
 
   const nowBeforeSearch = clock.now()

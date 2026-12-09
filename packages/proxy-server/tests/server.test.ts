@@ -3977,4 +3977,166 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
     expect(embeddedQueries).toHaveLength(0)
     expect(rerankPrompts).toHaveLength(0)
   })
+
+  it('ignores per-user X-Memory-OpenRouter-Key and omits OpenRouter provider payload in direct embedding mode', async () => {
+    const tmpDir = makeTempDir()
+    const dbDir = path.join(tmpDir, 'data')
+    fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 })
+
+    const seenEmbedRequests: Array<{ url: string; auth: string; body: Record<string, unknown> }> = []
+    const server = createSidecarServer(
+      loadProxyServerConfig({
+        MEMORY_DATA_DIR: dbDir,
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        EMBEDDING_BASE_URL: 'https://api.deepinfra.com/v1/openai',
+        EMBEDDING_MODEL: 'Qwen/Qwen3-Embedding-8B',
+        EMBEDDING_API_KEY: 'sk-di-server-only'
+      }),
+      {
+        llm: {
+          async complete() {
+            return {
+              toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+              usage: { inputTokens: 40, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+              stopReason: 'tool_use'
+            }
+          }
+        },
+        fetchFn: async (input, init) => {
+          const url = String(input)
+          const headers = init?.headers as Record<string, string> | undefined
+          seenEmbedRequests.push({
+            url,
+            auth: String(headers?.Authorization ?? ''),
+            body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          })
+          return Response.json({ data: [{ index: 0, embedding: unitBasis(0, DEFAULT_SERVER_EMBEDDING_DIM) }] })
+        }
+      }
+    )
+    runningServers.push(server)
+
+    const adapters = createNamespaceAdapters({
+      namespace: 'ns_direct_embed',
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embeddingDim: DEFAULT_SERVER_EMBEDDING_DIM
+    })
+    await adapters.store.insert({
+      id: 'mem-direct-1',
+      type: 'discovery',
+      what: 'Direct DeepInfra embedding uses Qwen/Qwen3-Embedding-8B without OpenRouter routing',
+      where: 'openrouter-embed.ts',
+      evidence: 'probe',
+      confidence: 'verified',
+      scope: 'global',
+      project: '',
+      timestamp: 1000,
+      embedding: unitBasis(0, DEFAULT_SERVER_EMBEDDING_DIM)
+    })
+
+    const res = await server.handleRequest(new Request('http://localhost/v1/memory/prepare', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_direct_embed',
+        'X-Memory-User-Id': '42',
+        'X-Memory-OpenRouter-Key': 'sk-or-v1-stale-user-key',
+        'X-Memory-Has-OpenRouter-Key': '1',
+        'X-Memory-Wire-Format': 'raw',
+        'X-Memory-Provider': 'anthropic',
+        'X-Memory-Path': '/v1/messages',
+        'X-Memory-Session-Id': 'sess-direct-embed',
+        'X-Memory-Headers': JSON.stringify({ 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' })
+      },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: '<env>\nWorking directory: /mnt/Programming/app\n</env>' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'How does direct DeepInfra embedding work?' }] }]
+      })
+    }))
+
+    expect(res.status).toBe(200)
+    expect(seenEmbedRequests).toHaveLength(1)
+    expect(seenEmbedRequests[0]!.url).toBe('https://api.deepinfra.com/v1/openai/embeddings')
+    expect(seenEmbedRequests[0]!.auth).toBe('Bearer sk-di-server-only')
+    expect(seenEmbedRequests[0]!.body.model).toBe('Qwen/Qwen3-Embedding-8B')
+    expect(seenEmbedRequests[0]!.body.encoding_format).toBe('float')
+    expect(seenEmbedRequests[0]!.body.provider).toBeUndefined()
+
+    // Direct mode fails fast if embeddingBaseUrl or embeddingApiKey is missing (never falls back to OpenRouter)
+    expect(() =>
+      createSidecarServer({
+        ...loadProxyServerConfig({
+          MEMORY_DATA_DIR: path.join(tmpDir, 'data-partial-direct'),
+          OPENROUTER_API_KEY: 'sk-or-never-send-to-deepinfra'
+        }),
+        directEmbedding: true,
+        embeddingBaseUrl: 'https://api.deepinfra.com/v1/openai',
+        embeddingApiKey: undefined
+      })
+    ).toThrow()
+
+    // Unconfigured reranker (no deps.llm, no AI_PROXY_INTERNAL_URL / MEMORY_PROXY_API_KEY) falls back to Stage-1 MMR
+    const noLlmDir = path.join(tmpDir, 'data-no-llm')
+    fs.mkdirSync(noLlmDir, { recursive: true, mode: 0o700 })
+    const noLlmServer = createSidecarServer(
+      loadProxyServerConfig({
+        MEMORY_DATA_DIR: noLlmDir,
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        EMBEDDING_BASE_URL: 'https://api.deepinfra.com/v1/openai',
+        EMBEDDING_MODEL: 'Qwen/Qwen3-Embedding-8B',
+        EMBEDDING_API_KEY: 'sk-di-server-only'
+      }),
+      {
+        fetchFn: async () =>
+          Response.json({ data: [{ index: 0, embedding: unitBasis(0, DEFAULT_SERVER_EMBEDDING_DIM) }] })
+      }
+    )
+    runningServers.push(noLlmServer)
+    const noLlmAdapters = createNamespaceAdapters({
+      namespace: 'ns_no_llm',
+      dbPool: noLlmServer.dbPool,
+      vectorCache: noLlmServer.vectorCache,
+      embeddingDim: DEFAULT_SERVER_EMBEDDING_DIM
+    })
+    await noLlmAdapters.store.insert({
+      id: 'mem-no-llm-1',
+      type: 'discovery',
+      what: 'Unconfigured reranker server still injects strong Stage-1 MMR match',
+      where: 'server.ts',
+      evidence: 'test',
+      confidence: 'verified',
+      scope: 'global',
+      project: '',
+      timestamp: 1000,
+      embedding: unitBasis(0, DEFAULT_SERVER_EMBEDDING_DIM)
+    })
+    const noLlmRes = await noLlmServer.handleRequest(new Request('http://localhost/v1/memory/prepare', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+        'X-Memory-Namespace': 'ns_no_llm',
+        'X-Memory-Wire-Format': 'raw',
+        'X-Memory-Provider': 'anthropic',
+        'X-Memory-Path': '/v1/messages',
+        'X-Memory-Session-Id': 'sess-no-llm',
+        'X-Memory-Headers': JSON.stringify({ 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' })
+      },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-5',
+        stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: [{ type: 'text', text: '<env>\nWorking directory: /mnt/Programming/app\n</env>' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'How does unconfigured reranker Stage-1 MMR behave?' }] }]
+      })
+    }))
+    expect(noLlmRes.status).toBe(200)
+    expect(noLlmRes.headers.get('X-Memory-Modified')).toBe('1')
+    expect(JSON.parse(noLlmRes.headers.get('X-Memory-Injected-Ids') || '[]')).toEqual(['mem-no-llm-1'])
+  })
 })

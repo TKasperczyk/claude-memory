@@ -23,6 +23,8 @@ export interface OpenRouterEmbedderOptions {
   dimensions?: number
   defaultApiKey?: string
   provider?: Record<string, unknown>
+  /** When false, omit OpenRouter-only `provider` routing payload (for direct OpenAI-compatible endpoints like DeepInfra). Defaults to true. */
+  includeProvider?: boolean
   timeoutMs?: number
   referer?: string
   title?: string
@@ -157,7 +159,8 @@ export function createOpenRouterEmbedder(
   const defaultDimensions = config.dimensions ?? DEFAULT_SERVER_EMBEDDING_DIM
   const defaultTimeoutMs = resolvePositiveTimeoutMs(config.timeoutMs, DEFAULT_OPENROUTER_TIMEOUT_MS)
   const fetchFn: FetchLike = config.fetchFn ?? fetch
-  const enforcedProvider = buildOpenRouterProviderConfig(config.provider)
+  const includeProvider = config.includeProvider !== false
+  const enforcedProvider = includeProvider ? buildOpenRouterProviderConfig(config.provider) : undefined
 
   if (!Number.isInteger(defaultDimensions) || defaultDimensions <= 0) {
     throw new Error(`Invalid OpenRouter embedding dimensions: ${defaultDimensions}`)
@@ -193,11 +196,11 @@ export function createOpenRouterEmbedder(
         headers['X-Title'] = config.title
       }
 
-      const requestBody = {
+      const requestBody: Record<string, unknown> = {
         model,
         input: texts,
         dimensions: targetDim,
-        provider: enforcedProvider
+        ...(enforcedProvider ? { provider: enforcedProvider } : { encoding_format: 'float' })
       }
 
       const outcome = await withTimeout(

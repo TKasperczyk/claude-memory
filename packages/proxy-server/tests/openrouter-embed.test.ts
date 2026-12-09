@@ -327,4 +327,34 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
       ).rejects.toThrow(/timed out after 30ms/)
     }
   })
+
+  it('supports direct OpenAI-compatible embedding mode without OpenRouter provider payload', async () => {
+    let capturedUrl = ''
+    let capturedBody: Record<string, unknown> = {}
+    let capturedAuth = ''
+    const embedder = createOpenRouterEmbedder({
+      baseUrl: 'https://api.deepinfra.com/v1/openai',
+      model: 'Qwen/Qwen3-Embedding-8B',
+      defaultApiKey: 'sk-di-server-secret',
+      includeProvider: false,
+      fetchFn: async (input, init) => {
+        capturedUrl = String(input)
+        capturedAuth = String((init?.headers as Record<string, string>)?.Authorization ?? '')
+        capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        return new Response(
+          JSON.stringify({ data: [{ index: 0, embedding: makeVector(DIM, i => (i === 0 ? 3 : 4)) }] }),
+          { status: 200 }
+        )
+      }
+    })
+
+    const [vec] = await embedder.embed(['direct deepinfra probe'])
+    expect(vec).toHaveLength(DIM)
+    expect(capturedUrl).toBe('https://api.deepinfra.com/v1/openai/embeddings')
+    expect(capturedAuth).toBe('Bearer sk-di-server-secret')
+    expect(capturedBody.model).toBe('Qwen/Qwen3-Embedding-8B')
+    expect(capturedBody.dimensions).toBe(DIM)
+    expect(capturedBody.encoding_format).toBe('float')
+    expect(capturedBody.provider).toBeUndefined()
+  })
 })

@@ -2374,8 +2374,28 @@ describe('F7: Stage-0 / Stage-1 / Stage-2 Retrieval Pipeline', () => {
 
   it('F7-T2-01: Stage-0 boundary never skips short technical prompts with ?, backticks, file paths, --flags, or URLs', async () => {
     const ns = 'ns-f7-t2-01'
-    const { openRouter, sidecar } = await startFixtureSidecar({
+    const { anthropic, openRouter, sidecar } = await startFixtureSidecar({
       prefix: 'cm-f7-201-',
+    })
+
+    // Seed one active record so empty-store short-circuit does not bypass Stage-0
+    await seedMemoriesViaObserve({
+      sidecar,
+      anthropic,
+      namespace: ns,
+      cwd: '/Users/dev/work/stage0-check',
+      records: [
+        {
+          type: 'discovery',
+          scope: 'global',
+          project: '',
+          what: 'Stage-0 boundary fixture seed record',
+          where: 'src/db.ts',
+          evidence: 'test seed',
+          confidence: 'verified',
+          sourceExcerpt: 'Stage-0 boundary fixture seed record',
+        },
+      ],
     })
 
     const mustNotSkip = [
@@ -2456,7 +2476,7 @@ describe('F7: Stage-0 / Stage-1 / Stage-2 Retrieval Pipeline', () => {
     expect(res.data.body).toContain('ZephyrGateway')
   })
 
-  it('F7-T2-03: Stage-2 Haiku 500 error and timeout fall back cleanly to local MMR + gating without returning 500', async () => {
+  it('F7-T2-03: Stage-2 Haiku 500 error and timeout fail closed cleanly without returning 500 or injecting un-reranked Stage-1 hits', async () => {
     const ns = 'ns-f7-t2-03'
     const openRouter = trackOpenRouter(
       startMockOpenRouterServer({
@@ -2487,7 +2507,7 @@ describe('F7: Stage-0 / Stage-1 / Stage-2 Retrieval Pipeline', () => {
       ],
     })
 
-    // Case 1: Haiku returns 500 -> local MMR fallback injects strong cosine+BM25 match
+    // Case 1: Haiku returns 500 -> fails closed with 200 and zero un-reranked injection
     anthropic.enqueueResponse({ status: 500 })
     const p1 = buildAnthropicMessagesPayload({
       cwd: '/Users/dev/work/mmr-fallback',
@@ -2502,10 +2522,10 @@ describe('F7: Stage-0 / Stage-1 / Stage-2 Retrieval Pipeline', () => {
       rawBody: p1.rawBody,
     })
     expect(r1.status).toBe(200)
-    expect(r1.data.modified).toBe(true)
-    expect(r1.data.body).toContain('QuasarWorker')
+    expect(r1.data.modified).toBe(false)
+    expect(r1.data.injectedCount).toBe(0)
 
-    // Case 2: Haiku stalls past rerank timeout -> sidecar returns 200 without hanging forever
+    // Case 2: Haiku stalls past rerank timeout -> sidecar fails closed cleanly without hanging forever
     anthropic.enqueueResponse({ latencyMs: 4500, toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } } })
     const p2 = buildAnthropicMessagesPayload({
       cwd: '/Users/dev/work/mmr-fallback',
@@ -2520,6 +2540,8 @@ describe('F7: Stage-0 / Stage-1 / Stage-2 Retrieval Pipeline', () => {
       rawBody: p2.rawBody,
     })
     expect(r2.status).toBe(200)
+    expect(r2.data.modified).toBe(false)
+    expect(r2.data.injectedCount).toBe(0)
   })
 
   it('F7-T2-04: below Stage-1 floor (similarity < 0.45 and weak BM25 < 2.5) abstains at Stage-1 with 0 Stage-2 Haiku calls', async () => {

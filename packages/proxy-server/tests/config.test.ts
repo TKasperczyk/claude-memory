@@ -115,4 +115,39 @@ describe('config.ts — ProxyServerConfig env loading & validation', () => {
       expect(() => loadProxyServerConfig(env)).toThrow(ProxyConfigError)
     }
   })
+
+  it('parses direct embedding configuration without affecting default OpenRouter mode', () => {
+    const openRouterCfg = loadProxyServerConfig({
+      OPENROUTER_API_KEY: 'sk-or-default',
+      OPENROUTER_BASE_URL: 'https://openrouter.ai/api/v1'
+    })
+    expect(openRouterCfg.directEmbedding).toBe(false)
+    expect(openRouterCfg.embeddingBaseUrl).toBe('https://openrouter.ai/api/v1')
+    expect(openRouterCfg.embeddingApiKey).toBe('sk-or-default')
+    expect(openRouterCfg.embeddingModel).toBe('qwen/qwen3-embedding-8b')
+
+    const directCfg = loadProxyServerConfig({
+      OPENROUTER_API_KEY: 'sk-or-unused',
+      EMBEDDING_BASE_URL: 'https://api.deepinfra.com/v1/openai',
+      EMBEDDING_MODEL: 'Qwen/Qwen3-Embedding-8B',
+      EMBEDDING_API_KEY: 'sk-di-secret'
+    })
+    expect(directCfg.directEmbedding).toBe(true)
+    expect(directCfg.embeddingBaseUrl).toBe('https://api.deepinfra.com/v1/openai')
+    expect(directCfg.embeddingApiKey).toBe('sk-di-secret')
+    expect(directCfg.embeddingModel).toBe('Qwen/Qwen3-Embedding-8B')
+
+    // Reject partial or contradictory direct embedding configuration so credentials never leak cross-provider
+    const partialDirectCases: Array<Record<string, string>> = [
+      { EMBEDDING_BASE_URL: 'https://api.deepinfra.com/v1/openai', OPENROUTER_API_KEY: 'sk-or-only' },
+      { EMBEDDING_API_KEY: 'sk-di-only', OPENROUTER_BASE_URL: 'https://openrouter.ai/api/v1' },
+      { EMBEDDING_DIRECT: 'true', OPENROUTER_API_KEY: 'sk-or-only' },
+      { EMBEDDING_DIRECT: 'false', EMBEDDING_BASE_URL: 'https://api.deepinfra.com/v1/openai', EMBEDDING_API_KEY: 'sk-di-secret' },
+      { EMBEDDING_DIRECT: 'maybe' },
+      { EMBEDDING_BASE_URL: 'ftp://bad.example', EMBEDDING_API_KEY: 'sk-di-secret' }
+    ]
+    for (const env of partialDirectCases) {
+      expect(() => loadProxyServerConfig(env)).toThrow(ProxyConfigError)
+    }
+  })
 })

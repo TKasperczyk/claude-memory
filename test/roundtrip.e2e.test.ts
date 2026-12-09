@@ -141,7 +141,7 @@ describe('Round-Trip E2E', () => {
     })
   })
 
-  describe.skipIf(!hasEmbeddings)('Edge Cases', () => {
+  describe.skipIf(!hasEmbeddings || !hasAnthropicAuth)('Edge Cases', () => {
     it('should prioritize exact keyword matches', async () => {
       // Insert a record with specific keyword
       const record: CommandRecord = {

@@ -400,7 +400,7 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       })
       expect(signalRes.status).toBe('no_matches')
       expect(signalRes.injectedIds).toEqual([])
-      expect(signalRes.telemetry?.rerankerFallback).toBe(true)
+      expect(signalRes.telemetry?.rerankerFallback).toBe(false)
       expect(signalRes.telemetry?.rerankerAbstained).toBe(true)
       expect(signalRes.telemetry?.abstainReason).toBe('embedding_unavailable')
 
@@ -430,8 +430,8 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       expect(rerankedSignalRes.telemetry?.rerankerCalled).toBe(true)
       expect(rerankedSignalRes.telemetry?.rerankerFallback).toBe(false)
 
-      // When embeddings SUCCEED and only the reranker is unavailable, preserve exact signal-BM25
-      // hits even when vector similarity is below minSemanticSimilarity.
+      // When embeddings SUCCEED and only the reranker is unavailable, fail closed instead of
+      // injecting un-reranked Stage-1 hits.
       const orthogonalEmbedder: EmbeddingClient = {
         dimensions: DIM,
         async embed(texts) {
@@ -449,9 +449,10 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         turns: [],
         cwd: '/srv/infra'
       })
-      expect(healthyEmbedRerankFailRes.status).toBe('injected')
-      expect(healthyEmbedRerankFailRes.injectedIds).toEqual(['fb-rec-1'])
-      expect(healthyEmbedRerankFailRes.telemetry?.rerankerFallback).toBe(true)
+      expect(healthyEmbedRerankFailRes.status).toBe('no_matches')
+      expect(healthyEmbedRerankFailRes.injectedIds).toEqual([])
+      expect(healthyEmbedRerankFailRes.telemetry?.rerankerFallback).toBe(false)
+      expect(healthyEmbedRerankFailRes.telemetry?.rerankerAbstained).toBe(true)
 
       // Pre-aborted signal returns status: 'aborted' with 0 embed/LLM calls
       let abortedEmbedCalled = false
@@ -517,9 +518,10 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         retrievalBudgetMs: 1100
       })
       const elapsed = Date.now() - startWall
-      expect(budgetRes.status).toBe('injected')
-      expect(budgetRes.injectedIds).toEqual(['fb-rec-1'])
-      expect(budgetRes.telemetry?.rerankerFallback).toBe(true)
+      expect(budgetRes.status).toBe('no_matches')
+      expect(budgetRes.injectedIds).toEqual([])
+      expect(budgetRes.telemetry?.rerankerFallback).toBe(false)
+      expect(budgetRes.telemetry?.rerankerAbstained).toBe(true)
       expect(elapsed).toBeLessThan(1100)
 
       // Arrival-based deadline exhausted (requestStartMs + retrievalBudgetMs <= now) skips retrieval cleanly with 0 embed/LLM calls
@@ -584,8 +586,10 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         retrievalBudgetMs: 900
       })
       const skewElapsed = Date.now() - skewStartWall
-      expect(skewRes.status).toBe('injected')
-      expect(skewRes.telemetry?.rerankerFallback).toBe(true)
+      expect(skewRes.status).toBe('no_matches')
+      expect(skewRes.injectedIds).toEqual([])
+      expect(skewRes.telemetry?.rerankerFallback).toBe(false)
+      expect(skewRes.telemetry?.rerankerAbstained).toBe(true)
       expect(skewElapsed).toBeLessThan(900)
 
       // Late completion past arrival deadline returns aborted instead of injected so server never commits late
@@ -672,6 +676,23 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
 
       // Force an unhandled storage error inside retrieveContextCore (loading active_sessions)
       // containing a secret key, Bearer token, absolute path, and SQLITE_* code.
+      const sanitAdapters = createNamespaceAdapters({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache
+      })
+      await sanitAdapters.store.insert({
+        id: 'err-sanit-seed',
+        type: 'discovery',
+        what: 'Database recovery uses WAL replay',
+        where: 'db.ts',
+        evidence: 'test',
+        confidence: 'verified',
+        scope: 'global',
+        project: '',
+        timestamp: 1000,
+        embedding: unitBasis(1)
+      })
       const db = pool.getDb(ns)
       const origQuery = db.query.bind(db)
       const secretKey = 'sk-or-v1-supersecret987654'
@@ -850,10 +871,13 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       expect(rerankCalls).toBe(0)
       expect(skipped.telemetry?.embedOutcome).toBe('ok')
       expect(skipped.telemetry?.rerankerCalled).toBe(false)
-      expect(skipped.telemetry?.rerankerFallback).toBe(true)
+      expect(skipped.telemetry?.rerankerFallback).toBe(false)
       expect(skipped.telemetry?.rerankBudgetMs).toBe(1_000)
       expect(skipped.telemetry?.rerankOutcome).toBe('skipped_budget')
-      expect(skipped.status).toBe('injected')
+      expect(skipped.telemetry?.rerankerAbstained).toBe(true)
+      expect(skipped.telemetry?.abstainReason).toBe('skipped_budget')
+      expect(skipped.status).toBe('no_matches')
+      expect(skipped.injectedIds).toEqual([])
 
       // 3. Embedding timeout vs HTTP error attribution in persisted retrieval_telemetry
       nowMs = 30_000
@@ -958,7 +982,7 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         clock
       })
       expect(invalidIdx.telemetry?.rerankOutcome).toBe('invalid_output')
-      expect(invalidIdx.telemetry?.rerankerFallback).toBe(true)
+      expect(invalidIdx.telemetry?.rerankerFallback).toBe(false)
       expect(invalidIdx.telemetry?.stage2RerankMs).toBe(45)
 
       // 6. Real reranker timeout still records stage2RerankMs (not undefined) alongside rerankOutcome: 'timeout'
@@ -1008,6 +1032,50 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       expect(payloads[6]).toMatchObject({ embedOutcome: 'ok', rerankOutcome: 'invalid_output' })
       expect(payloads[7]).toMatchObject({ embedOutcome: 'ok', rerankOutcome: 'timeout' })
       expect(observedRerankTimeout).toBeUndefined()
+    } finally {
+      pool.closeAll()
+    }
+  })
+
+  it('short-circuits empty namespaces before calling embedder or reranker', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+
+    try {
+      let embedCalls = 0
+      let llmCalls = 0
+      const res = await runPromptRetrieval({
+        namespace: 'ret_empty_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: {
+          dimensions: DIM,
+          async embed(texts) {
+            embedCalls += 1
+            return texts.map(() => new Float32Array(unitBasis(0)))
+          }
+        },
+        llm: {
+          async complete() {
+            llmCalls += 1
+            return {
+              toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [] } },
+              usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+            }
+          }
+        },
+        sessionId: 'sess-empty-1',
+        project: 'repo:new-colleague',
+        prompt: 'Explain how the billing service authenticates requests',
+        turns: []
+      })
+      expect(res.status).toBe('no_matches')
+      expect(res.pipeline).toBe('short-circuit')
+      expect(res.abstainReason).toBe('empty_store')
+      expect(res.injectedIds).toEqual([])
+      expect(embedCalls).toBe(0)
+      expect(llmCalls).toBe(0)
     } finally {
       pool.closeAll()
     }

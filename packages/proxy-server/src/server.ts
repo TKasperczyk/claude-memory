@@ -10,7 +10,7 @@ import {
   type IdGenerator,
   type LlmTransport
 } from '@claude-memory/core'
-import type { ProxyServerConfig } from './config.js'
+import { ProxyConfigError, type ProxyServerConfig } from './config.js'
 import {
   DatabasePoolClosedError,
   InvalidNamespaceError,
@@ -156,12 +156,28 @@ export function createSidecarServer(
     Math.trunc(deps.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS)
   )
 
+  const directEmbedding = Boolean(config.directEmbedding)
+  const serverEmbedApiKey = directEmbedding
+    ? config.embeddingApiKey?.trim() || undefined
+    : (config.embeddingApiKey ?? config.openRouterApiKey)
+  const embedBaseUrl = directEmbedding
+    ? config.embeddingBaseUrl?.trim() || undefined
+    : (config.embeddingBaseUrl ?? config.openRouterBaseUrl)
+  if (directEmbedding && (!embedBaseUrl || !serverEmbedApiKey)) {
+    throw new ProxyConfigError(
+      'Direct embedding mode requires both embeddingBaseUrl and embeddingApiKey'
+    )
+  }
+  const embedModel = config.embeddingModel
+
   const baseEmbedder =
     deps.baseEmbedder
     ?? createOpenRouterEmbedder({
-      baseUrl: config.openRouterBaseUrl,
-      defaultApiKey: config.openRouterApiKey,
-      ...(config.openRouterProvider ? { provider: config.openRouterProvider } : {}),
+      baseUrl: embedBaseUrl!,
+      ...(embedModel ? { model: embedModel } : {}),
+      defaultApiKey: serverEmbedApiKey,
+      includeProvider: !directEmbedding,
+      ...(!directEmbedding && config.openRouterProvider ? { provider: config.openRouterProvider } : {}),
       dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
       timeoutMs: config.openRouterTimeoutMs,
       fetchFn: deps.fetchFn
@@ -196,6 +212,10 @@ export function createSidecarServer(
       timeoutMs: config.llmTimeoutMs,
       fetchFn: deps.fetchFn
     })
+  const retrievalLlm =
+    deps.llm || (config.aiProxyInternalUrl.trim() && config.memoryProxyApiKey.trim())
+      ? llm
+      : undefined
 
   const apiKeyRegistry = new NamespaceApiKeyRegistry()
   let maintenanceScheduler!: MaintenanceScheduler
@@ -205,7 +225,7 @@ export function createSidecarServer(
     vectorCache,
     baseEmbedder,
     llm,
-    defaultOpenRouterApiKey: config.openRouterApiKey,
+    defaultOpenRouterApiKey: serverEmbedApiKey,
     apiKeyRegistry,
     idleMs: config.sessionIdleMs,
     sweepIntervalMs: config.idleSweepIntervalMs,
@@ -221,9 +241,10 @@ export function createSidecarServer(
     vectorCache,
     baseEmbedder,
     llm,
-    defaultOpenRouterApiKey: config.openRouterApiKey,
+    defaultOpenRouterApiKey: serverEmbedApiKey,
     apiKeyRegistry,
-    resolveOpenRouterApiKey: (ns) => apiKeyRegistry.resolveForNamespace(ns),
+    resolveOpenRouterApiKey: (ns) =>
+      directEmbedding ? serverEmbedApiKey : apiKeyRegistry.resolveForNamespace(ns),
     initialDelayMs: config.maintenanceInitialDelayMs,
     intervalMs: config.maintenanceIntervalMs,
     hasExplicitIntervalOverride: Boolean(config.hasExplicitMaintenanceIntervalOverride),
@@ -253,6 +274,14 @@ export function createSidecarServer(
       req.headers.get('x-memory-user-id')?.trim()
       || bodyUserId?.trim()
       || 'anonymous'
+    if (directEmbedding) {
+      return {
+        userId,
+        userKey: undefined,
+        callTimeKey: serverEmbedApiKey,
+        hasKeySignal: Boolean(serverEmbedApiKey?.trim())
+      }
+    }
     const headerHasKey = parseHasOpenRouterKeyHeader(req.headers)
     const hasKeySignal = headerHasKey !== undefined ? headerHasKey : bodyHasKey
     const rawUserKey =
@@ -265,13 +294,13 @@ export function createSidecarServer(
       return {
         userId,
         userKey: undefined,
-        callTimeKey: config.openRouterApiKey,
+        callTimeKey: serverEmbedApiKey,
         hasKeySignal: false
       }
     }
 
     if (rawUserKey) {
-      const isUserPersonalKey = rawUserKey !== config.openRouterApiKey?.trim()
+      const isUserPersonalKey = rawUserKey !== serverEmbedApiKey?.trim()
       if (isUserPersonalKey) {
         observer.setNamespaceApiKey(namespace, rawUserKey, userId)
       }
@@ -286,7 +315,7 @@ export function createSidecarServer(
     return {
       userId,
       userKey: undefined,
-      callTimeKey: config.openRouterApiKey,
+      callTimeKey: serverEmbedApiKey,
       hasKeySignal
     }
   }
@@ -481,7 +510,7 @@ export function createSidecarServer(
         dbPool,
         vectorCache,
         baseEmbedder,
-        llm,
+        llm: retrievalLlm,
         injectionStore,
         observer,
         clock
@@ -505,11 +534,11 @@ export function createSidecarServer(
       url,
       namespace,
       openRouterApiKey: resolvedKeys.callTimeKey,
-      serverHasOpenRouterKey: Boolean(config.openRouterApiKey?.trim()),
+      serverHasOpenRouterKey: Boolean(serverEmbedApiKey?.trim()),
       dbPool,
       vectorCache,
       baseEmbedder,
-      llm,
+      llm: retrievalLlm,
       getInProgressExtractionCount: (ns) => observer.getInProgressExtractionCount(ns),
       isMaintenanceRunning: (ns) => maintenanceScheduler.isRunning(ns),
       ...(config.hasExplicitMaintenanceIntervalOverride

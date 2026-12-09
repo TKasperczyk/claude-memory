@@ -186,7 +186,7 @@ describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () =>
     expect(res.telemetry?.abstainReason).toBe('all_candidates_suppressed')
   })
 
-  it('falls back safely to strict local thresholds when Stage-2 reranker times out or returns null', async () => {
+  it('abstains cleanly (fail-closed) when Stage-2 reranker is unavailable', async () => {
     const strongRec = makeRec('eeee5555-5555-4555-8555-555555555555', 'High confidence memory', 0.95)
     const weakRec = makeRec('ffff6666-6666-4666-8666-666666666666', 'Low similarity memory', 0.48)
 
@@ -206,11 +206,13 @@ describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () =>
       { projectRoot: '/repo/demo', settingsOverride: STAGE2_SETTINGS }
     )
 
-    expect(res.telemetry?.rerankerFallback).toBe(true)
-    expect(res.injectedRecords.map(r => r.id)).toEqual([strongRec.id])
+    expect(res.telemetry?.rerankerFallback).toBe(false)
+    expect(res.telemetry?.rerankerAbstained).toBe(true)
+    expect(res.injectedRecords).toEqual([])
+    expect(res.context).toBeNull()
   })
 
-  it('skips doomed Stage-2 network call and returns fast local fallback when remaining prePromptTimeoutMs budget is exhausted', async () => {
+  it('skips doomed Stage-2 network call and abstains cleanly when remaining prePromptTimeoutMs budget is exhausted', async () => {
     const strongRec = makeRec('1111aaaa-5555-4555-8555-555555555555', 'Strong local match', 0.96)
     mockedEmbed.mockImplementation(async () => {
       await new Promise(resolve => setTimeout(resolve, 60))
@@ -239,8 +241,11 @@ describe('Phase 2: Flipped Stage-1 -> Stage-2 reranker & abstention gate', () =>
 
     expect(res.timedOut).toBe(false)
     expect(mockedMessagesCreate).not.toHaveBeenCalled()
-    expect(res.telemetry?.rerankerFallback).toBe(true)
-    expect(res.injectedRecords.map(r => r.id)).toEqual([strongRec.id])
+    expect(res.telemetry?.rerankerFallback).toBe(false)
+    expect(res.telemetry?.rerankerAbstained).toBe(true)
+    expect(res.telemetry?.abstainReason).toBe('skipped_budget')
+    expect(res.injectedRecords).toEqual([])
+    expect(res.context).toBeNull()
   })
 
   it('keeps 4500ms embedding cap at default 10s hook budget and scales up to 15s when prePromptTimeoutMs is raised', async () => {

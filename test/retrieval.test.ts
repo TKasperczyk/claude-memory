@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS } from '@claude-memory/core'
 import { DEFAULT_CONFIG, type HybridSearchResult, type InjectionSessionRecord, type RetrievalSettings } from '../src/lib/types.js'
-import { extractFallbackKeywords, retrieveContext } from '../src/lib/retrieval.js'
+import { applyMMR, extractFallbackKeywords, retrieveContext } from '../src/lib/retrieval.js'
 import { createMockCommandRecord } from './helpers.js'
 import { loadSettings } from '../src/lib/settings.js'
 import { closeLanceDB, fetchRecordsByIds, hybridSearch, initLanceDB } from '../src/lib/lancedb.js'
@@ -134,7 +134,19 @@ beforeEach(() => {
   mockedEmbedBatch.mockImplementation((texts, cfg, opts) =>
     Promise.all(texts.map(text => mockedEmbed(text, cfg, opts)))
   )
-  mockedCreateAnthropicClient.mockResolvedValue(null)
+  mockedCreateAnthropicClient.mockResolvedValue({
+    messages: {
+      create: vi.fn(async (req: { messages?: Array<{ content?: string }> }) => {
+        const text = (req.messages ?? []).map(m => String(m.content ?? '')).join('\n')
+        const indices = [...text.matchAll(/^\[(\d+)\]/gm)].map(m => Number(m[1]))
+        return {
+          content: [{ type: 'tool_use', id: 'tu_1', name: 'emit_reranked_memories', input: { selectedIndices: indices } }],
+          usage: { input_tokens: 50, output_tokens: 10 },
+          stop_reason: 'tool_use'
+        }
+      })
+    }
+  } as any)
   mockedHybridSearch.mockResolvedValue([])
   mockedFetchRecordsByIds.mockResolvedValue([])
   mockedInitLanceDB.mockResolvedValue(undefined)
@@ -338,48 +350,26 @@ describe('Topic suppression', () => {
 })
 
 describe('MMR re-ranking', () => {
-  it('diversifies results with low lambda', async () => {
-    mockedEmbed.mockResolvedValue([1, 0])
+  it('diversifies results with low lambda', () => {
     const candidates = [
       makeResult('a', [1, 0], 0.9),
       makeResult('b', [0.99, 0.01], 0.85),
       makeResult('c', [0, 1], 0.8)
     ]
 
-    mockedHybridSearch.mockImplementation(async params => {
-      if (params.vectorWeight === 0) return candidates
-      return []
-    })
-
-    const result = await retrieveContext(
-      { prompt: 'find relevant memories', cwd: PROJECT_ROOT },
-      DEFAULT_CONFIG,
-      { projectRoot: PROJECT_ROOT, settingsOverride: { maxRecords: 2, rerankMaxRecords: 2, mmrLambda: 0.2, minScore: 0.05 } }
-    )
-
-    expect(result.results.map(item => item.record.id)).toEqual(['a', 'c'])
+    const result = applyMMR(candidates, 0.2, 2)
+    expect(result.map(item => item.record.id)).toEqual(['a', 'c'])
   })
 
-  it('follows relevance when lambda is high', async () => {
-    mockedEmbed.mockResolvedValue([1, 0])
+  it('follows relevance when lambda is high', () => {
     const candidates = [
       makeResult('a', [1, 0], 0.9),
       makeResult('b', [0.99, 0.01], 0.85),
       makeResult('c', [0, 1], 0.8)
     ]
 
-    mockedHybridSearch.mockImplementation(async params => {
-      if (params.vectorWeight === 0) return candidates
-      return []
-    })
-
-    const result = await retrieveContext(
-      { prompt: 'find relevant memories', cwd: PROJECT_ROOT },
-      DEFAULT_CONFIG,
-      { projectRoot: PROJECT_ROOT, settingsOverride: { maxRecords: 2, rerankMaxRecords: 2, mmrLambda: 1, minScore: 0.05 } }
-    )
-
-    expect(result.results.map(item => item.record.id)).toEqual(['a', 'b'])
+    const result = applyMMR(candidates, 1, 2)
+    expect(result.map(item => item.record.id)).toEqual(['a', 'b'])
   })
 
   it('handles empty and single result sets', async () => {

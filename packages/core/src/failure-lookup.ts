@@ -173,7 +173,7 @@ export function extractFailureSignature(
   if (!query) return null
 
   const errorTokens = tokenizeDistinctive(focusedError)
-  const distinctiveTokens = tokenizeDistinctive(`${focusedError} ${commandHead}`)
+  const distinctiveTokens = errorTokens
   if (distinctiveTokens.size === 0 && errorCodes.size === 0) return null
 
   return {
@@ -206,7 +206,6 @@ export function scoreAndVerifyFailureHits(
   const verified: HybridSearchResult[] = []
   for (const hit of rawHits) {
     if (suppressedIds.has(hit.record.id)) continue
-    if (hit.record.type === 'command' && !hit.record.resolution) continue
 
     const isProjectScopedHit = Boolean(
       hit.record.scope === 'project'
@@ -325,7 +324,7 @@ export async function lookupFailureMemoriesCore(
     linkedWorkspaces: input.linkedWorkspaces,
     includeGlobal: true,
     onlySharedScopes: input.onlySharedScopes,
-    types: ['error', 'warning', 'command'],
+    types: ['error', 'warning'],
     excludeDeprecated: true,
     maxTimestamp: input.maxTimestamp,
     includeEmbeddings: false,

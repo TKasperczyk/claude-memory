@@ -282,8 +282,17 @@ describe('runPromptRetrieval catch-all repo scoping', () => {
       OPENROUTER_API_KEY: 'sk-or-attr'
     }), {
       llm: {
-        async complete() {
-          throw new Error('reranker unavailable')
+        async complete(req) {
+          const text = req.messages.map(m => m.content).join('\n')
+          const indices = [...text.matchAll(/^\[(\d+)\]/gm)].map(m => Number(m[1]))
+          return {
+            toolUse: {
+              name: req.tools?.[0]?.name ?? 'emit_reranked_memories',
+              input: { selectedIndices: indices }
+            },
+            usage: { inputTokens: 80, outputTokens: 15, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
         }
       },
       fetchFn: async () => Response.json({ data: [{ index: 0, embedding: vectorAt(1) }] })

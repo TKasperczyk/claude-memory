@@ -109,36 +109,36 @@ export function describeRecordForReconcile(
     ...(record.type === 'warning' ? { severity: record.severity } : {}),
     ...(record.type === 'command' ? { outcome: record.outcome } : {}),
     ...(record.type === 'error' ? { errorType: record.errorType } : {}),
-    ...(record.sourceExcerpt ? { sourceExcerpt: truncateText(record.sourceExcerpt, 160) } : {})
+    ...(record.sourceExcerpt ? { sourceExcerpt: truncateText(record.sourceExcerpt, 240) } : {})
   }
   switch (record.type) {
     case 'command':
-      if (record.command) fields.command = truncateText(record.command, 240)
-      if (record.context?.intent) fields.intent = truncateText(record.context.intent, 160)
-      if (record.resolution) fields.resolution = truncateText(record.resolution, 240)
+      if (record.command) fields.command = truncateText(record.command, 800)
+      if (record.context?.intent) fields.intent = truncateText(record.context.intent, 300)
+      if (record.resolution) fields.resolution = truncateText(record.resolution, 800)
       break
     case 'error':
-      if (record.errorText) fields.errorText = truncateText(record.errorText, 240)
-      if (record.cause) fields.cause = truncateText(record.cause, 180)
-      if (record.resolution) fields.resolution = truncateText(record.resolution, 240)
+      if (record.errorText) fields.errorText = truncateText(record.errorText, 800)
+      if (record.cause) fields.cause = truncateText(record.cause, 600)
+      if (record.resolution) fields.resolution = truncateText(record.resolution, 800)
       break
     case 'discovery':
-      if (record.what) fields.what = truncateText(record.what, 280)
-      if (record.where) fields.where = truncateText(record.where, 140)
-      if (record.evidence) fields.evidence = truncateText(record.evidence, 220)
+      if (record.what) fields.what = truncateText(record.what, 1600)
+      if (record.where) fields.where = truncateText(record.where, 300)
+      if (record.evidence) fields.evidence = truncateText(record.evidence, 600)
       break
     case 'procedure':
-      if (record.name) fields.name = truncateText(record.name, 160)
-      if (Array.isArray(record.steps)) fields.steps = record.steps.slice(0, 6).map(step => truncateText(step, 80))
-      if (record.verification) fields.verification = truncateText(record.verification, 160)
+      if (record.name) fields.name = truncateText(record.name, 240)
+      if (Array.isArray(record.steps)) fields.steps = record.steps.slice(0, 8).map(step => truncateText(step, 160))
+      if (record.verification) fields.verification = truncateText(record.verification, 300)
       break
     case 'warning':
-      if (record.avoid) fields.avoid = truncateText(record.avoid, 240)
-      if (record.useInstead) fields.useInstead = truncateText(record.useInstead, 240)
-      if (record.reason) fields.reason = truncateText(record.reason, 220)
+      if (record.avoid) fields.avoid = truncateText(record.avoid, 800)
+      if (record.useInstead) fields.useInstead = truncateText(record.useInstead, 800)
+      if (record.reason) fields.reason = truncateText(record.reason, 800)
       break
   }
-  return truncateText(JSON.stringify(fields) || snippet, 1200)
+  return truncateText(JSON.stringify(fields) || snippet, 3000)
 }
 
 export function sanitizeMergedUpdates(target: MemoryRecord, raw: unknown): Partial<MemoryRecord> | undefined {
