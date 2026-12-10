@@ -149,5 +149,44 @@ describe('config.ts — ProxyServerConfig env loading & validation', () => {
     for (const env of partialDirectCases) {
       expect(() => loadProxyServerConfig(env)).toThrow(ProxyConfigError)
     }
+
+    // Hedged fallback embedding configuration + strict validation
+    const hedgedCfg = loadProxyServerConfig({
+      EMBEDDING_BASE_URL: 'https://api.deepinfra.com/v1/openai',
+      EMBEDDING_MODEL: 'Qwen/Qwen3-Embedding-8B',
+      EMBEDDING_API_KEY: 'sk-di-secret',
+      EMBEDDING_FALLBACK_BASE_URL: 'https://openrouter.ai/api/v1',
+      EMBEDDING_FALLBACK_MODEL: 'qwen/qwen3-embedding-8b',
+      EMBEDDING_FALLBACK_API_KEY: 'sk-or-fallback',
+      EMBEDDING_FALLBACK_PROVIDER: '{"only":["PrimeIntellect"],"allow_fallbacks":false,"data_collection":"deny"}',
+      EMBEDDING_HEDGE_DELAY_MS: '800'
+    })
+    expect(hedgedCfg.embeddingFallbackBaseUrl).toBe('https://openrouter.ai/api/v1')
+    expect(hedgedCfg.embeddingFallbackApiKey).toBe('sk-or-fallback')
+    expect(hedgedCfg.embeddingFallbackModel).toBe('qwen/qwen3-embedding-8b')
+    expect(hedgedCfg.embeddingFallbackDirect).toBe(false)
+    expect(hedgedCfg.embeddingFallbackProvider).toEqual({
+      only: ['PrimeIntellect'],
+      allow_fallbacks: false,
+      data_collection: 'deny'
+    })
+    expect(hedgedCfg.embeddingHedgeDelayMs).toBe(800)
+
+    const invalidFallbackCases: Array<Record<string, string>> = [
+      { EMBEDDING_FALLBACK_BASE_URL: 'https://openrouter.ai/api/v1' },
+      { EMBEDDING_FALLBACK_API_KEY: 'sk-or-only' },
+      { EMBEDDING_FALLBACK_BASE_URL: 'https://openrouter.ai/api/v1', EMBEDDING_FALLBACK_API_KEY: 'sk-or-only' },
+      {
+        EMBEDDING_FALLBACK_BASE_URL: 'https://openrouter.ai/api/v1',
+        EMBEDDING_FALLBACK_MODEL: 'qwen/qwen3-embedding-8b',
+        EMBEDDING_FALLBACK_API_KEY: 'sk-or-only',
+        EMBEDDING_FALLBACK_DIRECT: 'true',
+        EMBEDDING_FALLBACK_PROVIDER: '{"only":["PrimeIntellect"]}'
+      },
+      { EMBEDDING_HEDGE_DELAY_MS: '10' }
+    ]
+    for (const env of invalidFallbackCases) {
+      expect(() => loadProxyServerConfig(env)).toThrow(ProxyConfigError)
+    }
   })
 })

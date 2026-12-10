@@ -403,6 +403,7 @@ export {
 
 export {
   buildEmbeddingInput,
+  coerceCompactionEpoch,
   isValidRecord,
   mergeRecords,
   needsEmbeddingRefresh,

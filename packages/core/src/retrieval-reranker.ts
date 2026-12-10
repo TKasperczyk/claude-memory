@@ -23,6 +23,7 @@ export const RERANK_SYSTEM_PROMPT = `You are a high-precision memory reranker an
 
 You will receive:
 - PROJECT: the current working project/directory.
+- HARNESS: optional client harness (Claude Code, Antigravity, Codex).
 - RECENT_CONTEXT: optional brief recent conversation turns to resolve pronouns/references.
 - USER_PROMPT: the developer's current prompt.
 - CANDIDATES: numbered memory records [0]..[N-1] from local hybrid search (BM25 + vector).
@@ -37,13 +38,19 @@ Strict precision & abstention rules:
    - Exact fix/cause for an error or failure mentioned in the prompt.
    - A specific command, flag, endpoint, credential location, or procedure directly needed for the task.
    - A non-obvious warning, constraint, architecture quirk, or past decision that prevents a real mistake on this task.
-3. Reject memories that:
-   - Only share superficial vocabulary or mention the same repo/tool without helping the specific request.
+3. Recent-context discipline:
+   - Use RECENT_CONTEXT ONLY to resolve explicit pronouns or references in USER_PROMPT (e.g., "fix that crash", "deploy it").
+   - If USER_PROMPT is a short bare approval, reaction, or continuation (e.g., "go ahead", "inspect for now", "that caught something useful", "commit only your changes") that introduces no new technical target, error, or procedure beyond what the assistant is already doing in RECENT_CONTEXT, abstain (selectedIndices: []). (Explicit tasks that name a subsystem, monitoring check, review target, or command DO qualify when a candidate gives a concrete baseline, warning, or procedure for that exact target.)
+   - Never select a memory solely because its topic appeared in RECENT_CONTEXT when USER_PROMPT does not ask for it.
+4. Strict entity, harness & scope matching - reject memories that:
+   - Target a DIFFERENT named model, persona, MCP server, API key/credential, CLI tool, capability, or subsystem than the one USER_PROMPT asks for - even if the workflow is similar. Same category is NOT a match; never add sibling alternatives alongside a match.
+   - Apply only to a different harness/tool than HARNESS (e.g., Claude Code-only tools like EnterWorktree/ExitWorktree in an Antigravity or Codex session) unless USER_PROMPT explicitly asks about that harness/tool.
+   - Only share superficial vocabulary or mention the same repo/tool without helping the specific request or pasted failure/log.
    - Belong to a different project and describe project-local details unrelated to the current project.
    - Duplicate another selected candidate (pick only the single most complete/recent one).
    - State obvious general programming facts or outdated one-off status notes.
-4. Never pad results to reach MAX_RECORDS. Returning 0, 1, or 2 records is often optimal.
-5. Output ONLY via the tool "${TOOL_NAME}" with integer indices from [0..N-1].`
+5. Never pad results to reach MAX_RECORDS. Returning 0, 1, or 2 records is often optimal.
+6. Output ONLY via the tool "${TOOL_NAME}": write a terse 1-sentence briefCheck first, then selectedIndices from [0..N-1].`
 
 export type RerankFailureReason = 'timeout' | 'error' | 'invalid_output' | 'aborted'
 
@@ -51,6 +58,8 @@ export interface RerankCandidatesRequest {
   prompt: string
   cwd: string
   project?: string
+  /** Optional client harness label (e.g., "Claude Code", "Antigravity", "Codex"). */
+  harness?: string
   turns?: TranscriptContextTurn[]
   transcriptProvider?: TranscriptContextProvider
   candidates: HybridSearchResult[]
@@ -79,8 +88,12 @@ export function buildRerankTool(maxCandidateIndex: number, maxRecords: number): 
     input_schema: {
       type: 'object',
       additionalProperties: false,
-      required: ['selectedIndices'],
+      required: ['briefCheck', 'selectedIndices'],
       properties: {
+        briefCheck: {
+          type: 'string',
+          description: 'One terse sentence (<=12 words): state target of USER_PROMPT and note any mismatch/bare-followup.'
+        },
         selectedIndices: {
           type: 'array',
           maxItems: Math.max(0, maxRecords),
@@ -93,7 +106,7 @@ export function buildRerankTool(maxCandidateIndex: number, maxRecords: number): 
         },
         abstainReason: {
           type: 'string',
-          description: 'Brief reason if selectedIndices is empty.'
+          description: 'Optional extra reason if selectedIndices is empty.'
         }
       }
     }
@@ -170,11 +183,17 @@ export function buildRerankUserPrompt(
   turns: TranscriptContextTurn[],
   candidates: HybridSearchResult[],
   maxRecords: number,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  harness?: string
 ): string {
   const sections: string[] = []
   const projectLabel = project ? `${defaultProjectLabel(project) || project} (${project})` : (cwd || 'unknown')
-  sections.push(`PROJECT: ${projectLabel}`)
+  const trimmedHarness = harness?.trim()
+  sections.push(
+    trimmedHarness
+      ? `PROJECT: ${projectLabel}\nHARNESS: ${trimmedHarness}`
+      : `PROJECT: ${projectLabel}`
+  )
   sections.push(`MAX_RECORDS: ${maxRecords}`)
 
   if (turns.length > 0) {
@@ -216,6 +235,7 @@ export async function rerankRetrievedCandidatesCore(
     prompt,
     cwd,
     project,
+    harness,
     candidates,
     maxRecords,
     timeoutMs = 4000,
@@ -245,7 +265,7 @@ export async function rerankRetrievedCandidatesCore(
       }
       if (innerSignal.aborted) return null
 
-      const userPrompt = buildRerankUserPrompt(prompt, cwd, project, turns, candidates, maxRecords, clock.now())
+      const userPrompt = buildRerankUserPrompt(prompt, cwd, project, turns, candidates, maxRecords, clock.now(), harness)
       const { toolInput, usage: tokenUsage } = await completeWithTool({
         llm,
         model,
@@ -281,7 +301,9 @@ export async function rerankRetrievedCandidatesCore(
       }
 
       const selected = validIndices.map(idx => candidates[idx])
-      const abstainReason = asTrimmedString(toolInput.abstainReason)
+      const abstainReason =
+        asTrimmedString(toolInput.abstainReason)
+        ?? (selected.length === 0 ? asTrimmedString(toolInput.briefCheck) : undefined)
 
       return {
         selected,

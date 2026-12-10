@@ -43,6 +43,13 @@ export const INTERACTIVE_RERANK_MAX_CALL_MS = 2_200
 
 const EMBED_RESERVE_MS = INTERACTIVE_EMBED_RESERVE_MS
 
+function wireProviderToHarnessLabel(provider?: WireProvider): string | undefined {
+  if (provider === 'anthropic') return 'Claude Code'
+  if (provider === 'google') return 'Antigravity'
+  if (provider === 'openai') return 'Codex'
+  return undefined
+}
+
 export function createScopedEmbedder(
   baseEmbedder: EmbeddingClient,
   openRouterApiKey?: string,
@@ -465,6 +472,8 @@ export async function runPromptRetrieval(
     effectiveDeadlineMs,
     nowBeforeSearch
   )
+  const compactionEpoch = Math.max(0, Math.trunc(params.compactionEpoch ?? 0))
+  const harness = wireProviderToHarnessLabel(params.provider)
   const signals = extractSignalsFromPrompt(params.prompt)
   let result
   try {
@@ -483,9 +492,13 @@ export async function runPromptRetrieval(
         linkedWorkspaces,
         onlySharedScopes,
         sessionId: params.sessionId,
-        ...(params.sessionId && (params.compactionEpoch ?? 0) === 0
-          ? { excludeSourceSessionId: params.sessionId }
+        ...(params.sessionId
+          ? {
+              excludeSourceSessionId: params.sessionId,
+              ...(compactionEpoch > 0 ? { excludeSourceSessionMinEpoch: compactionEpoch } : {})
+            }
           : {}),
+        ...(harness ? { harness } : {}),
         turns: params.turns,
         ...(params.signal ? { signal: params.signal } : {}),
         ...(effectiveDeadlineMs !== undefined

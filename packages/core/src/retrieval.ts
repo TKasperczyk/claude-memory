@@ -23,6 +23,7 @@ import {
   cosineSimilarity,
   sortByScore
 } from './ranked-search.js'
+import { coerceCompactionEpoch } from './records.js'
 import {
   rerankRetrievedCandidatesCore,
   type RerankCandidatesResult,
@@ -183,8 +184,17 @@ export interface CoreRetrievalInput {
   linkedWorkspaces?: string[]
   onlySharedScopes?: boolean
   sessionId?: string
-  /** Optional session ID whose newly extracted records should be excluded (avoids uncompacted self-injection). */
+  /** Optional session ID whose same-epoch records should be excluded (avoids self-injection echoes). */
   excludeSourceSessionId?: string
+  /**
+   * When set alongside `excludeSourceSessionId`, only exclude self-session records whose
+   * `sourceCompactionEpoch >= excludeSourceSessionMinEpoch` (preserving cross-compaction recall
+   * of earlier-epoch memories while suppressing same-epoch mid-session echoes).
+   * When omitted, all records from `excludeSourceSessionId` are excluded (epoch 0).
+   */
+  excludeSourceSessionMinEpoch?: number
+  /** Optional client harness label forwarded to the Stage-2 reranker. */
+  harness?: string
   skipSuppressionWriteback?: boolean
   maxTimestamp?: number
   diagnostic?: boolean
@@ -682,16 +692,24 @@ export async function runStage1Stage2Retrieval(args: {
   let sharedScopeFilteredCount = 0
 
   const excludeSourceSessionId = input.excludeSourceSessionId?.trim() || undefined
+  const excludeSourceSessionMinEpoch = coerceCompactionEpoch(input.excludeSourceSessionMinEpoch)
   for (const entry of merged.values()) {
     const rec = entry.item.record
     if (excludeSourceSessionId && rec.sourceSessionId === excludeSourceSessionId) {
-      if (diagnostic && searchNearMisses) {
-        searchNearMisses.set(rec.id, {
-          record: entry.item,
-          exclusionReasons: [buildExclusionReason('recently_injected_suppression', entry.item.score, 0)]
-        })
+      const shouldExcludeSelf =
+        excludeSourceSessionMinEpoch === undefined
+          ? true
+          : typeof rec.sourceCompactionEpoch === 'number'
+            && rec.sourceCompactionEpoch >= excludeSourceSessionMinEpoch
+      if (shouldExcludeSelf) {
+        if (diagnostic && searchNearMisses) {
+          searchNearMisses.set(rec.id, {
+            record: entry.item,
+            exclusionReasons: [buildExclusionReason('recently_injected_suppression', entry.item.score, 0)]
+          })
+        }
+        continue
       }
-      continue
     }
     const isSharedScope = rec.scope === 'global' || rec.scope === 'environment'
     if (isSharedScope && !entry.signalMatch && entry.item.similarity < sharedScopeMinSimilarity) {
@@ -797,6 +815,7 @@ export async function runStage1Stage2Retrieval(args: {
             prompt: input.prompt,
             cwd: input.cwd,
             project,
+            ...(input.harness ? { harness: input.harness } : {}),
             turns: input.turns,
             transcriptProvider: deps.transcriptProvider,
             candidates: rerankPool,

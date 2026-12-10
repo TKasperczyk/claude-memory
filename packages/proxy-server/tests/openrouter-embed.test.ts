@@ -3,7 +3,9 @@ import { cosineSimilarity } from '@claude-memory/core'
 import {
   DEFAULT_OPENROUTER_PROVIDER,
   buildOpenRouterProviderConfig,
-  createOpenRouterEmbedder
+  createOpenRouterEmbedder,
+  createResilientEmbedder,
+  isTransientEmbeddingError
 } from '../src/openrouter-embed.js'
 
 const DIM = 1024
@@ -356,5 +358,139 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
     expect(capturedBody.dimensions).toBe(DIM)
     expect(capturedBody.encoding_format).toBe('float')
     expect(capturedBody.provider).toBeUndefined()
+  })
+
+  it('ignoreCallerApiKey prevents cross-provider credentials from leaking across hedged embedders', async () => {
+    let capturedAuth = ''
+    const embedder = createOpenRouterEmbedder({
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'qwen/qwen3-embedding-8b',
+      defaultApiKey: 'sk-or-server-key',
+      ignoreCallerApiKey: true,
+      fetchFn: async (_input, init) => {
+        capturedAuth = String((init?.headers as Record<string, string>)?.Authorization ?? '')
+        return new Response(
+          JSON.stringify({ data: [{ index: 0, embedding: makeVector(DIM, i => (i === 0 ? 1 : 0)) }] }),
+          { status: 200 }
+        )
+      }
+    })
+    await embedder.embed(['probe'], { apiKey: 'sk-di-wrong-provider-key' })
+    expect(capturedAuth).toBe('Bearer sk-or-server-key')
+  })
+
+  it('createResilientEmbedder hedges slow primary, fails over immediately on 429, and retries write-path only', async () => {
+    const vecPrimary = new Float32Array(DIM); vecPrimary[0] = 1
+    const vecFallback = new Float32Array(DIM); vecFallback[1] = 1
+
+    // 1. Slow primary triggers hedged fallback and aborts slow primary once fallback wins
+    let primaryAborted = false
+    const slowPrimary = {
+      dimensions: DIM,
+      embed(_texts: string[], opts?: { signal?: AbortSignal }) {
+        return new Promise<Float32Array[]>((_resolve, reject) => {
+          opts?.signal?.addEventListener('abort', () => {
+            primaryAborted = true
+            reject(new Error('aborted'))
+          })
+        })
+      }
+    }
+    const fastFallback = {
+      dimensions: DIM,
+      async embed() {
+        return [vecFallback]
+      }
+    }
+    const events: string[] = []
+    const hedged = createResilientEmbedder({
+      primary: slowPrimary,
+      fallback: fastFallback,
+      hedgeDelayMs: 25,
+      onEvent: (e) => events.push(e.kind)
+    })
+    const [won] = await hedged.embed(['slow prompt'], { timeoutMs: 1_900 })
+    expect(won[1]).toBe(1)
+    expect(primaryAborted).toBe(true)
+    expect(events).toEqual(['hedge_started', 'fallback_won'])
+
+    // 2. Primary HTTP 429 starts fallback immediately without waiting for hedgeDelayMs
+    let fbStartedAt = 0
+    const t0 = Date.now()
+    const rateLimitedPrimary = {
+      dimensions: DIM,
+      async embed() {
+        throw new Error('OpenRouter embedding API returned HTTP 429: {"code":"engine_overloaded"}')
+      }
+    }
+    const instantFallback = {
+      dimensions: DIM,
+      async embed() {
+        fbStartedAt = Date.now()
+        return [vecFallback]
+      }
+    }
+    const fastFailover = createResilientEmbedder({
+      primary: rateLimitedPrimary,
+      fallback: instantFallback,
+      hedgeDelayMs: 5_000
+    })
+    const [fbVec] = await fastFailover.embed(['prompt'], { timeoutMs: 1_900 })
+    expect(fbVec[1]).toBe(1)
+    expect(fbStartedAt - t0).toBeLessThan(200)
+
+    // 3. Write-path (no short timeoutMs) retries transient 429; interactive short timeoutMs does NOT retry
+    let writeAttempts = 0
+    const flakyWritePrimary = {
+      dimensions: DIM,
+      async embed() {
+        writeAttempts += 1
+        if (writeAttempts < 3) {
+          throw new Error('OpenRouter embedding API returned HTTP 429: Model busy')
+        }
+        return [vecPrimary]
+      }
+    }
+    const retrying = createResilientEmbedder({
+      primary: flakyWritePrimary,
+      writeMaxRetries: 2,
+      writeRetryBaseDelayMs: 10
+    })
+    const [okWrite] = await retrying.embed(['extract record'])
+    expect(okWrite[0]).toBe(1)
+    expect(writeAttempts).toBe(3)
+
+    let interactiveAttempts = 0
+    const flakyInteractive = createResilientEmbedder({
+      primary: {
+        dimensions: DIM,
+        async embed() {
+          interactiveAttempts += 1
+          throw new Error('OpenRouter embedding API returned HTTP 429: Model busy')
+        }
+      },
+      writeMaxRetries: 2,
+      writeRetryBaseDelayMs: 10
+    })
+    await expect(flakyInteractive.embed(['prompt'], { timeoutMs: 1_900 })).rejects.toThrow(/429/)
+    expect(interactiveAttempts).toBe(1)
+
+    // 4. Non-transient HTTP 401 never retries even on write-path
+    let authAttempts = 0
+    const badAuth = createResilientEmbedder({
+      primary: {
+        dimensions: DIM,
+        async embed() {
+          authAttempts += 1
+          throw new Error('OpenRouter embedding API returned HTTP 401: Unauthorized')
+        }
+      },
+      writeMaxRetries: 2,
+      writeRetryBaseDelayMs: 10
+    })
+    await expect(badAuth.embed(['extract record'])).rejects.toThrow(/401/)
+    expect(authAttempts).toBe(1)
+    expect(isTransientEmbeddingError(new Error('HTTP 429'))).toBe(true)
+    expect(isTransientEmbeddingError(new Error('HTTP 401'))).toBe(false)
   })
 })

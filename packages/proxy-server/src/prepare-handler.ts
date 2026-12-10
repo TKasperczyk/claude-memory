@@ -456,7 +456,8 @@ export async function handlePrepareRoute(
         ...(userOpenRouterApiKey ? { openRouterApiKey: userOpenRouterApiKey } : {}),
         ...(hasOpenRouterKey === false ? { hasOpenRouterKey: false } : {}),
         ...(userId ? { userId } : {}),
-        provider: ctx.compactionEvent.provider
+        provider: ctx.compactionEvent.provider,
+        sourceCompactionEpoch: ctx.compactionEvent.previousEpoch
       })
       .catch(error => {
         console.error(

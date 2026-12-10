@@ -2,6 +2,7 @@ import {
   addTokenUsage,
   buildExtractionRecordSummaries,
   clampModelMaxTokens,
+  coerceCompactionEpoch,
   computeIncrementalStartIndex,
   dedupeInjectedMemories,
   emptyTokenUsage,
@@ -82,6 +83,8 @@ export interface ExtractSessionDeltaParams {
   provider?: WireProvider
   apiKey?: string
   nowMs?: number
+  /** Compaction epoch of the extracted turns (falls back to `session.compactionEpoch`). */
+  sourceCompactionEpoch?: number
   maxChunkChars?: number
   failureBackoff?: Omit<RecordExtractionFailureOptions, 'nowMs'>
   dbPool: NamespaceDbPool
@@ -468,9 +471,11 @@ export async function extractSessionDelta(
     }
 
     const now = clock.now()
+    const resolvedSourceEpoch = coerceCompactionEpoch(params.sourceCompactionEpoch) ?? session.compactionEpoch
     augmented = extractResult.records.map(record => ({
       ...record,
       sourceSessionId: sessionId,
+      sourceCompactionEpoch: resolvedSourceEpoch,
       timestamp: record.timestamp ?? now
     }))
 

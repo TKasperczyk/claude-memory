@@ -2,12 +2,18 @@ import {
   DEFAULT_SERVER_EMBEDDING_DIM,
   truncateAndNormalizeMrl,
   withTimeout,
-  type EmbeddingClient
+  type EmbeddingClient,
+  type EmbeddingVector
 } from '@claude-memory/core'
 
 export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
 export const DEFAULT_OPENROUTER_EMBEDDING_MODEL = 'qwen/qwen3-embedding-8b'
 export const DEFAULT_OPENROUTER_TIMEOUT_MS = 10_000
+export const DEFAULT_EMBEDDING_HEDGE_DELAY_MS = 750
+export const DEFAULT_WRITE_EMBED_RETRY_MIN_TIMEOUT_MS = 5_000
+export const DEFAULT_WRITE_EMBED_MAX_RETRIES = 2
+export const DEFAULT_WRITE_EMBED_RETRY_BASE_DELAY_MS = 400
+const MIN_FALLBACK_REMAINING_MS = 300
 export const DEFAULT_OPENROUTER_PROVIDER = {
   data_collection: 'deny',
   order: ['PrimeIntellect', 'SiliconFlow', 'DeepInfra'],
@@ -25,6 +31,8 @@ export interface OpenRouterEmbedderOptions {
   provider?: Record<string, unknown>
   /** When false, omit OpenRouter-only `provider` routing payload (for direct OpenAI-compatible endpoints like DeepInfra). Defaults to true. */
   includeProvider?: boolean
+  /** When true, always use `defaultApiKey` and ignore caller-supplied `options.apiKey` (prevents cross-provider key leaks). */
+  ignoreCallerApiKey?: boolean
   timeoutMs?: number
   referer?: string
   title?: string
@@ -160,6 +168,7 @@ export function createOpenRouterEmbedder(
   const defaultTimeoutMs = resolvePositiveTimeoutMs(config.timeoutMs, DEFAULT_OPENROUTER_TIMEOUT_MS)
   const fetchFn: FetchLike = config.fetchFn ?? fetch
   const includeProvider = config.includeProvider !== false
+  const ignoreCallerApiKey = config.ignoreCallerApiKey === true
   const enforcedProvider = includeProvider ? buildOpenRouterProviderConfig(config.provider) : undefined
 
   if (!Number.isInteger(defaultDimensions) || defaultDimensions <= 0) {
@@ -176,7 +185,9 @@ export function createOpenRouterEmbedder(
         throw new Error('OpenRouter embedding request aborted')
       }
 
-      const apiKey = options?.apiKey?.trim() || config.defaultApiKey?.trim()
+      const apiKey = ignoreCallerApiKey
+        ? config.defaultApiKey?.trim()
+        : (options?.apiKey?.trim() || config.defaultApiKey?.trim())
       if (!apiKey) {
         throw new Error('OpenRouter API key is not configured for embeddings')
       }
@@ -320,6 +331,307 @@ export function createOpenRouterEmbedder(
       }
 
       return outcome.value
+    }
+  }
+}
+
+export interface ResilientEmbedderOptions {
+  primary: EmbeddingClient
+  fallback?: EmbeddingClient
+  /** Delay before starting the hedged fallback when primary is still pending (default: 750ms). */
+  hedgeDelayMs?: number
+  /** Only retry failed calls when timeoutMs is unset or >= this threshold (default: 5000ms; keeps interactive calls fail-closed). */
+  writeRetryMinTimeoutMs?: number
+  /** Max additional attempts on transient write-path errors (default: 2 => up to 3 attempts total). */
+  writeMaxRetries?: number
+  /** Base exponential backoff delay between write-path retries (default: 400ms). */
+  writeRetryBaseDelayMs?: number
+  /** Optional diagnostic hook for tests/logging. */
+  onEvent?: (event: {
+    kind: 'hedge_started' | 'primary_failed_fallback_started' | 'fallback_won' | 'write_retry'
+    attempt: number
+    error?: string
+  }) => void
+}
+
+const TRANSIENT_EMBED_ERROR_RE =
+  /\bHTTP\s+(?:429|5\d\d)\b|timed out|timeout|engine_overloaded|rate[_\s-]?limit|fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|socket|network/i
+const NON_TRANSIENT_EMBED_ERROR_RE =
+  /\bHTTP\s+(?:400|401|403|404|422)\b|aborted|not configured|count mismatch|Invalid OpenRouter embedding|missing vector/i
+
+export function isTransientEmbeddingError(error: unknown): boolean {
+  if (!error) return false
+  const code = typeof error === 'object' && 'code' in error
+    ? String((error as { code?: unknown }).code ?? '')
+    : ''
+  if (code === 'EMBEDDING_TIMEOUT') return true
+  const msg = error instanceof Error ? error.message : String(error)
+  if (NON_TRANSIENT_EMBED_ERROR_RE.test(msg)) return false
+  return TRANSIENT_EMBED_ERROR_RE.test(msg)
+}
+
+function sleepAbortableMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  if (signal?.aborted) {
+    return Promise.reject(new Error('OpenRouter embedding request aborted'))
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(new Error('OpenRouter embedding request aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function runHedgedAttempt(
+  primary: EmbeddingClient,
+  fallback: EmbeddingClient,
+  texts: string[],
+  options: OpenRouterEmbedCallOptions | undefined,
+  hedgeDelayMs: number,
+  attempt: number,
+  onEvent?: ResilientEmbedderOptions['onEvent']
+): Promise<EmbeddingVector[]> {
+  const parentSignal = options?.signal
+  if (parentSignal?.aborted) {
+    throw new Error('OpenRouter embedding request aborted')
+  }
+
+  const startedAt = Date.now()
+  const attemptTimeoutMs = options?.timeoutMs
+  const primaryCtrl = new AbortController()
+  const fallbackCtrl = new AbortController()
+
+  return await new Promise<EmbeddingVector[]>((resolve, reject) => {
+    let settled = false
+    let primaryDone = false
+    let fallbackStarted = false
+    let fallbackDone = false
+    let primaryErr: unknown
+    let fallbackErr: unknown
+    let hedgeTimer: ReturnType<typeof setTimeout> | null = null
+
+    const cleanup = (): void => {
+      if (hedgeTimer !== null) {
+        clearTimeout(hedgeTimer)
+        hedgeTimer = null
+      }
+      parentSignal?.removeEventListener('abort', onParentAbort)
+    }
+
+    const onParentAbort = (): void => {
+      primaryCtrl.abort(parentSignal?.reason)
+      fallbackCtrl.abort(parentSignal?.reason)
+      if (!settled) {
+        settled = true
+        cleanup()
+        reject(new Error('OpenRouter embedding request aborted'))
+      }
+    }
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true })
+
+    const startFallback = (reason: 'hedge_started' | 'primary_failed_fallback_started', err?: unknown): void => {
+      if (settled || fallbackStarted || parentSignal?.aborted) return
+      const elapsedMs = Math.max(0, Date.now() - startedAt)
+      const remainingTimeoutMs =
+        attemptTimeoutMs !== undefined
+          ? attemptTimeoutMs - elapsedMs
+          : undefined
+      if (remainingTimeoutMs !== undefined && remainingTimeoutMs < MIN_FALLBACK_REMAINING_MS) {
+        if (primaryDone) {
+          settled = true
+          cleanup()
+          reject(primaryErr)
+        }
+        return
+      }
+      fallbackStarted = true
+      if (hedgeTimer !== null) {
+        clearTimeout(hedgeTimer)
+        hedgeTimer = null
+      }
+      onEvent?.({
+        kind: reason,
+        attempt,
+        ...(err ? { error: err instanceof Error ? err.message : String(err) } : {})
+      })
+
+      const fbPromise = fallback.embed(texts, {
+        ...(options ?? {}),
+        signal: fallbackCtrl.signal,
+        ...(remainingTimeoutMs !== undefined ? { timeoutMs: remainingTimeoutMs } : {})
+      })
+      void fbPromise.then(
+        (vectors) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          primaryCtrl.abort(new Error('Hedged fallback won'))
+          onEvent?.({ kind: 'fallback_won', attempt })
+          resolve(vectors)
+        },
+        (fbErr) => {
+          fallbackDone = true
+          fallbackErr = fbErr
+          if (settled) return
+          if (primaryDone) {
+            settled = true
+            cleanup()
+            reject(primaryErr ?? fallbackErr)
+          }
+        }
+      )
+    }
+
+    if (attemptTimeoutMs === undefined || attemptTimeoutMs >= hedgeDelayMs + MIN_FALLBACK_REMAINING_MS) {
+      hedgeTimer = setTimeout(() => {
+        hedgeTimer = null
+        startFallback('hedge_started')
+      }, hedgeDelayMs)
+      hedgeTimer.unref?.()
+    }
+
+    const primaryPromise = primary.embed(texts, {
+      ...(options ?? {}),
+      signal: primaryCtrl.signal
+    })
+    void primaryPromise.then(
+      (vectors) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        fallbackCtrl.abort(new Error('Primary embed won'))
+        resolve(vectors)
+      },
+      (pErr) => {
+        primaryDone = true
+        primaryErr = pErr
+        if (settled) return
+        if (parentSignal?.aborted) {
+          settled = true
+          cleanup()
+          fallbackCtrl.abort(parentSignal.reason)
+          reject(pErr)
+          return
+        }
+        if (!fallbackStarted) {
+          startFallback('primary_failed_fallback_started', pErr)
+          return
+        }
+        if (fallbackDone) {
+          settled = true
+          cleanup()
+          reject(primaryErr)
+        }
+      }
+    )
+  })
+}
+
+/**
+ * Wraps a primary embedder with optional hedged failover to a compatible secondary embedder
+ * and bounded retry/backoff on transient write-path errors (429/5xx/timeouts).
+ * Interactive calls (short `timeoutMs < writeRetryMinTimeoutMs`) never retry so retrieval
+ * stays within its strict latency budget and fails closed cleanly.
+ */
+export function createResilientEmbedder(options: ResilientEmbedderOptions): EmbeddingClient {
+  const { primary, fallback, onEvent } = options
+  if (fallback && fallback.dimensions !== primary.dimensions) {
+    throw new Error(
+      `Fallback embedder dimensions (${fallback.dimensions}) must match primary (${primary.dimensions})`
+    )
+  }
+
+  const hedgeDelayMs = resolvePositiveTimeoutMs(options.hedgeDelayMs, DEFAULT_EMBEDDING_HEDGE_DELAY_MS)
+  const writeRetryMinTimeoutMs = resolvePositiveTimeoutMs(
+    options.writeRetryMinTimeoutMs,
+    DEFAULT_WRITE_EMBED_RETRY_MIN_TIMEOUT_MS
+  )
+  const writeMaxRetries =
+    typeof options.writeMaxRetries === 'number' && Number.isInteger(options.writeMaxRetries) && options.writeMaxRetries >= 0
+      ? options.writeMaxRetries
+      : DEFAULT_WRITE_EMBED_MAX_RETRIES
+  const writeRetryBaseDelayMs = resolvePositiveTimeoutMs(
+    options.writeRetryBaseDelayMs,
+    DEFAULT_WRITE_EMBED_RETRY_BASE_DELAY_MS
+  )
+
+  return {
+    dimensions: primary.dimensions,
+
+    async embed(texts: string[], callOptions?: OpenRouterEmbedCallOptions): Promise<EmbeddingVector[]> {
+      if (texts.length === 0) return []
+      if (callOptions?.signal?.aborted) {
+        throw new Error('OpenRouter embedding request aborted')
+      }
+
+      const callerTimeoutMs =
+        typeof callOptions?.timeoutMs === 'number' && Number.isFinite(callOptions.timeoutMs) && callOptions.timeoutMs > 0
+          ? Math.trunc(callOptions.timeoutMs)
+          : undefined
+      const allowWriteRetries =
+        writeMaxRetries > 0
+        && (callerTimeoutMs === undefined || callerTimeoutMs >= writeRetryMinTimeoutMs)
+      const maxAttempts = allowWriteRetries ? 1 + writeMaxRetries : 1
+      const overallDeadlineMs = callerTimeoutMs !== undefined ? Date.now() + callerTimeoutMs : undefined
+
+      let lastError: unknown
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const remainingMs =
+          overallDeadlineMs !== undefined ? overallDeadlineMs - Date.now() : undefined
+        if (remainingMs !== undefined && remainingMs <= 0) {
+          throw lastError ?? Object.assign(
+            new Error(`OpenRouter embedding request timed out after ${callerTimeoutMs}ms`),
+            { code: 'EMBEDDING_TIMEOUT' }
+          )
+        }
+        const attemptOptions: OpenRouterEmbedCallOptions | undefined =
+          remainingMs !== undefined
+            ? { ...(callOptions ?? {}), timeoutMs: remainingMs }
+            : callOptions
+
+        try {
+          if (fallback) {
+            return await runHedgedAttempt(
+              primary,
+              fallback,
+              texts,
+              attemptOptions,
+              hedgeDelayMs,
+              attempt,
+              onEvent
+            )
+          }
+          return await primary.embed(texts, attemptOptions)
+        } catch (error) {
+          lastError = error
+          const canRetry =
+            attempt < maxAttempts
+            && !callOptions?.signal?.aborted
+            && isTransientEmbeddingError(error)
+          if (!canRetry) {
+            throw error
+          }
+          const delayMs = writeRetryBaseDelayMs * (2 ** (attempt - 1))
+          if (overallDeadlineMs !== undefined && overallDeadlineMs - Date.now() - delayMs < 1_000) {
+            throw error
+          }
+          onEvent?.({
+            kind: 'write_retry',
+            attempt,
+            error: error instanceof Error ? error.message : String(error)
+          })
+          await sleepAbortableMs(delayMs, callOptions?.signal)
+        }
+      }
+
+      throw lastError
     }
   }
 }

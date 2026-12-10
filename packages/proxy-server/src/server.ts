@@ -28,7 +28,11 @@ import { createProxyOAuthLlmTransport } from './llm-transport.js'
 import { MaintenanceScheduler } from './maintenance-scheduler.js'
 import { handleMcpRoute } from './mcp-handler.js'
 import { handleMeRoute, isKnownMeRoute } from './me-handler.js'
-import { createOpenRouterEmbedder, type FetchLike } from './openrouter-embed.js'
+import {
+  createOpenRouterEmbedder,
+  createResilientEmbedder,
+  type FetchLike
+} from './openrouter-embed.js'
 import {
   handlePrepareRoute,
   normalizeHeaderRecord,
@@ -170,17 +174,57 @@ export function createSidecarServer(
   }
   const embedModel = config.embeddingModel
 
+  const primaryEmbedder =
+    deps.baseEmbedder
+      ? undefined
+      : createOpenRouterEmbedder({
+          baseUrl: embedBaseUrl!,
+          ...(embedModel ? { model: embedModel } : {}),
+          defaultApiKey: serverEmbedApiKey,
+          includeProvider: !directEmbedding,
+          ignoreCallerApiKey: directEmbedding,
+          ...(!directEmbedding && config.openRouterProvider ? { provider: config.openRouterProvider } : {}),
+          dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+          timeoutMs: config.openRouterTimeoutMs,
+          fetchFn: deps.fetchFn
+        })
+
+  const fallbackEmbedder =
+    !deps.baseEmbedder && config.embeddingFallbackBaseUrl && config.embeddingFallbackApiKey
+      ? createOpenRouterEmbedder({
+          baseUrl: config.embeddingFallbackBaseUrl,
+          ...(config.embeddingFallbackModel ? { model: config.embeddingFallbackModel } : {}),
+          defaultApiKey: config.embeddingFallbackApiKey,
+          includeProvider: !config.embeddingFallbackDirect,
+          ignoreCallerApiKey: true,
+          ...(!config.embeddingFallbackDirect && config.embeddingFallbackProvider
+            ? { provider: config.embeddingFallbackProvider }
+            : {}),
+          dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+          timeoutMs: config.openRouterTimeoutMs,
+          fetchFn: deps.fetchFn
+        })
+      : undefined
+
   const baseEmbedder =
     deps.baseEmbedder
-    ?? createOpenRouterEmbedder({
-      baseUrl: embedBaseUrl!,
-      ...(embedModel ? { model: embedModel } : {}),
-      defaultApiKey: serverEmbedApiKey,
-      includeProvider: !directEmbedding,
-      ...(!directEmbedding && config.openRouterProvider ? { provider: config.openRouterProvider } : {}),
-      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
-      timeoutMs: config.openRouterTimeoutMs,
-      fetchFn: deps.fetchFn
+    ?? createResilientEmbedder({
+      primary: primaryEmbedder!,
+      ...(fallbackEmbedder ? { fallback: fallbackEmbedder } : {}),
+      ...(config.embeddingHedgeDelayMs !== undefined
+        ? { hedgeDelayMs: config.embeddingHedgeDelayMs }
+        : {}),
+      onEvent: (event) => {
+        if (
+          event.kind === 'primary_failed_fallback_started'
+          || event.kind === 'fallback_won'
+          || event.kind === 'write_retry'
+        ) {
+          console.warn(
+            `[proxy-server:embed] ${event.kind} (attempt=${event.attempt}${event.error ? `, err=${sanitizeErrorMessage(event.error)}` : ''})`
+          )
+        }
+      }
     })
 
   const embeddingDim = baseEmbedder.dimensions

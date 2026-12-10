@@ -18,6 +18,8 @@ export interface BaseRecord {
   scope?: RecordScope
   timestamp?: number
   sourceSessionId?: string
+  /** Compaction epoch in `sourceSessionId` when this record was extracted/updated. */
+  sourceCompactionEpoch?: number
   sourceExcerpt?: string
   project?: string
   successCount?: number

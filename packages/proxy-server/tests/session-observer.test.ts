@@ -3690,4 +3690,124 @@ describe('session-observer.ts — async observer, triggers, reconciliation & rat
       pool.closeAll()
     }
   })
+
+  it('stamps sourceCompactionEpoch on extracted records (previousEpoch on compaction, current epoch on idle)', async () => {
+    const root = makeTempDir()
+    const now = 9_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    const ns = 'obs_epoch_stamp'
+    let emittedIdx = 0
+    let embedIdx = 0
+
+    const distinctEmbedder: EmbeddingClient = {
+      dimensions: DIM,
+      async embed(texts) {
+        return texts.map(() => {
+          embedIdx += 1
+          return new Float32Array(unitBasis(embedIdx))
+        })
+      }
+    }
+
+    const llm: LlmTransport = {
+      async complete() {
+        emittedIdx += 1
+        return {
+          toolUse: {
+            name: 'emit_records',
+            input: {
+              records: [
+                {
+                  type: 'discovery',
+                  scope: 'project',
+                  project: 'repo:epoch-app',
+                  what: `Epoch stamping discovery #${emittedIdx} with distinct wording`,
+                  where: `src/file${emittedIdx}.ts`,
+                  evidence: 'Verified in unit test',
+                  confidence: 'verified',
+                  sourceExcerpt: `Observed in turn ${emittedIdx}`
+                }
+              ]
+            }
+          },
+          usage: { inputTokens: 30, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: distinctEmbedder,
+      defaultOpenRouterApiKey: 'sk-or-epoch-stamp-test',
+      llm,
+      clock
+    })
+
+    try {
+      const observerStore = new SqliteSessionObserverStore({ namespace: ns, dbPool: pool, clock })
+      observerStore.appendEvents({
+        sessionId: 'sess-epoch-stamp',
+        provider: 'google',
+        project: 'repo:epoch-app',
+        cwd: '/mnt/Programming/epoch-app',
+        events: [
+          { type: 'user', text: `Pre-compaction work in epoch 1 ${'a'.repeat(500)}`, timestampMs: now },
+          { type: 'tool_call', name: 'run_command', input: { CommandLine: 'git status' }, timestampMs: now + 5 },
+          { type: 'tool_result', name: 'run_command', outputText: 'On branch main', timestampMs: now + 8 },
+          { type: 'assistant', text: `Finished pre-compaction work ${'b'.repeat(500)}`, timestampMs: now + 10 }
+        ],
+        nowMs: now
+      })
+      // Simulate compaction_epoch already bumped from 1 -> 2 before compaction flush runs
+      pool.getDb(ns).run(
+        'UPDATE active_sessions SET compaction_epoch = 2 WHERE session_id = ? AND provider = ?',
+        'sess-epoch-stamp',
+        'google'
+      )
+
+      await observer.flushSession(ns, 'sess-epoch-stamp', 'compaction', {
+        provider: 'google',
+        sourceCompactionEpoch: 1
+      })
+
+      // Mid-epoch 2 idle flush (no explicit sourceCompactionEpoch -> stamps current epoch 2)
+      observerStore.appendEvents({
+        sessionId: 'sess-epoch-stamp',
+        provider: 'google',
+        project: 'repo:epoch-app',
+        cwd: '/mnt/Programming/epoch-app',
+        events: [
+          { type: 'user', text: `Mid-epoch 2 follow-up ${'c'.repeat(500)}`, timestampMs: now + 100 },
+          { type: 'tool_call', name: 'run_command', input: { CommandLine: 'bun test' }, timestampMs: now + 105 },
+          { type: 'tool_result', name: 'run_command', outputText: '10 pass', timestampMs: now + 108 },
+          { type: 'assistant', text: `Mid-epoch 2 reply ${'d'.repeat(500)}`, timestampMs: now + 110 }
+        ],
+        nowMs: now + 110
+      })
+      await observer.flushSession(ns, 'sess-epoch-stamp', 'idle', { provider: 'google' })
+
+      const adapters = createNamespaceAdapters({ namespace: ns, dbPool: pool, vectorCache, clock })
+      const ids = pool
+        .getDb(ns)
+        .query<{ id: string }, []>('SELECT id FROM memories ORDER BY seq ASC')
+        .all()
+        .map(row => row.id)
+      const all = (await Promise.all(ids.map(id => adapters.store.getById(id, { includeEmbedding: false }))))
+        .filter((r): r is NonNullable<typeof r> => r !== null)
+      const byWhat = new Map(all.map(r => [r.type === 'discovery' ? r.what : '', r]))
+      const rec1 = byWhat.get('Epoch stamping discovery #1 with distinct wording')
+      const rec2 = byWhat.get('Epoch stamping discovery #2 with distinct wording')
+      expect(rec1?.sourceSessionId).toBe('sess-epoch-stamp')
+      expect(rec1?.sourceCompactionEpoch).toBe(1)
+      expect(rec2?.sourceSessionId).toBe('sess-epoch-stamp')
+      expect(rec2?.sourceCompactionEpoch).toBe(2)
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
 })

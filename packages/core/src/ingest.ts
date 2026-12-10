@@ -8,7 +8,7 @@ import {
   type TokenUsageRecorder
 } from './ports.js'
 import { normalizeScope } from './parsing.js'
-import { buildEmbeddingInput, resolveProject } from './records.js'
+import { buildEmbeddingInput, coerceCompactionEpoch, resolveProject } from './records.js'
 import { addTokenUsage, emptyTokenUsage } from './token-usage.js'
 import type { ExtractionRecordOutcome, MemoryRecord, TokenUsage } from './types.js'
 import {
@@ -210,6 +210,15 @@ export function buildUpdates(
   const isSharedScope = existing.scope === 'environment' || existing.scope === 'global'
   if (!isSharedScope && !existing.project && incoming.project) updates.project = incoming.project
   if (!existing.sourceSessionId && incoming.sourceSessionId) updates.sourceSessionId = incoming.sourceSessionId
+  const incomingEpoch = coerceCompactionEpoch(incoming.sourceCompactionEpoch)
+  if (
+    incomingEpoch !== undefined
+    && incoming.sourceSessionId
+    && (!existing.sourceSessionId || existing.sourceSessionId === incoming.sourceSessionId)
+    && (existing.sourceCompactionEpoch === undefined || incomingEpoch > existing.sourceCompactionEpoch)
+  ) {
+    updates.sourceCompactionEpoch = incomingEpoch
+  }
   if (!existing.sourceExcerpt && incoming.sourceExcerpt) updates.sourceExcerpt = incoming.sourceExcerpt
   if (incoming.supersedes && incoming.supersedes !== existing.id && existing.supersedes !== incoming.supersedes) {
     updates.supersedes = incoming.supersedes

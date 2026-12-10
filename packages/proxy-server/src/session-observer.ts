@@ -599,6 +599,7 @@ export class SessionObserver {
       hasOpenRouterKey?: boolean
       userId?: string
       provider?: WireProvider
+      sourceCompactionEpoch?: number
     } = {}
   ): Promise<void> {
     if (this.stopped || this.dbPool.isClosed()) return
@@ -637,7 +638,9 @@ export class SessionObserver {
           sessionId,
           reason,
           explicitUserKey,
-          targetProvider
+          targetProvider,
+          undefined,
+          options.sourceCompactionEpoch
         )
       } else {
         const providers = observerStore.listSessionProviders(sessionId)
@@ -648,7 +651,9 @@ export class SessionObserver {
             sessionId,
             reason,
             explicitUserKey,
-            provider
+            provider,
+            undefined,
+            options.sourceCompactionEpoch
           )
         }
       }
@@ -1083,11 +1088,12 @@ export class SessionObserver {
     const snapshot = this.takePayloadSnapshot(namespace, payload)
     const meta = extractProjectMetaFromPayload(payload, snapshot)
 
+    let compactionSourceEpoch: number | undefined
     // Google may finish a blocked stream without a summary or acknowledge a
     // fallback request without a snapshot. Let the next summary prefix establish the epoch.
     if (payload.provider !== 'google'
       || (payload.assistantText?.trim() && snapshot?.compactionEpoch !== undefined)) {
-      advanceCompactionEpochForSession(this.dbPool.getDb(namespace), {
+      const advanced = advanceCompactionEpochForSession(this.dbPool.getDb(namespace), {
         sessionId,
         provider: targetProvider,
         now: this.clock.now(),
@@ -1095,6 +1101,7 @@ export class SessionObserver {
         ...(meta.cwd ? { cwd: meta.cwd } : {}),
         ...(meta.project ? { project: meta.project } : {})
       })
+      compactionSourceEpoch = advanced.previousEpoch
     }
 
     if (shouldExtract && !this.stopped && !this.shutdownController.signal.aborted) {
@@ -1103,7 +1110,9 @@ export class SessionObserver {
         sessionId,
         'compaction',
         payload.openRouterApiKey,
-        targetProvider
+        targetProvider,
+        undefined,
+        compactionSourceEpoch
       )
     }
   }
@@ -1234,7 +1243,8 @@ export class SessionObserver {
     reason: FlushReason,
     explicitApiKey?: string,
     provider?: WireProvider,
-    nowMs?: number
+    nowMs?: number,
+    sourceCompactionEpoch?: number
   ): Promise<ExtractionDeltaOutcome> {
     let lastOutcome: ExtractionDeltaOutcome = { ok: true, skipped: true }
     for (let chunk = 0; chunk < MAX_CHUNKS_PER_FLUSH; chunk += 1) {
@@ -1247,7 +1257,8 @@ export class SessionObserver {
         reason,
         explicitApiKey,
         provider,
-        nowMs
+        nowMs,
+        sourceCompactionEpoch
       )
       if (!lastOutcome.ok || !lastOutcome.hasMore) {
         break
@@ -1262,7 +1273,8 @@ export class SessionObserver {
     reason: FlushReason,
     explicitApiKey?: string,
     provider?: WireProvider,
-    nowMs?: number
+    nowMs?: number,
+    sourceCompactionEpoch?: number
   ): Promise<ExtractionDeltaOutcome> {
     const apiKey =
       explicitApiKey?.trim()
@@ -1283,6 +1295,7 @@ export class SessionObserver {
         provider,
         apiKey,
         ...(nowMs !== undefined ? { nowMs } : {}),
+        ...(sourceCompactionEpoch !== undefined ? { sourceCompactionEpoch } : {}),
         ...(this.maxExtractionChunkChars !== undefined
           ? { maxChunkChars: this.maxExtractionChunkChars }
           : {}),

@@ -16,6 +16,12 @@ export function buildEmbeddingInput(
   return content ?? serializeRecord(record)
 }
 
+export function coerceCompactionEpoch(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0
+    ? value
+    : undefined
+}
+
 export function parseRecordFromRow(row: Record<string, unknown>, nowMs: number = Date.now()): MemoryRecord | null {
   let parsed: Partial<MemoryRecord> = {}
 
@@ -93,6 +99,9 @@ export function parseRecordFromRow(row: Record<string, unknown>, nowMs: number =
       0
     ),
     sourceSessionId: coerceOptionalString(row.source_session_id) ?? parsed.sourceSessionId,
+    ...(coerceCompactionEpoch(parsed.sourceCompactionEpoch) !== undefined
+      ? { sourceCompactionEpoch: coerceCompactionEpoch(parsed.sourceCompactionEpoch) }
+      : {}),
     sourceExcerpt: coerceOptionalString(row.source_excerpt) ?? parsed.sourceExcerpt,
     relations: normalizeRelations(parsed.relations)
   } as MemoryRecord

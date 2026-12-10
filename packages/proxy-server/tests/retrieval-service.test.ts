@@ -1080,4 +1080,125 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       pool.closeAll()
     }
   })
+
+  it('forwards HARNESS label, uses briefCheck as abstainReason, and filters same-epoch self-session memories while allowing prior-epoch recall', async () => {
+    const root = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir: root })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+
+    try {
+      const adapters = createNamespaceAdapters({
+        namespace: 'ret_epoch_self_ns',
+        dbPool: pool,
+        vectorCache,
+        embeddingDim: DIM
+      })
+      const vec = unitBasis(0)
+      await adapters.store.insert({
+        id: 'mem-prior-epoch',
+        type: 'discovery',
+        scope: 'project',
+        project: 'repo:varde',
+        what: 'Prior-epoch varde deploy rule before compaction',
+        where: 'varde',
+        evidence: 'Verified in deploy script',
+        confidence: 'verified',
+        sourceSessionId: 'sess-self-epoch',
+        sourceCompactionEpoch: 1,
+        timestamp: Date.now() - 60_000,
+        embedding: vec
+      })
+      await adapters.store.insert({
+        id: 'mem-same-epoch',
+        type: 'discovery',
+        scope: 'project',
+        project: 'repo:varde',
+        what: 'Same-epoch varde note extracted mid-epoch 2',
+        where: 'varde',
+        evidence: 'Extracted in epoch 2',
+        confidence: 'verified',
+        sourceSessionId: 'sess-self-epoch',
+        sourceCompactionEpoch: 2,
+        timestamp: Date.now() - 10_000,
+        embedding: vec
+      })
+
+      let seenUserPrompt = ''
+      const res = await runPromptRetrieval({
+        namespace: 'ret_epoch_self_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: {
+          dimensions: DIM,
+          async embed(texts) {
+            return texts.map(() => new Float32Array(vec))
+          }
+        },
+        llm: {
+          async complete(req) {
+            seenUserPrompt = typeof req.messages[0]?.content === 'string' ? req.messages[0].content : ''
+            return {
+              toolUse: {
+                name: 'emit_reranked_memories',
+                input: {
+                  briefCheck: 'Prior-epoch deploy note matches varde deploy task.',
+                  selectedIndices: [0]
+                }
+              },
+              usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+            }
+          }
+        },
+        sessionId: 'sess-self-epoch',
+        compactionEpoch: 2,
+        provider: 'google',
+        project: 'repo:varde',
+        prompt: 'Remind me of the varde deploy rule before restarting',
+        turns: []
+      })
+
+      expect(res.status).toBe('injected')
+      expect(res.injectedIds).toEqual(['mem-prior-epoch'])
+      expect(seenUserPrompt).toContain('HARNESS: Antigravity')
+      expect(seenUserPrompt).toContain('Prior-epoch varde deploy rule')
+      expect(seenUserPrompt).not.toContain('Same-epoch varde note')
+
+      // Abstention falls back to briefCheck for abstainReason
+      const abstained = await runPromptRetrieval({
+        namespace: 'ret_epoch_self_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: {
+          dimensions: DIM,
+          async embed(texts) {
+            return texts.map(() => new Float32Array(vec))
+          }
+        },
+        llm: {
+          async complete() {
+            return {
+              toolUse: {
+                name: 'emit_reranked_memories',
+                input: {
+                  briefCheck: 'Bare follow-up introduces no new target.',
+                  selectedIndices: []
+                }
+              },
+              usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+            }
+          }
+        },
+        sessionId: 'sess-other',
+        compactionEpoch: 0,
+        provider: 'anthropic',
+        project: 'repo:varde',
+        prompt: 'Sounds good, proceed with the inspection',
+        turns: []
+      })
+      expect(abstained.status).toBe('no_matches')
+      expect(abstained.abstainReason).toBe('Bare follow-up introduces no new target.')
+    } finally {
+      pool.closeAll()
+    }
+  })
 })

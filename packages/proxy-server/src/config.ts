@@ -8,6 +8,7 @@ import {
   DEFAULT_MAINTENANCE_INTERVAL_MS
 } from './maintenance-scheduler.js'
 import {
+  DEFAULT_EMBEDDING_HEDGE_DELAY_MS,
   DEFAULT_OPENROUTER_BASE_URL,
   DEFAULT_OPENROUTER_EMBEDDING_MODEL,
   DEFAULT_OPENROUTER_TIMEOUT_MS
@@ -47,6 +48,14 @@ export interface ProxyServerConfig {
   embeddingModel?: string
   /** True when using a direct OpenAI-compatible embedding endpoint (e.g. DeepInfra) instead of OpenRouter routing/user keys. */
   directEmbedding?: boolean
+  embeddingFallbackApiKey?: string
+  embeddingFallbackBaseUrl?: string
+  embeddingFallbackModel?: string
+  embeddingFallbackProvider?: Record<string, unknown>
+  /** True when fallback endpoint is direct OpenAI-compatible (omits OpenRouter `provider` payload). */
+  embeddingFallbackDirect?: boolean
+  /** Delay before firing hedged fallback while primary is still in flight (ms). */
+  embeddingHedgeDelayMs?: number
   aiProxyInternalUrl: string
   memoryProxyApiKey: string
   sessionIdleMs: number
@@ -117,6 +126,18 @@ function validateHttpUrl(name: string, raw: string): string {
   return raw.replace(/\/+$/, '')
 }
 
+function parseOptionalStrictBoolean(
+  name: string,
+  raw: string | undefined
+): boolean | undefined {
+  if (raw === undefined) return undefined
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed.length === 0) return undefined
+  if (trimmed === '1' || trimmed === 'true') return true
+  if (trimmed === '0' || trimmed === 'false') return false
+  throw new ProxyConfigError(`Invalid ${name}: expected boolean (true/false/1/0), got "${raw}"`)
+}
+
 function parseOptionalJsonObject(
   name: string,
   raw: string | undefined
@@ -171,28 +192,14 @@ export function loadProxyServerConfig(
 
   const explicitEmbeddingBaseUrl = env.EMBEDDING_BASE_URL?.trim() || undefined
   const explicitEmbeddingApiKey = env.EMBEDDING_API_KEY?.trim() || undefined
-  const rawDirectEmbedding = env.EMBEDDING_DIRECT?.trim().toLowerCase()
-  if (
-    rawDirectEmbedding !== undefined
-    && rawDirectEmbedding.length > 0
-    && !['0', '1', 'true', 'false'].includes(rawDirectEmbedding)
-  ) {
-    throw new ProxyConfigError(
-      `Invalid EMBEDDING_DIRECT: expected boolean (true/false/1/0), got "${env.EMBEDDING_DIRECT}"`
-    )
-  }
+  const parsedDirectEmbedding = parseOptionalStrictBoolean('EMBEDDING_DIRECT', env.EMBEDDING_DIRECT)
   const hasExplicitDirectVar = Boolean(explicitEmbeddingBaseUrl || explicitEmbeddingApiKey)
-  if ((rawDirectEmbedding === '0' || rawDirectEmbedding === 'false') && hasExplicitDirectVar) {
+  if (parsedDirectEmbedding === false && hasExplicitDirectVar) {
     throw new ProxyConfigError(
       'Invalid embedding config: EMBEDDING_DIRECT=false cannot be combined with EMBEDDING_BASE_URL or EMBEDDING_API_KEY'
     )
   }
-  const directEmbedding =
-    rawDirectEmbedding === '1' || rawDirectEmbedding === 'true'
-      ? true
-      : rawDirectEmbedding === '0' || rawDirectEmbedding === 'false'
-        ? false
-        : hasExplicitDirectVar
+  const directEmbedding = parsedDirectEmbedding ?? hasExplicitDirectVar
 
   let embeddingBaseUrl: string
   let embeddingApiKey: string | undefined
@@ -213,6 +220,63 @@ export function loadProxyServerConfig(
     env.EMBEDDING_MODEL?.trim()
     || env.OPENROUTER_EMBEDDING_MODEL?.trim()
     || DEFAULT_OPENROUTER_EMBEDDING_MODEL
+
+  const explicitFallbackBaseUrl = env.EMBEDDING_FALLBACK_BASE_URL?.trim() || undefined
+  const explicitFallbackApiKey = env.EMBEDDING_FALLBACK_API_KEY?.trim() || undefined
+  const explicitFallbackModel = env.EMBEDDING_FALLBACK_MODEL?.trim() || undefined
+  const embeddingFallbackProvider = parseOptionalJsonObject(
+    'EMBEDDING_FALLBACK_PROVIDER',
+    env.EMBEDDING_FALLBACK_PROVIDER
+  )
+  const parsedFallbackDirect = parseOptionalStrictBoolean(
+    'EMBEDDING_FALLBACK_DIRECT',
+    env.EMBEDDING_FALLBACK_DIRECT
+  )
+  const hasAnyFallbackVar = Boolean(
+    explicitFallbackBaseUrl
+    || explicitFallbackApiKey
+    || explicitFallbackModel
+    || embeddingFallbackProvider
+    || parsedFallbackDirect !== undefined
+  )
+  let embeddingFallbackBaseUrl: string | undefined
+  let embeddingFallbackApiKey: string | undefined
+  let embeddingFallbackModel: string | undefined
+  let embeddingFallbackDirect: boolean | undefined
+  if (hasAnyFallbackVar) {
+    if (!explicitFallbackBaseUrl) {
+      throw new ProxyConfigError(
+        'Invalid embedding fallback config: requires EMBEDDING_FALLBACK_BASE_URL'
+      )
+    }
+    if (!explicitFallbackApiKey) {
+      throw new ProxyConfigError(
+        'Invalid embedding fallback config: requires EMBEDDING_FALLBACK_API_KEY'
+      )
+    }
+    if (!explicitFallbackModel) {
+      throw new ProxyConfigError(
+        'Invalid embedding fallback config: requires EMBEDDING_FALLBACK_MODEL (must match the primary embedding vector space)'
+      )
+    }
+    embeddingFallbackBaseUrl = validateHttpUrl('EMBEDDING_FALLBACK_BASE_URL', explicitFallbackBaseUrl)
+    embeddingFallbackApiKey = explicitFallbackApiKey
+    embeddingFallbackModel = explicitFallbackModel
+    const hostName = new URL(embeddingFallbackBaseUrl).hostname.toLowerCase()
+    const isOpenRouterFallbackHost = hostName === 'openrouter.ai' || hostName.endsWith('.openrouter.ai')
+    embeddingFallbackDirect = parsedFallbackDirect ?? (!embeddingFallbackProvider && !isOpenRouterFallbackHost)
+    if (embeddingFallbackDirect && embeddingFallbackProvider) {
+      throw new ProxyConfigError(
+        'Invalid embedding fallback config: EMBEDDING_FALLBACK_DIRECT=true cannot be combined with EMBEDDING_FALLBACK_PROVIDER'
+      )
+    }
+  }
+  const embeddingHedgeDelayMs = parseStrictInt(
+    'EMBEDDING_HEDGE_DELAY_MS',
+    env.EMBEDDING_HEDGE_DELAY_MS,
+    DEFAULT_EMBEDDING_HEDGE_DELAY_MS,
+    { min: 50, max: 5_000 }
+  )
 
   const rawAiProxyInternalUrl = env.AI_PROXY_INTERNAL_URL?.trim() || ''
   const aiProxyInternalUrl = rawAiProxyInternalUrl.length > 0
@@ -286,6 +350,12 @@ export function loadProxyServerConfig(
     embeddingBaseUrl,
     embeddingModel,
     directEmbedding,
+    ...(embeddingFallbackApiKey ? { embeddingFallbackApiKey } : {}),
+    ...(embeddingFallbackBaseUrl ? { embeddingFallbackBaseUrl } : {}),
+    ...(embeddingFallbackModel ? { embeddingFallbackModel } : {}),
+    ...(embeddingFallbackProvider ? { embeddingFallbackProvider } : {}),
+    ...(embeddingFallbackDirect !== undefined ? { embeddingFallbackDirect } : {}),
+    embeddingHedgeDelayMs,
     aiProxyInternalUrl,
     memoryProxyApiKey,
     sessionIdleMs,
