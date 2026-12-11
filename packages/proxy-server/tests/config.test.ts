@@ -1,5 +1,10 @@
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'bun:test'
+import { OPENAI_TEXT_EMBEDDING_3_THRESHOLD_DEFAULTS, resolveEmbeddingThresholdDefaults } from '@claude-memory/core'
+import { NamespaceDbPool } from '../src/db.js'
+import { SqliteSettingsStore } from '../src/sqlite-settings.js'
 import {
   DEFAULT_MEMORY_HOST,
   DEFAULT_MEMORY_PORT,
@@ -124,7 +129,7 @@ describe('config.ts — ProxyServerConfig env loading & validation', () => {
     expect(openRouterCfg.directEmbedding).toBe(false)
     expect(openRouterCfg.embeddingBaseUrl).toBe('https://openrouter.ai/api/v1')
     expect(openRouterCfg.embeddingApiKey).toBe('sk-or-default')
-    expect(openRouterCfg.embeddingModel).toBe('qwen/qwen3-embedding-8b')
+    expect(openRouterCfg.embeddingModel).toBe('openai/text-embedding-3-large')
 
     const directCfg = loadProxyServerConfig({
       OPENROUTER_API_KEY: 'sk-or-unused',
@@ -183,10 +188,54 @@ describe('config.ts — ProxyServerConfig env loading & validation', () => {
         EMBEDDING_FALLBACK_DIRECT: 'true',
         EMBEDDING_FALLBACK_PROVIDER: '{"only":["PrimeIntellect"]}'
       },
+      {
+        EMBEDDING_MODEL: 'openai/text-embedding-3-large',
+        EMBEDDING_FALLBACK_BASE_URL: 'https://openrouter.ai/api/v1',
+        EMBEDDING_FALLBACK_MODEL: 'qwen/qwen3-embedding-8b',
+        EMBEDDING_FALLBACK_API_KEY: 'sk-or-only'
+      },
       { EMBEDDING_HEDGE_DELAY_MS: '10' }
     ]
     for (const env of invalidFallbackCases) {
       expect(() => loadProxyServerConfig(env)).toThrow(ProxyConfigError)
+    }
+  })
+
+  it('applies calibrated text-embedding-3-* threshold defaults through NamespaceDbPool and keeps sparse saves clean', () => {
+    expect(resolveEmbeddingThresholdDefaults('openai/text-embedding-3-large')).toEqual(
+      OPENAI_TEXT_EMBEDDING_3_THRESHOLD_DEFAULTS
+    )
+    expect(resolveEmbeddingThresholdDefaults('text-embedding-3-small')).toEqual(
+      OPENAI_TEXT_EMBEDDING_3_THRESHOLD_DEFAULTS
+    )
+    expect(resolveEmbeddingThresholdDefaults('qwen/qwen3-embedding-8b')).toEqual({})
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-te3-settings-'))
+    const pool = new NamespaceDbPool({
+      dataDir: dir,
+      defaultSettingsOverrides: resolveEmbeddingThresholdDefaults('openai/text-embedding-3-large')
+    })
+    try {
+      const store = new SqliteSettingsStore({ namespace: 'te3_ns', dbPool: pool })
+      const loaded = store.loadSettings()
+      expect(loaded.settings.stage1MinSimilarity).toBe(0.30)
+      expect(loaded.settings.consolidationThreshold).toBe(0.67)
+      expect(loaded.settings.extractionDedupThreshold).toBe(0.77)
+      expect(loaded.settings.writeReconciliationThreshold).toBe(0.62)
+      expect(loaded.overrides).toEqual({})
+
+      // Saving an unrelated toggle keeps calibrated defaults out of persisted overrides.
+      const saved = store.saveSettings({ autoExtract: false }, { enforceUserAllowlist: true })
+      expect(saved.settings.stage1MinSimilarity).toBe(0.30)
+      expect(saved.overrides).toEqual({ autoExtract: false })
+
+      // Explicit user overrides still take precedence over model defaults.
+      const custom = store.saveSettings({ stage1MinSimilarity: 0.38 }, { enforceUserAllowlist: true })
+      expect(custom.settings.stage1MinSimilarity).toBe(0.38)
+      expect(custom.overrides).toEqual({ stage1MinSimilarity: 0.38, autoExtract: false })
+    } finally {
+      pool.closeAll()
+      fs.rmSync(dir, { recursive: true, force: true })
     }
   })
 })

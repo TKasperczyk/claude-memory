@@ -14,6 +14,7 @@ import {
 import { buildCacheControl } from '../prompt-cache.js'
 import { buildEmbeddingInput } from '../records.js'
 import { upsertRelation } from '../relations.js'
+import { offsetSimilarityThreshold } from '../settings-schema.js'
 import { buildCandidateRecord, buildRecordSnippet, truncateSnippet } from '../shared.js'
 import type {
   CommandRecord,
@@ -461,7 +462,16 @@ export async function runWarningSynthesisCore(
           continue
         }
 
-        const duplicate = await findSimilarWarningCore(result.warning, deps.store, deps.embedder)
+        const warningDedupThreshold = offsetSimilarityThreshold(
+          maintenance.warningClusterSimilarityThreshold,
+          0.10
+        )
+        const duplicate = await findSimilarWarningCore(
+          result.warning,
+          deps.store,
+          deps.embedder,
+          warningDedupThreshold
+        )
         if (duplicate) {
           const percent = Math.round(duplicate.similarity * 100)
           skipped += 1

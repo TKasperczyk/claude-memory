@@ -133,7 +133,10 @@ describe('ingestExtractedRecords cross-scope reconciliation', () => {
 
   it('requests shared-scope neighbors for write reconciliation', async () => {
     const { calls } = await ingest(envIncoming, [], { action: 'ADD' })
-    expect(calls[0]).toEqual({ op: 'find', options: { excludeId: undefined, crossType: true, includeSharedScopes: true } })
+    expect(calls[0]).toEqual({
+      op: 'find',
+      options: { excludeId: undefined, crossType: true, includeSharedScopes: true, crossScopeThreshold: 0.8 }
+    })
   })
 
   it('never deterministically folds an identical record across scopes when the LLM is unavailable', async () => {
@@ -269,7 +272,7 @@ describe('reconcile prompt', () => {
   it('describes cross-scope neighbors and restricts SUPERSEDE to contradiction', () => {
     expect(RECONCILE_SYSTEM_PROMPT).not.toContain('in the same project/environment/global scope')
     expect(RECONCILE_SYSTEM_PROMPT).toContain('Neighbors may come from project, environment, or global scope')
-    expect(RECONCILE_SYSTEM_PROMPT).toContain(`cosine >= ${CROSS_SCOPE_RECONCILE_THRESHOLD.toFixed(2)}`)
+    expect(RECONCILE_SYSTEM_PROMPT).toContain('high-similarity project-scoped neighbors from any project')
     expect(RECONCILE_SYSTEM_PROMPT).toContain('Judge sameness and contradiction only')
     expect(RECONCILE_SYSTEM_PROMPT).toContain('Never use SUPERSEDE merely because INCOMING has a different scope or project')
     expect(CROSS_SCOPE_RECONCILE_THRESHOLD).toBe(0.8)

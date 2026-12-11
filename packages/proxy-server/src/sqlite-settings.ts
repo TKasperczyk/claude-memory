@@ -58,6 +58,11 @@ export class SqliteSettingsStore {
     this.clock = options.clock ?? systemClock
   }
 
+  private resolveBaseDefaults(): Settings {
+    const extra = this.dbPool.defaultSettingsOverrides
+    return extra ? ({ ...DEFAULT_SETTINGS, ...extra } as Settings) : DEFAULT_SETTINGS
+  }
+
   loadSettings(): PersistedNamespaceSettings {
     const db = this.dbPool.getDb(this.namespace)
     const row = db
@@ -66,7 +71,8 @@ export class SqliteSettingsStore {
       )
       .get()
 
-    const resolved: Record<string, number | boolean | string> = { ...DEFAULT_SETTINGS }
+    const baseDefaults = this.resolveBaseDefaults()
+    const resolved: Record<string, number | boolean | string> = { ...baseDefaults }
     let autoExtract = true
     let autoInject = true
 
@@ -97,7 +103,7 @@ export class SqliteSettingsStore {
 
     const typedSettings = resolved as unknown as Settings
     const overrides: PersistedNamespaceSettings['overrides'] = {
-      ...diffSettingsOverrides(typedSettings),
+      ...diffSettingsOverrides(typedSettings, baseDefaults),
       ...(!autoExtract ? { autoExtract: false } : {}),
       ...(!autoInject ? { autoInject: false } : {})
     }
@@ -182,14 +188,15 @@ export class SqliteSettingsStore {
       }
     }
 
+    const baseDefaults = this.resolveBaseDefaults()
     const typedSettings = nextSettings as unknown as Settings
     const sparsePayload: Record<string, number | boolean | string> = {
-      ...buildSparseSettingsFile(typedSettings),
+      ...buildSparseSettingsFile(typedSettings, baseDefaults),
       ...(!nextAutoExtract ? { autoExtract: false } : {}),
       ...(!nextAutoInject ? { autoInject: false } : {})
     }
     const overrides: PersistedNamespaceSettings['overrides'] = {
-      ...diffSettingsOverrides(typedSettings),
+      ...diffSettingsOverrides(typedSettings, baseDefaults),
       ...(!nextAutoExtract ? { autoExtract: false } : {}),
       ...(!nextAutoInject ? { autoInject: false } : {})
     }

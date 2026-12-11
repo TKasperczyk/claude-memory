@@ -9,6 +9,7 @@ import {
 } from './ports.js'
 import { normalizeScope } from './parsing.js'
 import { buildEmbeddingInput, coerceCompactionEpoch, resolveProject } from './records.js'
+import { offsetSimilarityThreshold } from './settings-schema.js'
 import { addTokenUsage, emptyTokenUsage } from './token-usage.js'
 import type { ExtractionRecordOutcome, MemoryRecord, TokenUsage } from './types.js'
 import {
@@ -396,6 +397,7 @@ export async function ingestExtractedRecords(
   let totalTokenUsage = input.initialTokenUsage ?? emptyTokenUsage()
   const useWriteReconciliation = settings.enableWriteReconciliation !== false
   const reconcileThreshold = settings.writeReconciliationThreshold ?? 0.70
+  const crossScopeReconcileThreshold = offsetSimilarityThreshold(reconcileThreshold, 0.10)
 
   for (const record of records) {
     if (skipUnembeddedRecords && (!record.embedding || record.embedding.length === 0)) {
@@ -423,7 +425,9 @@ export async function ingestExtractedRecords(
         searchLimit,
         {
           excludeId: record.supersedes,
-          ...(useWriteReconciliation ? { crossType: true, includeSharedScopes: true } : {})
+          ...(useWriteReconciliation
+            ? { crossType: true, includeSharedScopes: true, crossScopeThreshold: crossScopeReconcileThreshold }
+            : {})
         }
       )
 

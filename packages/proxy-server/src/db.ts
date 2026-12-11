@@ -5,7 +5,8 @@ import {
   DEFAULT_SERVER_EMBEDDING_DIM,
   isValidTableName,
   systemClock,
-  type Clock
+  type Clock,
+  type Settings
 } from '@claude-memory/core'
 import { backfillV4FromV3, ensureExtractionRunsV4Columns } from './migrations/v4.js'
 import { migrateV4ToV5Data } from './migrations/v5.js'
@@ -763,6 +764,7 @@ export interface NamespaceDbPoolOptions {
   maxOpenDbs?: number
   idleTtlMs?: number
   embeddingDim?: number
+  defaultSettingsOverrides?: Partial<Settings>
   clock?: Clock
   onEvict?: (namespace: string) => void
 }
@@ -779,6 +781,7 @@ export class NamespaceDbPool {
   readonly maxOpenDbs: number
   readonly idleTtlMs: number
   readonly embeddingDim: number
+  readonly defaultSettingsOverrides?: Partial<Settings>
   private readonly clock: Clock
   private readonly onEvict?: (namespace: string) => void
   private readonly handles = new Map<string, PoolEntry>()
@@ -789,6 +792,7 @@ export class NamespaceDbPool {
     this.maxOpenDbs = Math.max(1, Math.trunc(options.maxOpenDbs ?? DEFAULT_MAX_OPEN_DBS))
     this.idleTtlMs = Math.max(0, Math.trunc(options.idleTtlMs ?? DEFAULT_DB_IDLE_TTL_MS))
     this.embeddingDim = options.embeddingDim ?? DEFAULT_SERVER_EMBEDDING_DIM
+    this.defaultSettingsOverrides = options.defaultSettingsOverrides
     this.clock = options.clock ?? systemClock
     this.onEvict = options.onEvict
   }

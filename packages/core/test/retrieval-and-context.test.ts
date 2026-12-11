@@ -545,6 +545,32 @@ describe('retrieval scoring, MMR, suppression & context', () => {
       )
     ).toBe(true)
 
+    // 1b. Shared-scope floor tracks stage1MinSimilarity + 0.10 (e.g. 0.30 -> 0.40 for text-embedding-3-large)
+    const resScaled = await retrieveContextCore(
+      {
+        prompt: 'Why did EADDRINUSE fail?',
+        cwd: '/workspace/repo',
+        project: '/workspace/repo',
+        signals: { errors: [], commands: [] },
+        settings: { ...settings, stage1MinSimilarity: 0.30 },
+        injectionConfig: { maxRecords: 5, maxTokens: 2000 },
+        diagnostic: true
+      },
+      {
+        store: storeFloor,
+        embedder: { dimensions: 2, embed: async texts => texts.map(() => [1, 0]) },
+        llm: {
+          complete: async () => ({
+            toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+            usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          })
+        }
+      }
+    )
+    const scaledIds = (resScaled.stage1Candidates ?? []).map(c => c.record.id)
+    expect(scaledIds).toContain('env-low')
+    expect(scaledIds).toContain('global-low')
+
     // 2. Fail-closed when embedder throws: broad BM25 hits never reach reranker or fallback
     let rerankerInvoked = false
     const failingEmbedder: EmbeddingClient = {

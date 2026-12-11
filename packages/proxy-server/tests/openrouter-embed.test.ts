@@ -57,7 +57,7 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
 
     expect(capturedUrl).toBe('https://mock.openrouter.local/v1/embeddings')
     expect(capturedAuth).toBe('Bearer sk-user-override-9999')
-    expect(capturedBody.model).toBe('qwen/qwen3-embedding-8b')
+    expect(capturedBody.model).toBe('openai/text-embedding-3-large')
     expect(capturedBody.dimensions).toBe(1024)
     expect(capturedBody.input).toEqual(['first', 'second'])
 
@@ -79,7 +79,7 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
     expect(cosineSimilarity(result[1], makeVector(1024, i => (i === 5 ? 3 : 0.1)))).toBeCloseTo(1, 5)
   })
 
-  it('defaults OpenRouter provider routing to PrimeIntellect/SiliconFlow/DeepInfra, ignores Nebius, allows fallbacks, and denies data collection', async () => {
+  it('defaults OpenRouter provider routing to Azure ZDR with no fallbacks and denies data collection', async () => {
     let capturedProvider: unknown
 
     const embedder = createOpenRouterEmbedder({
@@ -97,32 +97,32 @@ describe('openrouter-embed.ts — OpenRouter 1024-dim MRL embedder', () => {
     await embedder.embed(['hello'])
     expect(capturedProvider).toEqual({
       data_collection: 'deny',
-      order: ['PrimeIntellect', 'SiliconFlow', 'DeepInfra'],
-      ignore: ['Nebius'],
-      allow_fallbacks: true
+      zdr: true,
+      only: ['Azure'],
+      allow_fallbacks: false
     })
 
     // Ensure returned arrays are fresh copies so callers cannot mutate DEFAULT_OPENROUTER_PROVIDER
     const cfg = buildOpenRouterProviderConfig()
-    ;(cfg.order as string[]).push('Other')
-    ;(cfg.ignore as string[]).push('Another')
+    ;(cfg.only as string[]).push('Other')
     expect(DEFAULT_OPENROUTER_PROVIDER).toEqual({
       data_collection: 'deny',
-      order: ['PrimeIntellect', 'SiliconFlow', 'DeepInfra'],
-      ignore: ['Nebius'],
-      allow_fallbacks: true
+      zdr: true,
+      only: ['Azure'],
+      allow_fallbacks: false
     })
 
-    // Custom provider overrides still enforce Nebius exclusion and data_collection: deny
+    // Custom provider overrides still unconditionally enforce data_collection: deny and zdr: true
     expect(buildOpenRouterProviderConfig({ sort: 'latency', allow_fallbacks: true })).toEqual({
       sort: 'latency',
       allow_fallbacks: true,
-      ignore: ['Nebius'],
-      data_collection: 'deny'
+      data_collection: 'deny',
+      zdr: true
     })
-    expect(buildOpenRouterProviderConfig({ ignore: ['DeepInfra', 'nebius'] })).toEqual({
-      ignore: ['DeepInfra', 'nebius'],
-      data_collection: 'deny'
+    expect(buildOpenRouterProviderConfig({ only: ['Azure'], data_collection: 'allow', zdr: false })).toEqual({
+      only: ['Azure'],
+      data_collection: 'deny',
+      zdr: true
     })
   })
 

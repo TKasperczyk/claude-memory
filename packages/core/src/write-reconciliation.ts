@@ -22,7 +22,7 @@ export const RECONCILE_SYSTEM_PROMPT = `You reconcile a newly extracted memory r
 
 You will receive:
 - INCOMING: a newly extracted memory candidate. Its observedIn field lists the projects the session worked in ("${CATCH_ALL_OBSERVATION_SITE}" when none).
-- NEIGHBORS: existing active records that are semantically similar, numbered [0]..[N-1] with their IDs. Neighbors may come from project, environment, or global scope: same-scope neighbors at cosine >= 0.70, and, for an INCOMING without a project, project-scoped neighbors from any project at cosine >= ${CROSS_SCOPE_RECONCILE_THRESHOLD.toFixed(2)}.
+- NEIGHBORS: existing active records that are semantically similar, numbered [0]..[N-1] with their IDs. Neighbors may come from project, environment, or global scope: same-scope semantic neighbors, and, for an INCOMING without a project, high-similarity project-scoped neighbors from any project.
 
 Judge sameness and contradiction only. Scope changes (e.g. widening a repo-specific record that turns out to hold across projects) are handled by the system after your decision, so never choose an action just to change a record's scope.
 

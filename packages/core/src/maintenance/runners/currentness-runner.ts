@@ -10,6 +10,7 @@ import {
   type MemoryStore,
   type TokenUsageRecorder
 } from '../../ports.js'
+import { offsetSimilarityThreshold } from '../../settings-schema.js'
 import { buildCandidateRecord, buildRecordSnippet } from '../../shared.js'
 import type { DiscoveryRecord, MaintenanceCandidateGroup, MaintenanceSettings, MemoryRecord } from '../../types.js'
 import { markDeprecatedCore } from '../operations.js'
@@ -25,8 +26,17 @@ import { applyActionWithDryRun, buildActionFromRecord, buildErrorResult, buildRe
 import type { MaintenanceRunResult, ProgressCallback } from './types.js'
 
 const CURRENTNESS_SIMILARITY_THRESHOLD = 0.7
+const CURRENTNESS_CONSOLIDATION_OFFSET = 0.05
 const CURRENTNESS_SEARCH_LIMIT = 12
 const CURRENTNESS_MAX_CLUSTER_SIZE = 8
+
+function resolveCurrentnessSimilarityThreshold(maintenance: MaintenanceSettings): number {
+  const consolidation = maintenance.consolidationThreshold
+  if (typeof consolidation === 'number' && Number.isFinite(consolidation)) {
+    return offsetSimilarityThreshold(consolidation, -CURRENTNESS_CONSOLIDATION_OFFSET, { min: 0.4 })
+  }
+  return CURRENTNESS_SIMILARITY_THRESHOLD
+}
 
 export type CurrentnessVerdictKind = 'current' | 'historical_useful' | 'superseded'
 
@@ -119,11 +129,12 @@ export async function runCurrentnessCheckCore(
     singletons = currentnessResult.singletons.length
     clusters = currentnessClusters.length
 
+    const currentnessThreshold = resolveCurrentnessSimilarityThreshold(maintenance)
     if (currentnessClusters.length > 0) {
       candidateGroups.push(...currentnessClusters.map(cluster => ({
         id: cluster.id,
         label: `Currentness cluster ${cluster.id.split('-').at(-1) ?? ''}`.trim(),
-        reason: `embedding similarity >= ${Math.round(CURRENTNESS_SIMILARITY_THRESHOLD * 100)}%`,
+        reason: `embedding similarity >= ${Math.round(currentnessThreshold * 100)}%`,
         records: cluster.members.map(member =>
           buildCandidateRecord(member.record, member.similarity === 1 ? 'embedding seed' : 'embedding neighbor', {
             similarity: member.similarity,
@@ -284,6 +295,7 @@ export async function findCurrentnessClustersCore(
 
   const clusters: CurrentnessCluster[] = []
   const singletonById = new Map<string, CurrentnessCandidate>()
+  const currentnessThreshold = resolveCurrentnessSimilarityThreshold(maintenance)
   let clusterIndex = 0
 
   for (const projectCandidates of candidatesByProject.values()) {
@@ -306,7 +318,7 @@ export async function findCurrentnessClustersCore(
         excludeId: record.id,
         excludeDeprecated: true,
         limit: CURRENTNESS_SEARCH_LIMIT,
-        similarityThreshold: CURRENTNESS_SIMILARITY_THRESHOLD
+        similarityThreshold: currentnessThreshold
       })
 
       const members: CurrentnessClusterMember[] = [{ record, similarity: 1 }]

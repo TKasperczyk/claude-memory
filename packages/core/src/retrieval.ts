@@ -29,6 +29,7 @@ import {
   type RerankCandidatesResult,
   type RerankFailureReason
 } from './retrieval-reranker.js'
+import { offsetSimilarityThreshold } from './settings-schema.js'
 import { truncateText, withTimeout } from './shared.js'
 import type {
   DiagnosticContextResult,
@@ -71,6 +72,7 @@ const STAGE1_POOL_LIMIT = 25
 const RRF_K = 60
 const RRF_TIE_EPSILON = 1e-6
 const UTILITY_NUDGE_WEIGHT = 0.005
+const SHARED_SCOPE_SIMILARITY_MARGIN = 0.10
 export const SHARED_SCOPE_MIN_SIMILARITY = 0.55
 
 function assignTieAwareDenseRanks<T>(
@@ -687,7 +689,10 @@ export async function runStage1Stage2Retrieval(args: {
   }
 
   const searchNearMisses = diagnostic ? new Map<string, NearMissRecord>() : null
-  const sharedScopeMinSimilarity = Math.max(SHARED_SCOPE_MIN_SIMILARITY, stage1MinSimilarity)
+  const sharedScopeMinSimilarity = offsetSimilarityThreshold(
+    stage1MinSimilarity,
+    SHARED_SCOPE_SIMILARITY_MARGIN
+  )
   const stage1Eligible: Stage1Entry[] = []
   let sharedScopeFilteredCount = 0
 

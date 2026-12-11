@@ -1208,11 +1208,14 @@ export function coerceSettings(value: unknown, fallback: Settings = DEFAULT_SETT
   }
 }
 
-export function diffSettingsOverrides(settings: Settings): Partial<Settings> {
+export function diffSettingsOverrides(
+  settings: Settings,
+  baseDefaults: Settings = DEFAULT_SETTINGS
+): Partial<Settings> {
   const overrides: Record<string, number | boolean | string> = {}
   for (const field of ALL_SETTINGS_FIELDS) {
     const value = normalizeSettingValue(settings[field.key])
-    const defaultValue = normalizeSettingValue(DEFAULT_SETTINGS[field.key])
+    const defaultValue = normalizeSettingValue(baseDefaults[field.key])
     if (value !== defaultValue) {
       overrides[field.key] = value
     }
@@ -1220,11 +1223,54 @@ export function diffSettingsOverrides(settings: Settings): Partial<Settings> {
   return overrides as Partial<Settings>
 }
 
-export function buildSparseSettingsFile(settings: Settings): PersistedSettingsFile {
+export function buildSparseSettingsFile(
+  settings: Settings,
+  baseDefaults: Settings = DEFAULT_SETTINGS
+): PersistedSettingsFile {
   return {
     settingsVersion: CURRENT_SETTINGS_VERSION,
-    ...diffSettingsOverrides(settings)
+    ...diffSettingsOverrides(settings, baseDefaults)
   }
+}
+
+/**
+ * Calibrated cosine threshold defaults for OpenAI text-embedding-3-* (1024-dim MRL).
+ * Empirical A/B across live p4 + personal pools showed query-doc cosines sit ~0.12-0.15
+ * lower and doc-doc cosines sit ~0.07-0.10 lower than Qwen3-Embedding-8B.
+ */
+export const OPENAI_TEXT_EMBEDDING_3_THRESHOLD_DEFAULTS = {
+  stage1MinSimilarity: 0.30,
+  minSemanticSimilarity: 0.50,
+  minScore: 0.35,
+  minSemanticOnlyScore: 0.50,
+  writeReconciliationThreshold: 0.62,
+  consolidationThreshold: 0.67,
+  crossTypeConsolidationThreshold: 0.72,
+  conflictSimilarityThreshold: 0.77,
+  extractionDedupThreshold: 0.77,
+  warningClusterSimilarityThreshold: 0.72,
+  reviewSimilarThreshold: 0.42,
+  reviewDuplicateWarningThreshold: 0.72
+} as const satisfies Partial<Settings>
+
+const OPENAI_TE3_MODEL_PATTERN = /(?:^|\/)text-embedding-3-(?:large|small)\b/i
+
+export function resolveEmbeddingThresholdDefaults(embeddingModel?: string): Partial<Settings> {
+  if (!embeddingModel) return {}
+  return OPENAI_TE3_MODEL_PATTERN.test(embeddingModel.trim())
+    ? OPENAI_TEXT_EMBEDDING_3_THRESHOLD_DEFAULTS
+    : {}
+}
+
+export function offsetSimilarityThreshold(
+  base: number,
+  delta: number,
+  bounds: { min?: number; max?: number } = {}
+): number {
+  const min = bounds.min ?? 0
+  const max = bounds.max ?? 0.95
+  const shifted = Number((base + delta).toFixed(4))
+  return Math.max(min, Math.min(max, shifted))
 }
 
 export function filterServerUserEditableSettings(input: Record<string, unknown>): {

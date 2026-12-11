@@ -157,6 +157,12 @@ function parseOptionalJsonObject(
   return parsed
 }
 
+function normalizeEmbeddingModelBasename(model: string): string {
+  const trimmed = model.trim().toLowerCase()
+  const slashIdx = trimmed.lastIndexOf('/')
+  return slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed
+}
+
 export function loadProxyServerConfig(
   env: Record<string, string | undefined> = process.env
 ): ProxyServerConfig {
@@ -257,6 +263,14 @@ export function loadProxyServerConfig(
     if (!explicitFallbackModel) {
       throw new ProxyConfigError(
         'Invalid embedding fallback config: requires EMBEDDING_FALLBACK_MODEL (must match the primary embedding vector space)'
+      )
+    }
+    if (
+      normalizeEmbeddingModelBasename(explicitFallbackModel)
+      !== normalizeEmbeddingModelBasename(embeddingModel)
+    ) {
+      throw new ProxyConfigError(
+        `Invalid embedding fallback config: EMBEDDING_FALLBACK_MODEL (${explicitFallbackModel}) does not match primary EMBEDDING_MODEL (${embeddingModel})`
       )
     }
     embeddingFallbackBaseUrl = validateHttpUrl('EMBEDDING_FALLBACK_BASE_URL', explicitFallbackBaseUrl)

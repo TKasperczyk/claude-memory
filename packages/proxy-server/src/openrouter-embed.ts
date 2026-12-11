@@ -7,7 +7,7 @@ import {
 } from '@claude-memory/core'
 
 export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
-export const DEFAULT_OPENROUTER_EMBEDDING_MODEL = 'qwen/qwen3-embedding-8b'
+export const DEFAULT_OPENROUTER_EMBEDDING_MODEL = 'openai/text-embedding-3-large'
 export const DEFAULT_OPENROUTER_TIMEOUT_MS = 10_000
 export const DEFAULT_EMBEDDING_HEDGE_DELAY_MS = 750
 export const DEFAULT_WRITE_EMBED_RETRY_MIN_TIMEOUT_MS = 5_000
@@ -16,9 +16,9 @@ export const DEFAULT_WRITE_EMBED_RETRY_BASE_DELAY_MS = 400
 const MIN_FALLBACK_REMAINING_MS = 300
 export const DEFAULT_OPENROUTER_PROVIDER = {
   data_collection: 'deny',
-  order: ['PrimeIntellect', 'SiliconFlow', 'DeepInfra'],
-  ignore: ['Nebius'],
-  allow_fallbacks: true
+  zdr: true,
+  only: ['Azure'],
+  allow_fallbacks: false
 } as const
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
@@ -137,25 +137,16 @@ export function buildOpenRouterProviderConfig(
 ): Record<string, unknown> {
   if (!configuredProvider) {
     return {
-      order: [...DEFAULT_OPENROUTER_PROVIDER.order],
-      ignore: [...DEFAULT_OPENROUTER_PROVIDER.ignore],
+      only: [...DEFAULT_OPENROUTER_PROVIDER.only],
       allow_fallbacks: DEFAULT_OPENROUTER_PROVIDER.allow_fallbacks,
-      data_collection: 'deny'
-    }
-  }
-  const existingIgnore = Array.isArray(configuredProvider.ignore)
-    ? configuredProvider.ignore.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-    : []
-  const mergedIgnore = [...existingIgnore]
-  for (const excluded of DEFAULT_OPENROUTER_PROVIDER.ignore) {
-    if (!mergedIgnore.some(entry => entry.toLowerCase() === excluded.toLowerCase())) {
-      mergedIgnore.push(excluded)
+      data_collection: 'deny',
+      zdr: true
     }
   }
   return {
     ...configuredProvider,
-    ignore: mergedIgnore,
-    data_collection: 'deny'
+    data_collection: 'deny',
+    zdr: true
   }
 }
 

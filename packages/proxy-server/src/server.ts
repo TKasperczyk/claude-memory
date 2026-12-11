@@ -4,6 +4,7 @@ import path from 'node:path'
 import {
   DEFAULT_SERVER_EMBEDDING_DIM,
   isPlainObject,
+  resolveEmbeddingThresholdDefaults,
   systemClock,
   type Clock,
   type EmbeddingClient,
@@ -29,6 +30,7 @@ import { MaintenanceScheduler } from './maintenance-scheduler.js'
 import { handleMcpRoute } from './mcp-handler.js'
 import { handleMeRoute, isKnownMeRoute } from './me-handler.js'
 import {
+  DEFAULT_OPENROUTER_EMBEDDING_MODEL,
   createOpenRouterEmbedder,
   createResilientEmbedder,
   type FetchLike
@@ -236,11 +238,13 @@ export function createSidecarServer(
     clock
   })
 
+  const effectiveEmbedModel = embedModel ?? (deps.baseEmbedder ? undefined : DEFAULT_OPENROUTER_EMBEDDING_MODEL)
   const dbPool = new NamespaceDbPool({
     dataDir: config.dataDir,
     maxOpenDbs: config.maxOpenDbs,
     idleTtlMs: config.dbIdleTtlMs,
     embeddingDim,
+    defaultSettingsOverrides: resolveEmbeddingThresholdDefaults(effectiveEmbedModel),
     clock,
     onEvict: (ns) => {
       vectorCache.invalidate(ns)
