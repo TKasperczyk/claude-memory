@@ -1173,4 +1173,86 @@ describe('maintenance-scheduler.ts — staggered per-namespace 1024-dim maintena
       pool.closeAll()
     }
   })
+
+  it('sets hasErrors=true and persists has_errors=1 when an operation records item-level LLM errors without throwing fatally', async () => {
+    const root = makeTempDir()
+    const now = 6_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    const ns = 'item_err_ns'
+
+    try {
+      const adapters = createNamespaceAdapters({
+        namespace: ns,
+        dbPool: pool,
+        vectorCache,
+        embeddingDim: DIM,
+        clock
+      })
+      const sharedVec = unitBasis(4)
+      await adapters.store.insert({
+        id: 'dup-rec-1',
+        type: 'discovery',
+        scope: 'project',
+        project: 'repo:err-app',
+        what: 'Voice gate threshold is 0.20 calibrated on recorded audio',
+        where: 'voice-gate.py',
+        evidence: 'Measured on recordings',
+        confidence: 'verified',
+        timestamp: now - 10_000,
+        embedding: sharedVec
+      })
+      await adapters.store.insert({
+        id: 'dup-rec-2',
+        type: 'discovery',
+        scope: 'project',
+        project: 'repo:err-app',
+        what: 'Voice gate threshold is 0.20 based on recorded session audio',
+        where: 'voice-gate.py',
+        evidence: 'Measured on live session',
+        confidence: 'verified',
+        timestamp: now - 5_000,
+        embedding: sharedVec
+      })
+
+      const scheduler = new MaintenanceScheduler({
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: {
+          dimensions: DIM,
+          async embed(texts) {
+            return texts.map(() => new Float32Array(sharedVec))
+          }
+        },
+        llm: {
+          async complete() {
+            throw new Error('Anthropic proxy HTTP 503: No tokens available in pool')
+          }
+        },
+        clock,
+        logger: { info: () => {}, warn: () => {}, error: () => {} }
+      })
+
+      try {
+        const run = await scheduler.runOnceForNamespace(ns, 'auto', {
+          dryRun: false
+        })
+        expect(run).not.toBeNull()
+        const consolidation = run!.results.find(r => r.operation === 'consolidation')
+        expect(consolidation?.summary?.errors).toBeGreaterThan(0)
+        expect(run!.hasErrors).toBe(true)
+
+        const persistedRow = pool
+          .getDb(ns)
+          .query<{ has_errors: number }, [string]>('SELECT has_errors FROM maintenance_runs WHERE run_id = ?')
+          .get(run!.runId)
+        expect(persistedRow?.has_errors).toBe(1)
+      } finally {
+        await scheduler.stop()
+      }
+    } finally {
+      pool.closeAll()
+    }
+  })
 })

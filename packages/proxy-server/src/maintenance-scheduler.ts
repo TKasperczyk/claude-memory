@@ -2,6 +2,7 @@ import {
   DEFAULT_SERVER_EMBEDDING_DIM,
   HOUR_MS,
   aggregateResults,
+  hasMaintenanceRunErrors,
   runConflictResolutionCore,
   runConsolidationCore,
   runCrossTypeConsolidationCore,
@@ -793,7 +794,7 @@ export class MaintenanceScheduler {
       results,
       summary,
       duration: totalDuration,
-      hasErrors: summary.operationsFailed > 0
+      hasErrors: hasMaintenanceRunErrors(results, summary)
     }
 
     const maintenanceRunStore = new SqliteMaintenanceRunStore({

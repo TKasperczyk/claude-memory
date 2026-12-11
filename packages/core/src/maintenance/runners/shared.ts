@@ -37,6 +37,19 @@ export function normalizeOperations(operations: string[], results: OperationResu
   return asStringArray(results.map(result => result.operation), { trim: true, filterEmpty: true, unique: true })
 }
 
+export function hasOperationErrors(result: OperationResult): boolean {
+  if (Boolean(asTrimmedString(result.error))) return true
+  const errCount = result.summary?.errors
+  return typeof errCount === 'number' && Number.isFinite(errCount) && errCount > 0
+}
+
+export function hasMaintenanceRunErrors(
+  results: OperationResult[],
+  summary: MaintenanceRunSummary
+): boolean {
+  return summary.operationsFailed > 0 || results.some(hasOperationErrors)
+}
+
 export function aggregateResults(results: OperationResult[]): MaintenanceRunSummary {
   const summary = emptyMaintenanceRunSummary()
 

@@ -8,6 +8,7 @@ import {
   asString,
   asStringArray,
   asTrimmedString,
+  hasMaintenanceRunErrors,
   isPlainObject,
   normalizeOperations,
   sumOperationDurations
@@ -76,7 +77,7 @@ export function buildMaintenanceRun(
     results: normalizedResults,
     summary,
     duration: sumOperationDurations(normalizedResults),
-    hasErrors: summary.operationsFailed > 0
+    hasErrors: hasMaintenanceRunErrors(normalizedResults, summary)
   }
 }
 
@@ -152,7 +153,7 @@ function coerceMaintenanceRun(value: unknown, runId: string): MaintenanceRun | n
     results,
     summary,
     duration: duration === null ? sumOperationDurations(results) : Math.max(0, duration),
-    hasErrors: asBoolean(record.hasErrors) ?? summary.operationsFailed > 0
+    hasErrors: asBoolean(record.hasErrors) ?? hasMaintenanceRunErrors(results, summary)
   }
 }
 

@@ -695,6 +695,8 @@ export type {
 
 export {
   aggregateResults,
+  hasMaintenanceRunErrors,
+  hasOperationErrors,
   applyActionWithDryRun,
   buildAction,
   buildActionFromRecord,
