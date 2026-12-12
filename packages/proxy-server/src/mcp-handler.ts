@@ -36,11 +36,17 @@ export const MCP_BATCH_CONCURRENCY = 4
 export const MCP_SEARCH_EMBED_TIMEOUT_MS = 5_000
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05'])
 
+// Memory tools operate solely on the user's namespace; soft-delete deprecations are reversible via restore_memory.
+// Codex uses these MCP hints to auto-approve calls outside danger-full-access (including -s read-only).
+const READ_ONLY_TOOL_ANNOTATIONS = { readOnlyHint: true, openWorldHint: false } as const
+const CLOSED_MUTATING_TOOL_ANNOTATIONS = { destructiveHint: false, openWorldHint: false } as const
+
 export const SERVER_MCP_TOOLS = [
   {
     name: 'search_memories',
     description:
       'Search stored technical memories (commands, errors, discoveries, procedures, warnings) in your memory namespace.',
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -64,6 +70,7 @@ export const SERVER_MCP_TOOLS = [
   {
     name: 'update_memory',
     description: 'Update fields on an existing memory record by ID or unique prefix.',
+    annotations: CLOSED_MUTATING_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -99,6 +106,7 @@ export const SERVER_MCP_TOOLS = [
   {
     name: 'deprecate_memory',
     description: 'Deprecate an outdated or incorrect memory record with a reason.',
+    annotations: CLOSED_MUTATING_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -115,6 +123,7 @@ export const SERVER_MCP_TOOLS = [
   {
     name: 'restore_memory',
     description: 'Restore a previously deprecated memory record.',
+    annotations: CLOSED_MUTATING_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {

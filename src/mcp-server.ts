@@ -249,6 +249,9 @@ const server = new McpServer({
   version: '0.3.1'
 })
 
+const READ_ONLY_TOOL_ANNOTATIONS = { readOnlyHint: true, openWorldHint: false }
+const CLOSED_MUTATING_TOOL_ANNOTATIONS = { destructiveHint: false, openWorldHint: false }
+
 server.tool(
   'search_memories',
   'Search the memory knowledge base using hybrid BM25 + semantic search. Relevant memories are auto-injected at prompt start, so avoid redundant calls on routine turns, but DO call this proactively when entering an unfamiliar subsystem, debugging an unexpected failure, verifying host/environment setup, or checking project conventions and procedures not already injected.',
@@ -258,6 +261,7 @@ server.tool(
     type: z.enum(RECORD_TYPES).optional().describe('Filter by record type'),
     limit: z.number().int().min(1).max(50).default(10).describe('Maximum number of results')
   },
+  READ_ONLY_TOOL_ANNOTATIONS,
   async ({ query, project, type, limit }) => {
     return runSearchMemoriesTool({ query, project, type: type as RecordType | undefined, limit })
   }
@@ -297,6 +301,7 @@ server.tool(
     reason: z.string().optional().describe('Warning rationale (warning records)'),
     severity: z.enum(['caution', 'warning', 'critical']).optional().describe('Warning severity')
   },
+  CLOSED_MUTATING_TOOL_ANNOTATIONS,
   async (input) => {
     return runUpdateMemoryTool(input as UpdateMemoryToolInput)
   }
@@ -309,6 +314,7 @@ server.tool(
     id: z.string().describe('Full memory record ID, or the unique short prefix shown in an injected entry\'s id field'),
     reason: z.string().min(10).describe('Why the record is wrong — cite the first-hand evidence. Stored as deprecation provenance.')
   },
+  CLOSED_MUTATING_TOOL_ANNOTATIONS,
   async ({ id, reason }) => {
     return runDeprecateMemoryTool({ id, reason })
   }

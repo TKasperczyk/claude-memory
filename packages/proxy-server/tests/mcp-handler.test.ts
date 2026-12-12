@@ -154,11 +154,11 @@ describe('mcp-handler.ts — Streamable HTTP JSON-RPC 2.0 /v1/memory/mcp', () =>
     })
     expect(listRes.status).toBe(200)
     const listJson = (await listRes.json()) as { result: { tools: typeof SERVER_MCP_TOOLS } }
-    expect(listJson.result.tools.map(t => t.name)).toEqual([
-      'search_memories',
-      'update_memory',
-      'deprecate_memory',
-      'restore_memory'
+    expect(listJson.result.tools.map(t => ({ name: t.name, annotations: t.annotations }))).toEqual([
+      { name: 'search_memories', annotations: { readOnlyHint: true, openWorldHint: false } },
+      { name: 'update_memory', annotations: { destructiveHint: false, openWorldHint: false } },
+      { name: 'deprecate_memory', annotations: { destructiveHint: false, openWorldHint: false } },
+      { name: 'restore_memory', annotations: { destructiveHint: false, openWorldHint: false } }
     ])
 
     const mixedBatchRes = await callMcp({
