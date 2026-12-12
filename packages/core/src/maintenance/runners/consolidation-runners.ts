@@ -8,6 +8,7 @@ import {
   type MemoryStore,
   type TokenUsageRecorder
 } from '../../ports.js'
+import { asStringArray } from '../../parsing.js'
 import { isAbsolutePath } from '../../record-updates.js'
 import { buildCandidateRecord, buildRecordSnippet, truncateSnippet } from '../../shared.js'
 import type { MaintenanceAction, MaintenanceCandidateGroup, MaintenanceSettings, MemoryRecord } from '../../types.js'
@@ -18,7 +19,8 @@ import {
   llmVerifyConsolidationCore,
   pickConsolidationFallback,
   resolveMergeGroups,
-  type ConsolidationVerificationResult
+  type ConsolidationVerificationResult,
+  type SynthesizedFieldValue
 } from '../consolidation.js'
 import type { ConsolidationVerdictMode } from '../verdicts.js'
 import { buildAction, buildDeprecatedRecordsById, buildErrorResult, buildResult, toErrorMessage } from './shared.js'
@@ -131,120 +133,167 @@ function buildContextUpdate(
   return changed ? next : undefined
 }
 
-export function normalizeSynthesizedFields(
+function normalizeListField(rawValue: SynthesizedFieldValue): string[] {
+  if (Array.isArray(rawValue)) {
+    return asStringArray(rawValue, { trim: true, filterEmpty: true })
+  }
+  return parseStringList(rawValue)
+}
+
+function normalizeSynthesizedFieldsDetailed(
   keeperRecord: MemoryRecord,
-  synthesizedFields: Record<string, string>,
+  synthesizedFields: Record<string, SynthesizedFieldValue>,
   options: { canonicalizePath?: (targetPath: string) => string } = {}
-): Partial<MemoryRecord> {
+): { updates: Partial<MemoryRecord>; droppedKeys: string[] } {
   const updates: Record<string, unknown> = {}
+  const droppedKeys: string[] = []
 
   for (const [rawKey, rawValue] of Object.entries(synthesizedFields)) {
     const key = rawKey.trim()
-    const value = rawValue.trim()
-    if (!key || !value) continue
-    if (PROTECTED_SYNTHESIS_FIELDS.has(key)) continue
+    if (!key) continue
+    if (PROTECTED_SYNTHESIS_FIELDS.has(key)) {
+      droppedKeys.push(key)
+      continue
+    }
 
+    const stringValue = typeof rawValue === 'string' ? rawValue.trim() : ''
+    const isList = Array.isArray(rawValue)
+    if ((!isList && !stringValue) || (isList && rawValue.length === 0)) {
+      droppedKeys.push(key)
+      continue
+    }
+
+    let applied = false
     switch (keeperRecord.type) {
       case 'command': {
+        if (isList) break
         if (key === 'command' || key === 'truncatedOutput' || key === 'resolution') {
-          updates[key] = value
-          continue
+          updates[key] = stringValue
+          applied = true
+        } else if (key === 'exitCode') {
+          const parsed = parseIntField(stringValue)
+          if (parsed !== undefined) {
+            updates.exitCode = parsed
+            applied = true
+          }
+        } else if (key === 'outcome' && (stringValue === 'success' || stringValue === 'failure' || stringValue === 'partial')) {
+          updates.outcome = stringValue
+          applied = true
+        } else if (key === 'context') {
+          const parsed = parseObjectField(stringValue)
+          if (parsed) {
+            const context = buildContextUpdate(
+              keeperRecord.context as unknown as Record<string, unknown>,
+              parsed,
+              ['project', 'cwd', 'intent'],
+              options.canonicalizePath
+            )
+            if (context) {
+              updates.context = context
+              applied = true
+            }
+          }
         }
-        if (key === 'exitCode') {
-          const parsed = parseIntField(value)
-          if (parsed !== undefined) updates.exitCode = parsed
-          continue
-        }
-        if (key === 'outcome' && (value === 'success' || value === 'failure' || value === 'partial')) {
-          updates.outcome = value
-          continue
-        }
-        if (key === 'context') {
-          const parsed = parseObjectField(value)
-          if (!parsed) continue
-          const context = buildContextUpdate(
-            keeperRecord.context as unknown as Record<string, unknown>,
-            parsed,
-            ['project', 'cwd', 'intent'],
-            options.canonicalizePath
-          )
-          if (context) updates.context = context
-        }
-        continue
+        break
       }
       case 'error': {
+        if (isList) break
         if (key === 'errorText' || key === 'errorType' || key === 'cause' || key === 'resolution') {
-          updates[key] = value
-          continue
+          updates[key] = stringValue
+          applied = true
+        } else if (key === 'context') {
+          const parsed = parseObjectField(stringValue)
+          if (parsed) {
+            const context = buildContextUpdate(
+              keeperRecord.context as unknown as Record<string, unknown>,
+              parsed,
+              ['project', 'file', 'tool'],
+              options.canonicalizePath
+            )
+            if (context) {
+              updates.context = context
+              applied = true
+            }
+          }
         }
-        if (key === 'context') {
-          const parsed = parseObjectField(value)
-          if (!parsed) continue
-          const context = buildContextUpdate(
-            keeperRecord.context as unknown as Record<string, unknown>,
-            parsed,
-            ['project', 'file', 'tool'],
-            options.canonicalizePath
-          )
-          if (context) updates.context = context
-        }
-        continue
+        break
       }
       case 'discovery': {
+        if (isList) break
         if (key === 'what' || key === 'where' || key === 'evidence') {
-          updates[key] = value
-          continue
+          updates[key] = stringValue
+          applied = true
+        } else if (key === 'confidence' && (stringValue === 'verified' || stringValue === 'inferred' || stringValue === 'tentative')) {
+          updates.confidence = stringValue
+          applied = true
         }
-        if (key === 'confidence' && (value === 'verified' || value === 'inferred' || value === 'tentative')) {
-          updates.confidence = value
-        }
-        continue
+        break
       }
       case 'procedure': {
-        if (key === 'name' || key === 'verification') {
-          updates[key] = value
-          continue
-        }
         if (key === 'steps') {
-          const steps = parseStringList(value)
-          if (steps.length > 0) updates.steps = steps
-          continue
+          const steps = normalizeListField(rawValue)
+          if (steps.length > 0) {
+            updates.steps = steps
+            applied = true
+          }
+        } else if (key === 'prerequisites') {
+          const prereqs = normalizeListField(rawValue)
+          if (prereqs.length > 0) {
+            updates.prerequisites = prereqs
+            applied = true
+          }
+        } else if (!isList && (key === 'name' || key === 'verification')) {
+          updates[key] = stringValue
+          applied = true
+        } else if (!isList && key === 'context') {
+          const parsed = parseObjectField(stringValue)
+          if (parsed) {
+            const context = buildContextUpdate(
+              keeperRecord.context as unknown as Record<string, unknown>,
+              parsed,
+              ['project'],
+              options.canonicalizePath
+            )
+            if (context) {
+              updates.context = context
+              applied = true
+            }
+          }
         }
-        if (key === 'prerequisites') {
-          updates.prerequisites = parseStringList(value)
-          continue
-        }
-        if (key === 'context') {
-          const parsed = parseObjectField(value)
-          if (!parsed) continue
-          const context = buildContextUpdate(
-            keeperRecord.context as unknown as Record<string, unknown>,
-            parsed,
-            ['project'],
-            options.canonicalizePath
-          )
-          if (context) updates.context = context
-        }
-        continue
+        break
       }
       case 'warning': {
-        if (key === 'avoid' || key === 'useInstead' || key === 'reason') {
-          updates[key] = value
-          continue
-        }
-        if (key === 'severity' && (value === 'caution' || value === 'warning' || value === 'critical')) {
-          updates.severity = value
-          continue
-        }
         if (key === 'sourceRecordIds') {
-          updates.sourceRecordIds = parseStringList(value)
+          const ids = normalizeListField(rawValue)
+          if (ids.length > 0) {
+            updates.sourceRecordIds = ids
+            applied = true
+          }
+        } else if (!isList && (key === 'avoid' || key === 'useInstead' || key === 'reason')) {
+          updates[key] = stringValue
+          applied = true
+        } else if (!isList && key === 'severity' && (stringValue === 'caution' || stringValue === 'warning' || stringValue === 'critical')) {
+          updates.severity = stringValue
+          applied = true
         }
-        continue
+        break
       }
+    }
+
+    if (!applied) {
+      droppedKeys.push(key)
     }
   }
 
-  return updates as Partial<MemoryRecord>
+  return { updates: updates as Partial<MemoryRecord>, droppedKeys }
+}
+
+export function normalizeSynthesizedFields(
+  keeperRecord: MemoryRecord,
+  synthesizedFields: Record<string, SynthesizedFieldValue>,
+  options: { canonicalizePath?: (targetPath: string) => string } = {}
+): Partial<MemoryRecord> {
+  return normalizeSynthesizedFieldsDetailed(keeperRecord, synthesizedFields, options).updates
 }
 
 export function summarizeCluster(cluster: { id: string; successCount?: number; lastUsed?: number; timestamp?: number }[]): {
@@ -364,21 +413,39 @@ async function runConsolidationInternal(
     }
   }
 
+  const prepareSynthesizedUpdate = (
+    keeperId: string,
+    synthesizedFields: Record<string, SynthesizedFieldValue>,
+    clusterRecords: MemoryRecord[],
+    preDroppedKeys: readonly string[] = []
+  ): { ok: true; typedFields: Partial<MemoryRecord> } | { ok: false; reason: string } => {
+    const keeperRecord = clusterRecords.find(r => r.id === keeperId)
+    if (!keeperRecord) {
+      return { ok: false, reason: 'keeper record missing from cluster' }
+    }
+    const { updates: typedFields, droppedKeys } = normalizeSynthesizedFieldsDetailed(
+      keeperRecord,
+      synthesizedFields,
+      { canonicalizePath: deps.canonicalizePath }
+    )
+    const allDropped = [...preDroppedKeys, ...droppedKeys]
+    if (allDropped.length > 0) {
+      return {
+        ok: false,
+        reason: `invalid or dropped synthesis field(s): ${[...new Set(allDropped)].join(', ')}`
+      }
+    }
+    if (Object.keys(typedFields).length === 0) {
+      return { ok: false, reason: 'no valid content fields to apply' }
+    }
+    return { ok: true, typedFields }
+  }
+
   const applySynthesized = async (
     keeperId: string,
-    synthesizedFields: Record<string, string>,
-    clusterRecords: MemoryRecord[]
+    typedFields: Partial<MemoryRecord>
   ): Promise<boolean> => {
     try {
-      const keeperRecord = clusterRecords.find(r => r.id === keeperId)
-      if (!keeperRecord) return false
-      const typedFields = normalizeSynthesizedFields(keeperRecord, synthesizedFields, {
-        canonicalizePath: deps.canonicalizePath
-      })
-      if (Object.keys(typedFields).length === 0) {
-        log.warn('  -> Synthesis skipped: no valid content fields to apply')
-        return false
-      }
       return await deps.store.update(keeperId, typedFields)
     } catch (error) {
       log.warn(`  -> Synthesis failed, keeping original content: ${toErrorMessage(error)}`)
@@ -503,8 +570,8 @@ async function runConsolidationInternal(
       const cluster = clusters[i]
       const clusterRecords = cluster.members.map(member => member.record)
       const buildDeprecatedRecords = buildDeprecatedRecordsById(clusterRecords)
-      // Keepers with freshly synthesized text stay unchecked so the next run re-scans them.
-      const synthesizedKeeperIds = new Set<string>()
+      // Keepers with freshly synthesized text (and groups skipped due to failed synthesis) stay unchecked so the next run re-scans them.
+      const keepUncheckedIds = new Set<string>()
       let checkedAt: number | null = null
       const types = [...new Set(clusterRecords.map(r => r.type))].join(', ')
       log.info(`Processing ${isCrossType ? 'cross-type ' : ''}cluster ${i + 1}/${clusters.length} (${clusterRecords.length} records, types: ${types})`)
@@ -552,6 +619,30 @@ async function runConsolidationInternal(
           const groupDeprecatedIds = 'mergedIds' in group ? group.mergedIds : (group as { deprecatedIds: string[] }).deprecatedIds
           if (!groupDeprecatedIds || groupDeprecatedIds.length === 0) continue
 
+          const synth = 'synthesizedFields' in group
+            ? (group as { synthesizedFields?: Record<string, SynthesizedFieldValue> }).synthesizedFields
+            : undefined
+          const preDropped = 'droppedSynthesisFields' in group
+            ? ((group as { droppedSynthesisFields?: string[] }).droppedSynthesisFields ?? [])
+            : []
+          const synthesisRequested =
+            Boolean('synthesisRequested' in group && (group as { synthesisRequested?: boolean }).synthesisRequested)
+            || Boolean(synth && Object.keys(synth).length > 0)
+            || preDropped.length > 0
+
+          let preparedSynth: Partial<MemoryRecord> | null = null
+          if (synthesisRequested) {
+            const validated = prepareSynthesizedUpdate(group.keptId, synth ?? {}, clusterRecords, preDropped)
+            if (!validated.ok) {
+              counters.errors += 1
+              keepUncheckedIds.add(group.keptId)
+              for (const id of groupDeprecatedIds) keepUncheckedIds.add(id)
+              log.warn(`  -> Skipping merge for keeper ${group.keptId.slice(0, 8)}...: ${validated.reason}`)
+              continue
+            }
+            preparedSynth = validated.typedFields
+          }
+
           if (dryRun) {
             checkedAt = clock.now()
             actions.push(buildAction({
@@ -564,7 +655,8 @@ async function runConsolidationInternal(
                 deprecatedIds: groupDeprecatedIds,
                 deprecatedRecords: buildDeprecatedRecords(groupDeprecatedIds),
                 ...(group.reason ? { decisionReason: group.reason } : {}),
-                ...(verificationError ? { verificationError } : {})
+                ...(verificationError ? { verificationError } : {}),
+                ...(preparedSynth ? { synthesized: true } : {})
               }
             }))
             deprecated += groupDeprecatedIds.length
@@ -573,6 +665,26 @@ async function runConsolidationInternal(
             const mergeRecords = [group.keptId, ...groupDeprecatedIds]
               .map(id => clusterRecords.find(r => r.id === id))
               .filter(Boolean) as MemoryRecord[]
+            if (mergeRecords.length < 2) continue
+
+            // Apply requested keeper synthesis BEFORE deprecating merged sources so unique
+            // details are never lost if synthesis fails.
+            let synthesized = false
+            if (preparedSynth) {
+              synthesized = await applySynthesized(group.keptId, preparedSynth)
+              if (!synthesized) {
+                counters.errors += 1
+                keepUncheckedIds.add(group.keptId)
+                for (const id of groupDeprecatedIds) keepUncheckedIds.add(id)
+                log.warn(
+                  `  -> Skipping merge for keeper ${group.keptId.slice(0, 8)}...: keeper synthesis update returned false`
+                )
+                continue
+              }
+              keepUncheckedIds.add(group.keptId)
+              log.info(`  -> Synthesized ${Object.keys(preparedSynth).length} fields into keeper`)
+            }
+
             const result = await consolidateClusterCore(mergeRecords, deps.store, {
               keeperId: group.keptId,
               deprecationReasonPrefix: reasonPrefix,
@@ -580,18 +692,6 @@ async function runConsolidationInternal(
             })
             checkedAt = clock.now()
             if (!result || result.deprecatedIds.length === 0) continue
-
-            const synth = 'synthesizedFields' in group
-              ? (group as { synthesizedFields?: Record<string, string> }).synthesizedFields
-              : undefined
-            let synthesized = false
-            if (synth && Object.keys(synth).length > 0) {
-              synthesized = await applySynthesized(result.keptId, synth, clusterRecords)
-              if (synthesized) {
-                synthesizedKeeperIds.add(result.keptId)
-                log.info(`  -> Synthesized ${Object.keys(synth).length} fields into keeper`)
-              }
-            }
 
             actions.push(buildAction({
               type: 'merge',
@@ -620,7 +720,7 @@ async function runConsolidationInternal(
         log.warn(`  -> Error processing cluster: ${toErrorMessage(error)}`)
       } finally {
         if (!dryRun && checkedAt) {
-          const toMark = clusterRecords.filter(r => !synthesizedKeeperIds.has(r.id))
+          const toMark = clusterRecords.filter(r => !keepUncheckedIds.has(r.id))
           const failed = await markChecked(toMark, checkedAt)
           if (failed > 0) {
             counters.errors += failed

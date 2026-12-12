@@ -1,6 +1,6 @@
 import type { EmbeddingClient } from '../embeddings.js'
 import { completeWithTool } from '../llm-helpers.js'
-import { isPlainObject } from '../parsing.js'
+import { asStringArray, isPlainObject } from '../parsing.js'
 import {
   systemClock,
   type Clock,
@@ -31,11 +31,17 @@ export interface ConsolidationResult {
   lastUsed: number
 }
 
+export type SynthesizedFieldValue = string | string[]
+
 export interface ConsolidationMergeGroup {
   keptId: string
   mergedIds: string[]
   reason: string
-  synthesizedFields?: Record<string, string>
+  synthesizedFields?: Record<string, SynthesizedFieldValue>
+  /** True when the LLM returned a non-empty synthesizedFields object (even if parsing dropped invalid entries). */
+  synthesisRequested?: boolean
+  /** Raw keys from synthesizedFields dropped during parsing (e.g. empty strings, empty arrays, or invalid types). */
+  droppedSynthesisFields?: string[]
 }
 
 export interface ConsolidationVerificationResult {
@@ -468,12 +474,25 @@ export function coerceConsolidationVerification(value: unknown): ConsolidationVe
         : []
       const groupReason = typeof group.reason === 'string' ? group.reason.trim() : reason
 
-      let synthesizedFields: Record<string, string> | undefined
+      let synthesizedFields: Record<string, SynthesizedFieldValue> | undefined
+      let synthesisRequested = false
+      const droppedSynthesisFields: string[] = []
       if (isPlainObject(group.synthesizedFields)) {
-        const fields: Record<string, string> = {}
-        for (const [key, val] of Object.entries(group.synthesizedFields as Record<string, unknown>)) {
+        const rawEntries = Object.entries(group.synthesizedFields as Record<string, unknown>)
+        if (rawEntries.length > 0) synthesisRequested = true
+        const fields: Record<string, SynthesizedFieldValue> = {}
+        for (const [key, val] of rawEntries) {
           if (typeof val === 'string' && val.trim().length > 0) {
             fields[key] = val.trim()
+          } else if (Array.isArray(val)) {
+            const cleaned = asStringArray(val, { trim: true, filterEmpty: true })
+            if (cleaned.length > 0) {
+              fields[key] = cleaned
+            } else {
+              droppedSynthesisFields.push(key)
+            }
+          } else {
+            droppedSynthesisFields.push(key)
           }
         }
         if (Object.keys(fields).length > 0) synthesizedFields = fields
@@ -481,7 +500,14 @@ export function coerceConsolidationVerification(value: unknown): ConsolidationVe
 
       const cleanMergedIds = [...new Set(mergedIds.filter(id => id !== keptId))]
       if (keptId && cleanMergedIds.length > 0) {
-        mergeGroups.push({ keptId, mergedIds: cleanMergedIds, reason: groupReason, synthesizedFields })
+        mergeGroups.push({
+          keptId,
+          mergedIds: cleanMergedIds,
+          reason: groupReason,
+          synthesizedFields,
+          ...(synthesisRequested ? { synthesisRequested: true } : {}),
+          ...(droppedSynthesisFields.length > 0 ? { droppedSynthesisFields } : {})
+        })
       }
     }
 

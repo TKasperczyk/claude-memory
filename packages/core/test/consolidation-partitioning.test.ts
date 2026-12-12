@@ -4,18 +4,23 @@ import {
   DEFAULT_MAINTENANCE_SETTINGS,
   findCrossTypeClustersCore,
   findSimilarClustersCore,
+  findWarningCandidatesCore,
   runConsolidationCore,
   validateSettingValue,
+  type CommandRecord,
   type ConsolidationCluster,
   type DiscoveryRecord,
+  type ErrorRecord,
   type LlmTransport,
   type MaintenanceSettings,
   type MemoryRecord,
   type MemoryScalarPatch,
   type MemoryStore,
+  type ProcedureRecord,
   type RecordType,
   type VectorSimilarQuery
 } from '../src/index.js'
+import { normalizeSynthesizedFields } from '../src/maintenance/runners/consolidation-runners.js'
 import {
   UnionFind,
   partitionConsolidationEdges,
@@ -222,6 +227,7 @@ describe('runConsolidationCore check stamping after synthesis', () => {
     const byId = new Map(records.map(r => [r.id, { ...r }]))
     const checkStamps: string[][] = []
     const updates: Array<{ id: string; updates: Partial<MemoryRecord> }> = []
+    const ops: string[] = []
     const store = {
       query: async ({ offset }: { offset: number }) => (offset === 0 ? records : []),
       vectorSearchSimilar: async (query: VectorSimilarQuery) =>
@@ -229,15 +235,18 @@ describe('runConsolidationCore check stamping after synthesis', () => {
       getById: async (id: string) => byId.get(id) ?? null,
       update: async (id: string, patch: Partial<MemoryRecord>) => {
         updates.push({ id, updates: patch })
+        if ('what' in patch || 'steps' in patch) ops.push(`synth:${id}`)
+        if (patch.deprecated === true) ops.push(`dep:${id}`)
         return 'what' in patch ? synthesisApplies : true
       },
       patchMany: async (ids: string[], patch: MemoryScalarPatch) => {
         if (patch.lastConsolidationCheck !== undefined) checkStamps.push([...ids])
+        if (patch.deprecated === true) ops.push(`dep:${ids.join(',')}`)
         return ids.length
       },
       incrementCounters: async () => 1
     }
-    return { store: store as unknown as MemoryStore, checkStamps, updates }
+    return { store: store as unknown as MemoryStore, checkStamps, updates, ops }
   }
 
   const verifyLlm: LlmTransport = {
@@ -262,20 +271,293 @@ describe('runConsolidationCore check stamping after synthesis', () => {
   const records = [keeper, rec('dup'), rec('lonely')]
 
   it('leaves a synthesized keeper unchecked while stamping deprecated members and singletons', async () => {
-    const { store, checkStamps, updates } = createRunnerStore(records)
+    const { store, checkStamps, updates, ops } = createRunnerStore(records)
     const result = await runConsolidationCore(false, runnerSettings, {
       store, embedder, llm: verifyLlm, model: 'm', maxTokens: 1000, clock
     })
     expect(result.summary).toMatchObject({ merged: 1, deprecated: 1, errors: 0 })
     expect(updates).toContainEqual({ id: 'keeper', updates: { what: 'Synthesized fact' } })
+    const synthIdx = ops.indexOf('synth:keeper')
+    const depIdx = ops.indexOf('dep:dup')
+    expect(synthIdx).toBeGreaterThanOrEqual(0)
+    expect(depIdx).toBeGreaterThan(synthIdx)
     expect(checkStamps).toEqual([['dup'], ['lonely']])
   })
 
-  it('stamps the keeper normally when synthesis did not apply', async () => {
-    const { store, checkStamps } = createRunnerStore(records, false)
-    await runConsolidationCore(false, runnerSettings, {
+  it('stamps both keeper and duplicate normally when no synthesis is requested (pure duplicate)', async () => {
+    const { store, checkStamps, ops } = createRunnerStore(records)
+    const pureDupLlm: LlmTransport = {
+      complete: async () => ({
+        toolUse: {
+          name: CONSOLIDATION_VERIFICATION_TOOL_NAME,
+          input: {
+            mergeGroups: [{ keptId: 'keeper', mergedIds: ['dup'], reason: 'exact duplicate' }],
+            reason: 'exact duplicate'
+          }
+        },
+        usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+      })
+    }
+    const result = await runConsolidationCore(false, runnerSettings, {
+      store, embedder, llm: pureDupLlm, model: 'm', maxTokens: 1000, clock
+    })
+    expect(result.summary).toMatchObject({ merged: 1, deprecated: 1, errors: 0 })
+    expect(ops).toContain('dep:dup')
+    expect(checkStamps).toEqual([['dup', 'keeper'], ['lonely']])
+  })
+
+  it('aborts deprecation and leaves records unchecked when requested synthesis fails or yields no valid keeper fields', async () => {
+    const { store, checkStamps, ops } = createRunnerStore(records, false)
+    const result = await runConsolidationCore(false, runnerSettings, {
       store, embedder, llm: verifyLlm, model: 'm', maxTokens: 1000, clock
     })
-    expect(checkStamps).toEqual([['dup', 'keeper'], ['lonely']])
+    expect(result.summary).toMatchObject({ merged: 0, deprecated: 0, errors: 1 })
+    expect(ops).not.toContain('dep:dup')
+    expect(checkStamps).toEqual([['lonely']])
+
+    // Procedure keeper with invalid context-only synthesis must also refuse to deprecate source
+    const procKeeper: ProcedureRecord = {
+      id: 'keeper',
+      type: 'procedure',
+      name: 'Launch ComfyUI',
+      steps: ['Run run.sh'],
+      context: { project: 'repo:comfy' },
+      scope: 'project',
+      project: 'repo:comfy',
+      timestamp: 1000,
+      embedding: [1, 0, 0]
+    }
+    const procDup: ProcedureRecord = {
+      id: 'dup',
+      type: 'procedure',
+      name: 'Launch ComfyUI alt',
+      steps: ['Stop Docker first because it lacks workflows', 'Run run.sh'],
+      context: { project: 'repo:comfy' },
+      scope: 'project',
+      project: 'repo:comfy',
+      timestamp: 900,
+      embedding: [1, 0, 0]
+    }
+    const invalidContextLlm: LlmTransport = {
+      complete: async () => ({
+        toolUse: {
+          name: CONSOLIDATION_VERIFICATION_TOOL_NAME,
+          input: {
+            mergeGroups: [{
+              keptId: 'keeper',
+              mergedIds: ['dup'],
+              reason: 'fold rationale into context',
+              synthesizedFields: { context: 'Docker lacks user workflows' }
+            }],
+            reason: 'duplicate'
+          }
+        },
+        usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+      })
+    }
+    const procStore = createRunnerStore([procKeeper, procDup])
+    const procRes = await runConsolidationCore(false, runnerSettings, {
+      store: procStore.store, embedder, llm: invalidContextLlm, model: 'm', maxTokens: 1000, clock
+    })
+    expect(procRes.summary).toMatchObject({ merged: 0, deprecated: 0, errors: 1 })
+    expect(procStore.updates).toEqual([])
+    expect(procStore.ops).not.toContain('dep:dup')
+
+    // Partial invalid synthesis (valid steps + dropped context string) must also abort deprecation in live and dryRun
+    const partialInvalidLlm: LlmTransport = {
+      complete: async () => ({
+        toolUse: {
+          name: CONSOLIDATION_VERIFICATION_TOOL_NAME,
+          input: {
+            mergeGroups: [{
+              keptId: 'keeper',
+              mergedIds: ['dup'],
+              reason: 'keep steps and fold rationale into context',
+              synthesizedFields: {
+                steps: ['Run run.sh'],
+                context: 'Docker lacks user workflows'
+              }
+            }],
+            reason: 'duplicate'
+          }
+        },
+        usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+      })
+    }
+    const partialLiveStore = createRunnerStore([procKeeper, procDup])
+    const partialLiveRes = await runConsolidationCore(false, runnerSettings, {
+      store: partialLiveStore.store, embedder, llm: partialInvalidLlm, model: 'm', maxTokens: 1000, clock
+    })
+    expect(partialLiveRes.summary).toMatchObject({ merged: 0, deprecated: 0, errors: 1 })
+    expect(partialLiveStore.updates).toEqual([])
+    expect(partialLiveStore.ops).not.toContain('dep:dup')
+
+    const partialDryStore = createRunnerStore([procKeeper, procDup])
+    const partialDryRes = await runConsolidationCore(true, runnerSettings, {
+      store: partialDryStore.store, embedder, llm: partialInvalidLlm, model: 'm', maxTokens: 1000, clock
+    })
+    expect(partialDryRes.summary).toMatchObject({ merged: 0, deprecated: 0, errors: 1 })
+    expect(partialDryRes.actions.filter(a => a.type === 'merged')).toEqual([])
+
+    // Empty serialized list ("[]") must not silently wipe existing prerequisites
+    const emptyListLlm: LlmTransport = {
+      complete: async () => ({
+        toolUse: {
+          name: CONSOLIDATION_VERIFICATION_TOOL_NAME,
+          input: {
+            mergeGroups: [{
+              keptId: 'keeper',
+              mergedIds: ['dup'],
+              reason: 'clear prerequisites',
+              synthesizedFields: { prerequisites: '[]' }
+            }],
+            reason: 'duplicate'
+          }
+        },
+        usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+      })
+    }
+    const emptyListStore = createRunnerStore([{ ...procKeeper, prerequisites: ['venv active'] }, procDup])
+    const emptyListRes = await runConsolidationCore(false, runnerSettings, {
+      store: emptyListStore.store, embedder, llm: emptyListLlm, model: 'm', maxTokens: 1000, clock
+    })
+    expect(emptyListRes.summary).toMatchObject({ merged: 0, deprecated: 0, errors: 1 })
+    expect(emptyListStore.updates).toEqual([])
+    expect(emptyListStore.ops).not.toContain('dep:dup')
+  })
+
+  it('supports string[] steps and prerequisites during procedure synthesis', async () => {
+    const procKeeper: ProcedureRecord = {
+      id: 'keeper',
+      type: 'procedure',
+      name: 'Run Cortex tests',
+      steps: ['Run pytest'],
+      context: { project: 'repo:cortex' },
+      scope: 'project',
+      project: 'repo:cortex',
+      timestamp: 1000,
+      embedding: [1, 0, 0]
+    }
+    expect(
+      normalizeSynthesizedFields(procKeeper, {
+        steps: ['Run CORTEX_TEST_ALLOW_NO_DB=1 pytest -o addopts=""', 'Run ruff check'],
+        prerequisites: ['Use main checkout venv']
+      })
+    ).toEqual({
+      steps: ['Run CORTEX_TEST_ALLOW_NO_DB=1 pytest -o addopts=""', 'Run ruff check'],
+      prerequisites: ['Use main checkout venv']
+    })
+
+    const procDup: ProcedureRecord = { ...procKeeper, id: 'dup', timestamp: 900 }
+    const arrayStepsLlm: LlmTransport = {
+      complete: async () => ({
+        toolUse: {
+          name: CONSOLIDATION_VERIFICATION_TOOL_NAME,
+          input: {
+            mergeGroups: [{
+              keptId: 'keeper',
+              mergedIds: ['dup'],
+              reason: 'merge unit suite flag',
+              synthesizedFields: {
+                steps: ['Run CORTEX_TEST_ALLOW_NO_DB=1 pytest -o addopts=""', 'Run ruff check']
+              }
+            }],
+            reason: 'merge'
+          }
+        },
+        usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+      })
+    }
+    const procStore = createRunnerStore([procKeeper, procDup])
+    const res = await runConsolidationCore(false, runnerSettings, {
+      store: procStore.store, embedder, llm: arrayStepsLlm, model: 'm', maxTokens: 1000, clock
+    })
+    expect(res.summary).toMatchObject({ merged: 1, deprecated: 1, errors: 0 })
+    expect(procStore.updates).toContainEqual({
+      id: 'keeper',
+      updates: { steps: ['Run CORTEX_TEST_ALLOW_NO_DB=1 pytest -o addopts=""', 'Run ruff check'] }
+    })
+  })
+})
+
+describe('findWarningCandidatesCore single-record resolution guard', () => {
+  it('skips single resolved active errors while keeping unresolved commands and multi-record clusters', async () => {
+    const resolvedSolo: ErrorRecord = {
+      id: 'err-solo',
+      type: 'error',
+      errorText: 'DbnValidationError',
+      errorType: 'runtime',
+      resolution: 'Pin databento version',
+      context: { project: 'repo:quant' },
+      failureCount: 3,
+      scope: 'project',
+      project: 'repo:quant',
+      timestamp: 1000,
+      embedding: [1, 0, 0]
+    }
+    const unresolvedCmd: CommandRecord = {
+      id: 'cmd-solo',
+      type: 'command',
+      command: 'rm -rf dist/cache',
+      exitCode: 1,
+      outcome: 'failure',
+      context: { project: 'repo:app', cwd: '/app', intent: 'clean' },
+      failureCount: 3,
+      scope: 'project',
+      project: 'repo:app',
+      timestamp: 1000,
+      embedding: [0, 1, 0]
+    }
+    const pairA: ErrorRecord = {
+      id: 'err-pair-a',
+      type: 'error',
+      errorText: 'Read-only sqlite fail A',
+      errorType: 'runtime',
+      resolution: 'Copy file locally',
+      context: { project: 'repo:varde' },
+      failureCount: 2,
+      scope: 'project',
+      project: 'repo:varde',
+      timestamp: 1000,
+      embedding: [0.7, 0.7, 0]
+    }
+    const pairB: ErrorRecord = {
+      id: 'err-pair-b',
+      type: 'error',
+      errorText: 'Read-only sqlite fail B',
+      errorType: 'runtime',
+      resolution: 'Avoid GROUP BY on ro URI',
+      context: { project: 'repo:varde' },
+      failureCount: 2,
+      scope: 'project',
+      project: 'repo:varde',
+      timestamp: 1001,
+      embedding: [0.7, 0.7, 0]
+    }
+    const all = [resolvedSolo, unresolvedCmd, pairA, pairB]
+    const store = {
+      query: async ({ offset }: { offset: number }) => (offset === 0 ? all : []),
+      vectorSearchSimilar: async (q: VectorSimilarQuery) =>
+        q.excludeId === 'err-pair-a' ? [{ record: pairB, similarity: 0.9 }] : []
+    } as unknown as MemoryStore
+
+    const candidates = await findWarningCandidatesCore(store, settings(), { embedder, clock })
+    const candidateIds = candidates.map(c => c.records.map(r => r.id))
+    expect(candidateIds).toEqual([
+      ['err-pair-a', 'err-pair-b'],
+      ['cmd-solo']
+    ])
+
+    // Asymmetric neighbor order: pairA skipped as resolved singleton must NOT be marked processed,
+    // so pairB can still pull pairA into a multi-record cluster later in the pass.
+    const asymmetricStore = {
+      query: async ({ offset }: { offset: number }) => (offset === 0 ? [pairA, pairB] : []),
+      vectorSearchSimilar: async (q: VectorSimilarQuery) =>
+        q.excludeId === 'err-pair-b' ? [{ record: pairA, similarity: 0.9 }] : []
+    } as unknown as MemoryStore
+    const asymmetricCandidates = await findWarningCandidatesCore(asymmetricStore, settings(), { embedder, clock })
+    expect(asymmetricCandidates.map(c => c.records.map(r => r.id))).toEqual([
+      ['err-pair-b', 'err-pair-a']
+    ])
   })
 })

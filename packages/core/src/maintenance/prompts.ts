@@ -101,7 +101,8 @@ When selecting the best representative for each group:
 - Prefer records that provide concrete steps or actionable fixes
 
 CONTENT SYNTHESIS: When merged records contain unique details not in the keeper, provide synthesizedFields to combine them into the keeper. This preserves all useful information in one record.
-- Only include fields that need updating (e.g., for discoveries: what, where, evidence; for procedures: name, steps, prerequisites, verification, context)
+- Only include content fields valid for the keeper's type (discoveries: what, where, evidence; procedures: name, steps [array of strings], prerequisites [array of strings], verification; warnings: avoid, useInstead, reason; errors: errorText, cause, resolution; commands: command, resolution). Never put rationale or notes into procedure context (context only holds project metadata); fold rationale and caveats into steps or verification.
+- Preserve every concrete command, CLI flag, env var (e.g. FOO=1), file path, and non-obvious rationale from merged records — do not drop or paraphrase them away.
 - Only use information explicitly present in the cluster records — do not invent details
 - Keep the keeper's tone and structure, just incorporate missing details from the merged records
 - Omit synthesizedFields entirely when the keeper already contains everything (true duplicates)
@@ -121,7 +122,7 @@ If there IS a clear anti-pattern, provide:
 - reason: why it fails (error message, behavior issue)
 - severity: "caution" (minor inconvenience), "warning" (will fail), "critical" (data loss/security)
 
-If there's no clear pattern (random failures, context-dependent), return null for the warning.
+If there's no clear pattern (random failures, context-dependent), or if the input is just a single active error whose existing resolution already states the fix without a broader pattern, return null for the warning.
 
 Output ONLY via the tool call "${WARNING_SYNTHESIS_TOOL_NAME}" exactly once.`
 
@@ -184,8 +185,13 @@ export const CONSOLIDATION_VERIFICATION_TOOL: CoreToolDefinition = {
             },
             synthesizedFields: {
               type: 'object',
-              description: 'Optional: updated content fields for the keeper, combining unique details from merged records. Only include fields that need changes. Omit if keeper already has everything.',
-              additionalProperties: { type: 'string' }
+              description: 'Optional: updated content fields for the keeper, combining unique details from merged records. Only include valid content fields for the keeper type (use string[] for steps/prerequisites). Omit if keeper already has everything.',
+              additionalProperties: {
+                oneOf: [
+                  { type: 'string' },
+                  { type: 'array', items: { type: 'string' } }
+                ]
+              }
             }
           }
         }

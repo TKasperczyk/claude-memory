@@ -6774,13 +6774,17 @@ describe('F12: Write-Time Reconciliation & Maintenance', () => {
       cwd: '/Users/dev/work/synth-app',
       records: [
         {
-          type: 'error',
+          type: 'command',
           scope: 'project',
-          errorText: 'FAIL_CLUSTER ERR_NPM_PUBLISH_TAG missing --tag beta',
-          errorType: 'PublishError',
-          resolution: 'Pass --tag beta when publishing prereleases',
+          command: 'npm publish # FAIL_CLUSTER ERR_NPM_PUBLISH_TAG missing --tag beta',
+          exitCode: 1,
+          outcome: 'failure',
           sourceExcerpt: 'FAIL_CLUSTER ERR_NPM_PUBLISH_TAG',
-          context: { project: 'repo:synth-app', tool: 'Bash' },
+          context: {
+            project: 'repo:synth-app',
+            cwd: '/Users/dev/work/synth-app',
+            intent: 'publish prerelease package',
+          },
         },
         {
           type: 'discovery',
@@ -6818,7 +6822,7 @@ describe('F12: Write-Time Reconciliation & Maintenance', () => {
       ],
     })
 
-    const failRec = seeded.find((r) => String(r.errorText).includes('FAIL_CLUSTER'))!
+    const failRec = seeded.find((r) => String(r.command).includes('FAIL_CLUSTER'))!
     const promoRec = seeded.find((r) => String(r.what).includes('--frozen-lockfile'))!
     const disc1 = seeded.find((r) => String(r.what).includes('stage one'))!
     const disc2 = seeded.find((r) => String(r.what).includes('stage two'))!

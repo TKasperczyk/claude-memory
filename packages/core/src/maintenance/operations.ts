@@ -256,6 +256,16 @@ export async function findWarningCandidatesCore(
       )
     ]
 
+    // Skip single-record clusters that already carry an active resolution (synthesizing a
+    // warning from one resolved error just duplicates the same advice in active recall).
+    // Do not mark processed so another seed can still form a multi-record cluster with it.
+    if (cluster.length === 1) {
+      const resolution = (record as CommandRecord | ErrorRecord).resolution
+      if (typeof resolution === 'string' && resolution.trim().length > 0) {
+        continue
+      }
+    }
+
     const totalFailures = cluster.reduce((sum, r) => sum + (r.failureCount ?? 0), 0)
     candidates.push({ records: cluster, totalFailures })
     cluster.forEach(r => processed.add(r.id))

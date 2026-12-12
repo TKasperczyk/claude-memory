@@ -3501,7 +3501,7 @@ describe('Tier 4: Real-World Application Scenarios (claude-memory Side)', () => 
     expect(epochB).toBe(0)
   })
 
-  it('T4-S08 [Scenario 8]: Write-time reconciliation (0.65 ADD / 0.72 UPDATE / 0.75 SUPERSEDE) + maintenance deprecation, warning synthesis, verdict_cache & <known-pitfalls>', async () => {
+  it('T4-S08 [Scenario 8]: Write-time reconciliation (0.55 ADD / 0.72 UPDATE / 0.75 SUPERSEDE) + maintenance deprecation, warning synthesis, verdict_cache & <known-pitfalls>', async () => {
     const ns = 'ns-t4-s08'
     const dir = trackDir(createEphemeralDataDir('cm-t4-s08-'))
     const openRouter = trackOpenRouter(
@@ -3513,7 +3513,7 @@ describe('Tier 4: Real-World Application Scenarios (claude-memory Side)', () => 
           if (text.includes('EPHEM_S08')) return makeBasisVector(3)
           if (text.includes('[Tool Result]')) return makeBasisVector(4)
           if (text.includes('FAIL_CLUSTER_S08')) return makeBasisVector(5)
-          if (text.includes('INCOMING_ADD_065_S08')) return makeCosineVector(0.65, 2, 6)
+          if (text.includes('INCOMING_ADD_065_S08')) return makeCosineVector(0.55, 2, 6)
           if (text.includes('INCOMING_UPD_072_S08')) return makeCosineVector(0.72, 0, 7)
           if (text.includes('INCOMING_SUP_075_S08')) return makeCosineVector(0.75, 1, 8)
           if (text.includes('DISC_CLUSTER_S08')) return makeBasisVector(9)
@@ -3595,14 +3595,18 @@ describe('Tier 4: Real-World Application Scenarios (claude-memory Side)', () => 
           sourceExcerpt: '[Tool Result] raw stdout dump',
         },
         {
-          type: 'error',
+          type: 'command',
           scope: 'project',
           project: 'repo:s08-app',
-          errorText: 'FAIL_CLUSTER_S08 ERR_PUBLISH_TAG missing --tag beta on npm publish',
-          errorType: 'PublishError',
-          resolution: 'Always pass --tag beta for prerelease npm publish',
+          command: 'npm publish # FAIL_CLUSTER_S08 ERR_PUBLISH_TAG missing --tag beta',
+          exitCode: 1,
+          outcome: 'failure',
           sourceExcerpt: 'FAIL_CLUSTER_S08 ERR_PUBLISH_TAG',
-          context: { project: 'repo:s08-app', tool: 'Bash' },
+          context: {
+            project: 'repo:s08-app',
+            cwd: '/Users/dev/work/s08-app',
+            intent: 'publish prerelease package',
+          },
         },
         {
           type: 'discovery',
@@ -3621,7 +3625,7 @@ describe('Tier 4: Real-World Application Scenarios (claude-memory Side)', () => 
     const supOldRec = baseline.find((r) => String(r.what).includes('BASE_SUP_OLD_S08'))!
     const ephemRec = baseline.find((r) => String(r.what).includes('EPHEM_S08'))!
     const noiseRec = baseline.find((r) => String(r.what).includes('[Tool Result]'))!
-    const failClusterRec = baseline.find((r) => String(r.errorText).includes('FAIL_CLUSTER_S08'))!
+    const failClusterRec = baseline.find((r) => String(r.command).includes('FAIL_CLUSTER_S08'))!
     const discCluster1 = baseline.find((r) => String(r.what).includes('DISC_CLUSTER_S08'))!
 
     // Add second DISC_CLUSTER_S08 record (triggers ADD decision on >=0.70 neighbor so verdict_cache cluster exists)
@@ -3648,7 +3652,7 @@ describe('Tier 4: Real-World Application Scenarios (claude-memory Side)', () => 
     const afterCluster = await listMeRecords(s1, ns)
     const discCluster2 = afterCluster.find((r) => String(r.what).includes('stage beta'))!
 
-    // Step 2a: 0.65 cosine -> skips emit_reconciliation_decision (ADD directly)
+    // Step 2a: 0.55 cosine -> skips emit_reconciliation_decision (ADD directly)
     anthropic.requests.length = 0
     await seedMemoriesViaObserve({
       sidecar: s1,
@@ -3663,7 +3667,7 @@ describe('Tier 4: Real-World Application Scenarios (claude-memory Side)', () => 
           project: 'repo:s08-app',
           what: 'INCOMING_ADD_065_S08 distinct cache eviction policy',
           where: 'src/cache.ts',
-          evidence: '0.65 cosine below 0.70 threshold',
+          evidence: '0.55 cosine below 0.62 threshold',
           confidence: 'verified',
           sourceExcerpt: 'INCOMING_ADD_065_S08 distinct cache eviction policy',
         },
