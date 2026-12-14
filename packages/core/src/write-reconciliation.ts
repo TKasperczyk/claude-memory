@@ -8,15 +8,34 @@ import {
   type LlmTransport,
   type TokenUsageRecorder
 } from './ports.js'
+import { getRecordSearchableTextParts } from './record-fields.js'
 import { truncateText, withTimeout } from './shared.js'
 import type { MemoryRecord, TokenUsage } from './types.js'
 
 const TOOL_NAME = 'emit_reconciliation_decision'
-const RECONCILE_MAX_TOKENS = 600
+const RECONCILE_MAX_TOKENS = 2500
 const DEFAULT_TIMEOUT_MS = 15_000
+const MAX_RECONCILE_FIELD_CHARS = 4000
+const MAX_RECONCILE_SOURCE_EXCERPT_CHARS = 240
+const MAX_RECONCILE_RECORD_CHARS = 12_000
 /** Stricter similarity floor for project-scoped neighbors of an incoming record without a project. */
 export const CROSS_SCOPE_RECONCILE_THRESHOLD = 0.80
 const CATCH_ALL_OBSERVATION_SITE = 'catch-all'
+const TRUNCATED_ALL_FIELDS = '*'
+
+const EDIT_INSTRUCTION_PATTERNS: readonly RegExp[] = [
+  /^(?:append|prepend|add|insert)\s+(?:to|onto|into)\s+(?:the\s+)?(?:existing|current|previous|original)\b/i,
+  /^(?:keep|retain|preserve)\s+(?:the\s+)?(?:existing|current|previous|original|other|remaining)\s+(?:steps?|text|content|record|entries?|prerequisites?|details?|description|body|memory|what|resolution|advice)\b/i,
+  /^(?:keep|retain|preserve)\s+steps?\s+\d/i,
+  /^(?:update|replace|modify|edit)\s+(?:the\s+)?(?:existing|current|previous|original)\s+(?:text|content|record|steps?|entry|description|body|memory|what|resolution)\b/i,
+  /^(?:same as (?:the\s+)?(?:existing|above|before|original)|unchanged)(?:\s*[:.,;-]|$)/i
+]
+
+const STANDALONE_ELLIPSIS_RE = /^[\s`"'(]*(\.\.\.|…)+[\s`"').\]]*$/
+const TRAILING_ELLIPSIS_RE = /(?:\.\.\.|…)[`"')\].\s]*$/
+const CLIPPED_TOKEN_ELLIPSIS_RE = /[A-Za-z0-9_/-]+(?:\.\.\.|…)(?=$|[\s`"',;)\]])/g
+const MIN_TRAILING_ELLIPSIS_STEM_CHARS = 4
+const MIN_STEPS_FOR_SHRINKAGE_GUARD = 4
 
 export const RECONCILE_SYSTEM_PROMPT = `You reconcile a newly extracted memory record against existing similar memories in a technical knowledge base.
 
@@ -28,7 +47,7 @@ Judge sameness and contradiction only. Scope changes (e.g. widening a repo-speci
 
 Choose EXACTLY ONE action:
 1. NOOP: An existing neighbor ALREADY captures the same technical fact/command/fix/warning accurately and completely. Do not insert a duplicate. Set targetIndex to that neighbor.
-2. UPDATE: An existing neighbor covers the SAME topic/fact/command/error, and INCOMING adds useful refinements, concrete details, or clearer resolution without contradicting it. Set targetIndex to that neighbor and provide concise merged text fields (only fields valid for the neighbor's type) if needed.
+2. UPDATE: An existing neighbor covers the SAME topic/fact/command/error, and INCOMING adds useful refinements, concrete details, or clearer resolution without contradicting it. Set targetIndex to that neighbor and provide mergedUpdates (only fields valid for the neighbor's type) if needed. Every field you include in mergedUpdates REPLACES the entire stored field verbatim: output complete, self-contained values preserving every existing step, command, CLI flag, env var, and path (never emit edit instructions like "Append to the existing text: ..." and never abbreviate or clip text/steps with "..."). Omit any field you do not need to change.
 3. SUPERSEDE: INCOMING contradicts a neighbor or makes it obsolete (e.g. architecture changed, setting default changed, new command replaced old one). Set targetIndex to the obsolete neighbor so it will be deprecated and replaced by INCOMING. Never use SUPERSEDE merely because INCOMING has a different scope or project than the neighbor.
 4. ADD: INCOMING is genuinely distinct knowledge (different root cause, different subsystem, different command/constraint) that should coexist alongside all neighbors.
 
@@ -83,18 +102,53 @@ export function buildReconcileTool(maxNeighborIndex: number): CoreToolDefinition
         },
         mergedUpdates: {
           type: 'object',
-          description: 'Optional field updates for UPDATE (only fields belonging to the target neighbor record type, e.g. what/evidence, resolution/cause, steps, avoid/useInstead/reason).'
+          description: 'Optional full-field replacements for UPDATE (only fields belonging to the target neighbor record type, e.g. what/evidence, resolution/cause, steps, prerequisites, avoid/useInstead/reason). Each provided field replaces the stored field verbatim - output complete values without edit instructions or "..." clipping, and omit unchanged fields.'
         }
       }
     }
   }
 }
 
-export function describeRecordForReconcile(
+function recordFieldText(
+  fields: Record<string, unknown>,
+  truncatedFields: Set<string>,
+  key: string,
+  value: string | undefined,
+  maxChars: number = MAX_RECONCILE_FIELD_CHARS
+): void {
+  if (!value) return
+  if (value.length > maxChars) {
+    fields[key] = truncateText(value, maxChars)
+    truncatedFields.add(key)
+  } else {
+    fields[key] = value
+  }
+}
+
+function recordListField(
+  fields: Record<string, unknown>,
+  truncatedFields: Set<string>,
+  key: string,
+  items: readonly string[] | undefined
+): void {
+  if (!Array.isArray(items) || items.length === 0) return
+  let anyTruncated = false
+  fields[key] = items.map(item => {
+    if (item.length > MAX_RECONCILE_FIELD_CHARS) {
+      anyTruncated = true
+      return truncateText(item, MAX_RECONCILE_FIELD_CHARS)
+    }
+    return item
+  })
+  if (anyTruncated) truncatedFields.add(key)
+}
+
+function describeRecordForReconcileWithMeta(
   record: MemoryRecord,
   options?: { incomingSessionId?: string; observedIn?: string }
-): string {
+): { text: string; truncatedFields: Set<string> } {
   const snippet = formatRecordSnippet(record) ?? ''
+  const truncatedFields = new Set<string>()
   const fields: Record<string, unknown> = {
     type: record.type,
     scope: record.scope ?? 'project',
@@ -109,40 +163,105 @@ export function describeRecordForReconcile(
     ...(record.type === 'warning' ? { severity: record.severity } : {}),
     ...(record.type === 'command' ? { outcome: record.outcome } : {}),
     ...(record.type === 'error' ? { errorType: record.errorType } : {}),
-    ...(record.sourceExcerpt ? { sourceExcerpt: truncateText(record.sourceExcerpt, 240) } : {})
+    ...(record.sourceExcerpt ? { sourceExcerpt: truncateText(record.sourceExcerpt, MAX_RECONCILE_SOURCE_EXCERPT_CHARS) } : {})
   }
   switch (record.type) {
     case 'command':
-      if (record.command) fields.command = truncateText(record.command, 800)
-      if (record.context?.intent) fields.intent = truncateText(record.context.intent, 300)
-      if (record.resolution) fields.resolution = truncateText(record.resolution, 800)
+      recordFieldText(fields, truncatedFields, 'command', record.command)
+      if (record.context?.intent) fields.intent = truncateText(record.context.intent, 500)
+      recordFieldText(fields, truncatedFields, 'resolution', record.resolution)
       break
     case 'error':
-      if (record.errorText) fields.errorText = truncateText(record.errorText, 800)
-      if (record.cause) fields.cause = truncateText(record.cause, 600)
-      if (record.resolution) fields.resolution = truncateText(record.resolution, 800)
+      recordFieldText(fields, truncatedFields, 'errorText', record.errorText)
+      recordFieldText(fields, truncatedFields, 'cause', record.cause)
+      recordFieldText(fields, truncatedFields, 'resolution', record.resolution)
       break
     case 'discovery':
-      if (record.what) fields.what = truncateText(record.what, 1600)
-      if (record.where) fields.where = truncateText(record.where, 300)
-      if (record.evidence) fields.evidence = truncateText(record.evidence, 600)
+      recordFieldText(fields, truncatedFields, 'what', record.what)
+      recordFieldText(fields, truncatedFields, 'where', record.where)
+      recordFieldText(fields, truncatedFields, 'evidence', record.evidence)
       break
     case 'procedure':
-      if (record.name) fields.name = truncateText(record.name, 240)
-      if (Array.isArray(record.steps)) fields.steps = record.steps.slice(0, 8).map(step => truncateText(step, 160))
-      if (record.verification) fields.verification = truncateText(record.verification, 300)
+      recordFieldText(fields, truncatedFields, 'name', record.name)
+      recordListField(fields, truncatedFields, 'steps', record.steps)
+      recordListField(fields, truncatedFields, 'prerequisites', record.prerequisites)
+      recordFieldText(fields, truncatedFields, 'verification', record.verification)
       break
     case 'warning':
-      if (record.avoid) fields.avoid = truncateText(record.avoid, 800)
-      if (record.useInstead) fields.useInstead = truncateText(record.useInstead, 800)
-      if (record.reason) fields.reason = truncateText(record.reason, 800)
+      recordFieldText(fields, truncatedFields, 'avoid', record.avoid)
+      recordFieldText(fields, truncatedFields, 'useInstead', record.useInstead)
+      recordFieldText(fields, truncatedFields, 'reason', record.reason)
       break
   }
-  return truncateText(JSON.stringify(fields) || snippet, 3000)
+  const serialized = JSON.stringify(fields) || snippet
+  if (serialized.length > MAX_RECONCILE_RECORD_CHARS) {
+    truncatedFields.add(TRUNCATED_ALL_FIELDS)
+    return { text: truncateText(serialized, MAX_RECONCILE_RECORD_CHARS), truncatedFields }
+  }
+  return { text: serialized, truncatedFields }
 }
 
-export function sanitizeMergedUpdates(target: MemoryRecord, raw: unknown): Partial<MemoryRecord> | undefined {
-  if (!isPlainObject(raw)) return undefined
+export function describeRecordForReconcile(
+  record: MemoryRecord,
+  options?: { incomingSessionId?: string; observedIn?: string }
+): string {
+  return describeRecordForReconcileWithMeta(record, options).text
+}
+
+function collectRecordTextValues(record: MemoryRecord | undefined): string[] {
+  if (!record) return []
+  return getRecordSearchableTextParts(record).filter((v): v is string => typeof v === 'string' && v.length > 0)
+}
+
+function isEditInstructionText(value: string): boolean {
+  const trimmed = value.trim()
+  return EDIT_INSTRUCTION_PATTERNS.some(pattern => pattern.test(trimmed))
+}
+
+function hasNewlyIntroducedEllipsisClipping(
+  candidate: string,
+  referenceTexts: readonly string[]
+): boolean {
+  const trimmed = candidate.trim()
+  if (!trimmed.includes('...') && !trimmed.includes('…')) return false
+
+  // A standalone ellipsis placeholder ("...", "[...]", "…") is never valid replacement content,
+  // even when another field of the target/incoming record legitimately contains "...".
+  if (STANDALONE_ELLIPSIS_RE.test(trimmed)) return true
+
+  if (TRAILING_ELLIPSIS_RE.test(trimmed)) {
+    const stemWithoutEllipsis = trimmed.replace(TRAILING_ELLIPSIS_RE, '').trim()
+    const tail = trimmed.slice(Math.max(0, trimmed.length - 20))
+    const hasMeaningfulStem = stemWithoutEllipsis.replace(/[^A-Za-z0-9_/-]/g, '').length >= MIN_TRAILING_ELLIPSIS_STEM_CHARS
+    const tailAlreadyPresent = hasMeaningfulStem && referenceTexts.some(ref => ref.includes(tail))
+    if (!tailAlreadyPresent) return true
+  }
+
+  for (const match of trimmed.matchAll(CLIPPED_TOKEN_ELLIPSIS_RE)) {
+    const token = match[0]
+    if (!referenceTexts.some(ref => ref.includes(token))) {
+      return true
+    }
+  }
+  return false
+}
+
+export interface SanitizeMergedUpdatesOptions {
+  incoming?: MemoryRecord
+  truncatedFields?: ReadonlySet<string>
+}
+
+interface SanitizeMergedUpdatesResult {
+  updates?: Partial<MemoryRecord>
+  corruptionReasons: string[]
+}
+
+function sanitizeMergedUpdatesDetailed(
+  target: MemoryRecord,
+  raw: unknown,
+  options: SanitizeMergedUpdatesOptions = {}
+): SanitizeMergedUpdatesResult {
+  if (!isPlainObject(raw)) return { corruptionReasons: [] }
   const allowedByType: Record<MemoryRecord['type'], readonly string[]> = {
     command: ['command', 'outcome', 'resolution', 'truncatedOutput'],
     error: ['errorText', 'errorType', 'cause', 'resolution'],
@@ -151,7 +270,14 @@ export function sanitizeMergedUpdates(target: MemoryRecord, raw: unknown): Parti
     warning: ['avoid', 'useInstead', 'reason', 'severity']
   }
   const allowed = new Set(allowedByType[target.type])
+  const referenceTexts = [
+    ...collectRecordTextValues(target),
+    ...collectRecordTextValues(options.incoming)
+  ]
   const cleaned: Record<string, unknown> = {}
+  const corruptionReasons: string[] = []
+  const allFieldsTruncated = Boolean(options.truncatedFields?.has(TRUNCATED_ALL_FIELDS))
+
   for (const [key, val] of Object.entries(raw)) {
     if (!allowed.has(key)) continue
     if (key === 'outcome') {
@@ -169,20 +295,82 @@ export function sanitizeMergedUpdates(target: MemoryRecord, raw: unknown): Parti
       if (parsed) cleaned.severity = parsed
       continue
     }
+
+    if (allFieldsTruncated || options.truncatedFields?.has(key)) {
+      corruptionReasons.push(`${key}:target_truncated_in_prompt`)
+      continue
+    }
+
     if (key === 'steps' || key === 'prerequisites') {
-      if (Array.isArray(val)) {
-        const items = val
-          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-          .map(item => item.trim())
-        if (items.length > 0) cleaned[key] = items
+      if (!Array.isArray(val)) continue
+      const items: string[] = []
+      let listCorrupted = false
+      for (const item of val) {
+        if (typeof item !== 'string' || item.trim().length === 0) {
+          corruptionReasons.push(`${key}:invalid_list_element`)
+          listCorrupted = true
+          break
+        }
+        const trimmed = item.trim()
+        if (isEditInstructionText(trimmed)) {
+          corruptionReasons.push(`${key}:edit_instruction`)
+          listCorrupted = true
+          break
+        }
+        if (hasNewlyIntroducedEllipsisClipping(trimmed, referenceTexts)) {
+          corruptionReasons.push(`${key}:clipped_ellipsis`)
+          listCorrupted = true
+          break
+        }
+        items.push(trimmed)
+      }
+      if (!listCorrupted && items.length > 0) {
+        if (
+          key === 'steps'
+          && target.type === 'procedure'
+          && Array.isArray(target.steps)
+          && target.steps.length >= MIN_STEPS_FOR_SHRINKAGE_GUARD
+          && items.length <= Math.floor(target.steps.length / 2)
+        ) {
+          corruptionReasons.push('steps:destructive_shrinkage')
+          continue
+        }
+        cleaned[key] = items
       }
       continue
     }
+
     if (typeof val === 'string' && val.trim()) {
-      cleaned[key] = val.trim()
+      const trimmed = val.trim()
+      if (isEditInstructionText(trimmed)) {
+        corruptionReasons.push(`${key}:edit_instruction`)
+        continue
+      }
+      if (hasNewlyIntroducedEllipsisClipping(trimmed, referenceTexts)) {
+        corruptionReasons.push(`${key}:clipped_ellipsis`)
+        continue
+      }
+      cleaned[key] = trimmed
     }
   }
-  return Object.keys(cleaned).length > 0 ? (cleaned as Partial<MemoryRecord>) : undefined
+
+  // If any field triggered a content-preservation guard, reject the entire replacement payload
+  // rather than applying a partial rewrite from a clipped or instruction-style LLM response.
+  if (corruptionReasons.length > 0) {
+    return { updates: undefined, corruptionReasons }
+  }
+  return {
+    updates: Object.keys(cleaned).length > 0 ? (cleaned as Partial<MemoryRecord>) : undefined,
+    corruptionReasons
+  }
+}
+
+export function sanitizeMergedUpdates(
+  target: MemoryRecord,
+  raw: unknown,
+  options?: SanitizeMergedUpdatesOptions
+): Partial<MemoryRecord> | undefined {
+  return sanitizeMergedUpdatesDetailed(target, raw, options).updates
 }
 
 export function selectReconcileTarget(
@@ -231,9 +419,15 @@ export async function reconcileIncomingRecordCore(
   try {
     const wrapped = await withTimeout(async (signal) => {
       const incomingSessionId = incoming.sourceSessionId ?? deps.sessionId
-      const neighborBlock = neighbors.map((n, idx) =>
-        `[${idx}] (sim=${n.similarity.toFixed(3)}, id=${n.record.id.slice(0, 8)}, used=${n.record.usageCount ?? 0}) ${describeRecordForReconcile(n.record, { incomingSessionId })}`
-      ).join('\n')
+      const neighborDescriptions = neighbors.map((n, idx) => {
+        const meta = describeRecordForReconcileWithMeta(n.record, { incomingSessionId })
+        return {
+          recordId: n.record.id,
+          truncatedFields: meta.truncatedFields,
+          line: `[${idx}] (sim=${n.similarity.toFixed(3)}, id=${n.record.id.slice(0, 8)}, used=${n.record.usageCount ?? 0}) ${meta.text}`
+        }
+      })
+      const neighborBlock = neighborDescriptions.map(d => d.line).join('\n')
 
       const incomingBlock = describeRecordForReconcile(incoming, {
         observedIn: deps.observedProjects?.join(', ') || CATCH_ALL_OBSERVATION_SITE
@@ -274,9 +468,26 @@ export async function reconcileIncomingRecordCore(
         return null
       }
 
-      const mergedUpdates = action === 'UPDATE'
-        ? sanitizeMergedUpdates(target.record, toolInput.mergedUpdates)
-        : undefined
+      const targetMeta = neighborDescriptions.find(d => d.recordId === target.record.id)
+      let mergedUpdates: Partial<MemoryRecord> | undefined
+      if (action === 'UPDATE') {
+        const sanitized = sanitizeMergedUpdatesDetailed(target.record, toolInput.mergedUpdates, {
+          incoming,
+          truncatedFields: targetMeta?.truncatedFields
+        })
+        if (sanitized.corruptionReasons.length > 0) {
+          console.warn(
+            `[claude-memory] Rejected write-reconcile UPDATE mergedUpdates for ${target.record.id.slice(0, 8)} (${sanitized.corruptionReasons.join(', ')}); falling back to ADD to preserve existing and incoming content`
+          )
+          return {
+            action: 'ADD' as const,
+            reason: `${reason} (fallback to ADD after rejected UPDATE: ${sanitized.corruptionReasons.join(', ')})`,
+            tokenUsage,
+            model
+          }
+        }
+        mergedUpdates = sanitized.updates
+      }
 
       return {
         action,

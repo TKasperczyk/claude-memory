@@ -1806,7 +1806,7 @@ export class SqliteMemoryStore implements MemoryStore {
   async vectorSearchSimilar(
     query: VectorSimilarQuery
   ): Promise<Array<{ record: MemoryRecord; similarity: number }>> {
-    return this.searchSimilarRecords(query)
+    return this.searchSimilarRecords(query, query.scope ? [query.scope] : undefined)
   }
 
   private async searchSimilarRecords(

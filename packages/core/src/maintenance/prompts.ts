@@ -82,6 +82,7 @@ MERGE if:
 DO NOT MERGE if:
 - Records describe DIFFERENT systems (e.g., Anthropic API vs Gemini API)
 - Records describe DIFFERENT environments (e.g., local vs remote, dev vs prod)
+- Records belong to DIFFERENT scopes or projects (never merge an environment/global record into a project record, or across different projects)
 - Records cover genuinely different topics that happen to mention the same system
 - Records describe different procedures that use the same tool (e.g., "how to query X" vs "how to configure X")
 

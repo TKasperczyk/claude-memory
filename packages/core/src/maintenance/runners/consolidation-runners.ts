@@ -8,6 +8,7 @@ import {
   type MemoryStore,
   type TokenUsageRecorder
 } from '../../ports.js'
+import { isSameScopeAndProject } from '../../ingest.js'
 import { asStringArray } from '../../parsing.js'
 import { isAbsolutePath } from '../../record-updates.js'
 import { buildCandidateRecord, buildRecordSnippet, truncateSnippet } from '../../shared.js'
@@ -73,10 +74,8 @@ function parseStringList(value: string): string[] {
     try {
       const parsed = JSON.parse(trimmed)
       if (Array.isArray(parsed)) {
-        return parsed
-          .filter((entry): entry is string => typeof entry === 'string')
-          .map(entry => entry.trim())
-          .filter(Boolean)
+        const cleaned = asStringArray(parsed, { trim: true, filterEmpty: true })
+        return cleaned.length > 0 && cleaned.length === parsed.length ? cleaned : []
       }
     } catch {
       // Fall through to line-based parsing.
@@ -185,7 +184,7 @@ function normalizeSynthesizedFieldsDetailed(
             const context = buildContextUpdate(
               keeperRecord.context as unknown as Record<string, unknown>,
               parsed,
-              ['project', 'cwd', 'intent'],
+              ['cwd', 'intent'],
               options.canonicalizePath
             )
             if (context) {
@@ -207,7 +206,7 @@ function normalizeSynthesizedFieldsDetailed(
             const context = buildContextUpdate(
               keeperRecord.context as unknown as Record<string, unknown>,
               parsed,
-              ['project', 'file', 'tool'],
+              ['file', 'tool'],
               options.canonicalizePath
             )
             if (context) {
@@ -245,20 +244,6 @@ function normalizeSynthesizedFieldsDetailed(
         } else if (!isList && (key === 'name' || key === 'verification')) {
           updates[key] = stringValue
           applied = true
-        } else if (!isList && key === 'context') {
-          const parsed = parseObjectField(stringValue)
-          if (parsed) {
-            const context = buildContextUpdate(
-              keeperRecord.context as unknown as Record<string, unknown>,
-              parsed,
-              ['project'],
-              options.canonicalizePath
-            )
-            if (context) {
-              updates.context = context
-              applied = true
-            }
-          }
         }
         break
       }
@@ -618,6 +603,24 @@ async function runConsolidationInternal(
         for (const group of groups) {
           const groupDeprecatedIds = 'mergedIds' in group ? group.mergedIds : (group as { deprecatedIds: string[] }).deprecatedIds
           if (!groupDeprecatedIds || groupDeprecatedIds.length === 0) continue
+
+          const keeperRecord = clusterRecords.find(r => r.id === group.keptId)
+          const deprecatedRecordList = groupDeprecatedIds
+            .map(id => clusterRecords.find(r => r.id === id))
+            .filter((r): r is MemoryRecord => Boolean(r))
+          if (
+            !keeperRecord
+            || deprecatedRecordList.length !== groupDeprecatedIds.length
+            || deprecatedRecordList.some(dep => !isSameScopeAndProject(keeperRecord, dep))
+          ) {
+            counters.errors += 1
+            keepUncheckedIds.add(group.keptId)
+            for (const id of groupDeprecatedIds) keepUncheckedIds.add(id)
+            log.warn(
+              `  -> Skipping merge for keeper ${group.keptId.slice(0, 8)}...: scope/project mismatch between keeper and merged records`
+            )
+            continue
+          }
 
           const synth = 'synthesizedFields' in group
             ? (group as { synthesizedFields?: Record<string, SynthesizedFieldValue> }).synthesizedFields

@@ -131,7 +131,7 @@ export function buildLanceDbFilterFromCore(filter?: MemoryFilterOptions): string
 }
 
 function buildVectorSimilarSqlFilter(query: VectorSimilarQuery): string | undefined {
-  return buildLanceDbFilterFromCore({
+  const base = buildLanceDbFilterFromCore({
     project: query.project,
     includeGlobal: query.includeGlobal || query.includeSharedScopes,
     onlySharedScopes: query.includeSharedScopes && !query.project,
@@ -141,6 +141,9 @@ function buildVectorSimilarSqlFilter(query: VectorSimilarQuery): string | undefi
     excludeIds: query.excludeIds,
     excludeDeprecated: query.excludeDeprecated
   })
+  if (!query.scope) return base
+  const scopeClause = `scope = '${escapeFilterValue(query.scope)}'`
+  return base ? `(${base}) AND ${scopeClause}` : scopeClause
 }
 
 export function createLanceDbMemoryStore(

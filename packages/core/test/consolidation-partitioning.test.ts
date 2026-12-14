@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest'
 import {
   CONSOLIDATION_VERIFICATION_TOOL_NAME,
   DEFAULT_MAINTENANCE_SETTINGS,
+  aggregateResults,
   findCrossTypeClustersCore,
   findSimilarClustersCore,
   findWarningCandidatesCore,
   runConsolidationCore,
+  runCrossTypeConsolidationCore,
   validateSettingValue,
   type CommandRecord,
   type ConsolidationCluster,
@@ -397,7 +399,7 @@ describe('runConsolidationCore check stamping after synthesis', () => {
       store: partialDryStore.store, embedder, llm: partialInvalidLlm, model: 'm', maxTokens: 1000, clock
     })
     expect(partialDryRes.summary).toMatchObject({ merged: 0, deprecated: 0, errors: 1 })
-    expect(partialDryRes.actions.filter(a => a.type === 'merged')).toEqual([])
+    expect(partialDryRes.actions.filter(a => a.type === 'merge')).toEqual([])
 
     // Empty serialized list ("[]") must not silently wipe existing prerequisites
     const emptyListLlm: LlmTransport = {
@@ -559,5 +561,189 @@ describe('findWarningCandidatesCore single-record resolution guard', () => {
     expect(asymmetricCandidates.map(c => c.records.map(r => r.id))).toEqual([
       ['err-pair-b', 'err-pair-a']
     ])
+  })
+})
+
+describe('consolidation scope/project preservation and summary deprecation accounting', () => {
+  it('blocks cross-scope and cross-project clustering in both same-type and cross-type consolidation', async () => {
+    const envPython = rec('env-py', 'discovery', { scope: 'environment', project: '' })
+    const saccadeErr: ErrorRecord = {
+      id: 'sac-err',
+      type: 'error',
+      errorText: 'ModuleNotFoundError: numpy',
+      errorType: 'ImportError',
+      resolution: 'Use /usr/bin/python3',
+      context: { project: 'repo:saccade' },
+      scope: 'project',
+      project: 'repo:saccade',
+      embedding: [1, 0, 0]
+    }
+    const envVarde = rec('env-varde', 'discovery', { scope: 'environment', project: '' })
+    const projVarde = rec('proj-varde', 'discovery', { scope: 'project', project: 'repo:varde' })
+    const arcRec = rec('arc-rec', 'discovery', { scope: 'project', project: 'repo:jarvis-arc' })
+    const rescueRec = rec('rescue-rec', 'discovery', { scope: 'project', project: 'repo:jarvis-rescue' })
+    const proxyDisc = rec('proxy-disc', 'discovery', { scope: 'project', project: 'repo:ai-proxy' })
+    const memWarn = rec('mem-warn', 'warning', { scope: 'project', project: 'repo:claude-memory' })
+    const globalRec = rec('glob-rec', 'discovery', { scope: 'global', project: '' })
+    // Legitimate same-scope, same-project pair that MUST still cluster
+    const proxyDisc2 = rec('proxy-disc-2', 'discovery', { scope: 'project', project: 'repo:ai-proxy' })
+
+    const seeds = [envPython, saccadeErr, envVarde, projVarde, arcRec, rescueRec, proxyDisc, proxyDisc2, memWarn, globalRec]
+    const neighbors: Neighbors = {
+      'env-py': [['sac-err', 0.95], ['glob-rec', 0.92]],
+      'sac-err': [['env-py', 0.95]],
+      'env-varde': [['proj-varde', 0.93]],
+      'proj-varde': [['env-varde', 0.93]],
+      'arc-rec': [['rescue-rec', 0.94]],
+      'rescue-rec': [['arc-rec', 0.94]],
+      'proxy-disc': [['mem-warn', 0.92], ['proxy-disc-2', 0.91]],
+      'proxy-disc-2': [['proxy-disc', 0.91]],
+      'mem-warn': [['proxy-disc', 0.92]]
+    }
+
+    const sameScan = createScanStore(seeds, neighbors)
+    const sameClusters = await findSimilarClustersCore(sameScan.store, settings(), { embedder, clock })
+    expect(memberIds(sameClusters)).toEqual([['proxy-disc', 'proxy-disc-2']])
+    // Verify scope-restricted queries are passed down to vectorSearchSimilar
+    const arcQuery = sameScan.queries.find(q => q.excludeId === 'arc-rec')
+    expect(arcQuery).toMatchObject({ scope: 'project', project: 'repo:jarvis-arc', includeGlobal: false, includeSharedScopes: false })
+    const envQuery = sameScan.queries.find(q => q.excludeId === 'env-py')
+    expect(envQuery).toMatchObject({ scope: 'environment', includeSharedScopes: true })
+    expect(envQuery?.project).toBeUndefined()
+    const globQuery = sameScan.queries.find(q => q.excludeId === 'glob-rec')
+    expect(globQuery).toMatchObject({ scope: 'global', includeSharedScopes: true })
+
+    const crossScan = createScanStore(seeds, neighbors)
+    const crossClusters = await findCrossTypeClustersCore(crossScan.store, settings(), { embedder, clock })
+    expect(crossClusters).toEqual([])
+  })
+
+  it('rejects mixed-element arrays, stringified malformed arrays, and context.project synthesis without deprecating merged sources', async () => {
+    const procKeeper: ProcedureRecord = {
+      id: 'keeper',
+      type: 'procedure',
+      name: 'Run build',
+      steps: ['Step 1'],
+      context: { project: 'repo:app' },
+      scope: 'project',
+      project: 'repo:app',
+      timestamp: 1000,
+      embedding: [1, 0, 0]
+    }
+    const procDup: ProcedureRecord = { ...procKeeper, id: 'dup', timestamp: 900 }
+    const makeSynthLlm = (synthesizedFields: Record<string, unknown>): LlmTransport => ({
+      complete: async () => ({
+        toolUse: {
+          name: CONSOLIDATION_VERIFICATION_TOOL_NAME,
+          input: {
+            mergeGroups: [{
+              keptId: 'keeper',
+              mergedIds: ['dup'],
+              reason: 'merge',
+              synthesizedFields
+            }],
+            reason: 'duplicate'
+          }
+        },
+        usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+      })
+    })
+    const makeStore = (records: MemoryRecord[]) => {
+      const updates: Array<{ id: string; updates: Partial<MemoryRecord> }> = []
+      const ops: string[] = []
+      const byId = new Map(records.map(r => [r.id, r]))
+      const store = {
+        query: async ({ offset }: { offset: number }) => (offset === 0 ? records : []),
+        vectorSearchSimilar: async (q: VectorSimilarQuery) =>
+          q.excludeId === 'keeper' ? [{ record: records[1]!, similarity: 0.95 }] : [],
+        getById: async (id: string) => byId.get(id) ?? null,
+        update: async (id: string, u: Partial<MemoryRecord>) => {
+          updates.push({ id, updates: u })
+          ops.push(`synth:${id}`)
+          return true
+        },
+        patchMany: async (patches: Array<{ id: string; patch: MemoryScalarPatch }>) => {
+          for (const p of patches) if (p.patch.deprecated) ops.push(`dep:${p.id}`)
+          return patches.length
+        },
+        incrementCounters: async () => true
+      } as unknown as Parameters<typeof runConsolidationCore>[2]['store']
+      return { store, updates, ops }
+    }
+
+    for (const badFields of [
+      { steps: ['Step 1', '', 'Step 2'] },
+      { steps: '["Step 1", {"bad": 1}]' },
+      { context: '{"project":"repo:other"}' }
+    ]) {
+      const { store, updates, ops } = makeStore([procKeeper, procDup])
+      const res = await runConsolidationCore(false, settings({ enableConsolidationLlmVerification: true }), {
+        store, embedder, llm: makeSynthLlm(badFields), model: 'm', maxTokens: 1000, clock
+      })
+      expect(res.summary).toMatchObject({ merged: 0, deprecated: 0, errors: 1 })
+      expect(updates).toEqual([])
+      expect(ops).toEqual([])
+    }
+
+    // Error record synthesis must also refuse to mutate context.project
+    const errKeeper: ErrorRecord = {
+      id: 'keeper',
+      type: 'error',
+      errorText: 'boom',
+      errorType: 'runtime',
+      resolution: 'fix',
+      context: { project: 'repo:app', tool: 'Bash' },
+      scope: 'project',
+      project: 'repo:app',
+      timestamp: 1000,
+      embedding: [1, 0, 0]
+    }
+    const errDup: ErrorRecord = { ...errKeeper, id: 'dup', timestamp: 900 }
+    const errCtx = makeStore([errKeeper, errDup])
+    const errRes = await runConsolidationCore(false, settings({ enableConsolidationLlmVerification: true }), {
+      store: errCtx.store,
+      embedder,
+      llm: makeSynthLlm({ context: '{"project":"repo:other"}' }),
+      model: 'm',
+      maxTokens: 1000,
+      clock
+    })
+    expect(errRes.summary).toMatchObject({ merged: 0, deprecated: 0, errors: 1 })
+    expect(errCtx.updates).toEqual([])
+    expect(errCtx.ops).toEqual([])
+  })
+
+  it('counts merge deprecatedIds into summary.totalDeprecated in aggregateResults', () => {
+    const summary = aggregateResults([
+      {
+        operation: 'consolidation',
+        dryRun: false,
+        duration: 10,
+        candidates: [],
+        summary: { merged: 1, deprecated: 2, errors: 0 },
+        actions: [
+          {
+            type: 'merge',
+            recordId: 'keeper-1',
+            snippet: 'merged',
+            reason: 'merge 2 duplicates',
+            details: { keptId: 'keeper-1', deprecatedIds: ['dup-1', 'dup-2'] }
+          }
+        ]
+      },
+      {
+        operation: 'ttl-decay',
+        dryRun: false,
+        duration: 5,
+        candidates: [],
+        summary: { deprecated: 1, errors: 0 },
+        actions: [
+          { type: 'deprecate', recordId: 'old-1', snippet: 'expired', reason: 'ttl expired' }
+        ]
+      }
+    ])
+    expect(summary.totalMerged).toBe(1)
+    expect(summary.totalDeprecated).toBe(3)
+    expect(summary.totalActions).toBe(2)
   })
 })

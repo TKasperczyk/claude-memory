@@ -1,6 +1,7 @@
 import type { EmbeddingClient } from '../embeddings.js'
+import { isSameScopeAndProject } from '../ingest.js'
 import { completeWithTool } from '../llm-helpers.js'
-import { asStringArray, isPlainObject } from '../parsing.js'
+import { asStringArray, isPlainObject, normalizeScope } from '../parsing.js'
 import {
   systemClock,
   type Clock,
@@ -10,6 +11,7 @@ import {
   type TokenUsageRecorder,
   type VectorSimilarQuery
 } from '../ports.js'
+import { resolveProject } from '../records.js'
 import { buildRecordSnippet } from '../shared.js'
 import type { MaintenanceSettings, MemoryRecord, RecordType } from '../types.js'
 import { markDeprecatedCore } from './operations.js'
@@ -279,6 +281,20 @@ async function findConsolidationClusters(
   return clusters
 }
 
+function buildConsolidationScopeQuery(
+  seed: MemoryRecord
+): Pick<VectorSimilarQuery, 'scope' | 'project' | 'includeGlobal' | 'includeSharedScopes'> {
+  const scope = normalizeScope(seed.scope)
+  if (scope === 'global' || scope === 'environment') {
+    return { scope, includeSharedScopes: true }
+  }
+  const project = resolveProject(seed)
+  if (project) {
+    return { scope: 'project', project, includeGlobal: false, includeSharedScopes: false }
+  }
+  return { scope: 'project' }
+}
+
 export async function findSimilarClustersCore(
   store: Pick<MemoryStore, 'query' | 'vectorSearchSimilar'>,
   maintenance: MaintenanceSettings,
@@ -293,9 +309,10 @@ export async function findSimilarClustersCore(
       excludeId: seed.id,
       excludeDeprecated: true,
       limit: maintenance.consolidationSearchLimit,
-      similarityThreshold: threshold
+      similarityThreshold: threshold,
+      ...buildConsolidationScopeQuery(seed)
     }),
-    acceptMatch: () => true
+    acceptMatch: (seed, match) => isSameScopeAndProject(seed, match)
   })
 }
 
@@ -314,10 +331,12 @@ export async function findCrossTypeClustersCore(
       excludeDeprecated: true,
       crossType: true,
       limit: maintenance.consolidationSearchLimit,
-      similarityThreshold: threshold
+      similarityThreshold: threshold,
+      ...buildConsolidationScopeQuery(seed)
     }),
-    // Every accepted edge spans two types, so any component of size >= 2 is multi-type.
-    acceptMatch: (seed, match) => match.type !== seed.type
+    // Every accepted edge spans two types within the exact same scope and project,
+    // so consolidation never narrows an environment/global record or crosses repos.
+    acceptMatch: (seed, match) => match.type !== seed.type && isSameScopeAndProject(seed, match)
   })
 }
 
@@ -486,7 +505,7 @@ export function coerceConsolidationVerification(value: unknown): ConsolidationVe
             fields[key] = val.trim()
           } else if (Array.isArray(val)) {
             const cleaned = asStringArray(val, { trim: true, filterEmpty: true })
-            if (cleaned.length > 0) {
+            if (cleaned.length > 0 && cleaned.length === val.length) {
               fields[key] = cleaned
             } else {
               droppedSynthesisFields.push(key)

@@ -575,6 +575,7 @@ export {
   selectReconcileTarget,
   type NeighborCandidate,
   type ReconcileIncomingRecordDeps,
+  type SanitizeMergedUpdatesOptions,
   type WriteReconciliationAction,
   type WriteReconciliationResult
 } from './write-reconciliation.js'

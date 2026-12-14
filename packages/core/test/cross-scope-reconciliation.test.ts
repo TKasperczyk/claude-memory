@@ -4,6 +4,8 @@ import {
   RECONCILE_SYSTEM_PROMPT,
   describeRecordForReconcile,
   ingestExtractedRecords,
+  reconcileIncomingRecordCore,
+  sanitizeMergedUpdates,
   type CommandRecord,
   type DiscoveryRecord,
   type EmbeddingClient,
@@ -13,6 +15,7 @@ import {
   type MemoryRecord,
   type MemoryScalarPatch,
   type MemoryStore,
+  type ProcedureRecord,
   type WriteReconciliationAction
 } from '../src/index.js'
 import { isSameScopeAndProject, shouldWidenTargetToSharedScope } from '../src/ingest.js'
@@ -281,5 +284,172 @@ describe('reconcile prompt', () => {
   it('includes observedIn only when given', () => {
     expect(describeRecordForReconcile(discovery('x', 'environment'), { observedIn: REPO_B })).toContain(`"observedIn":"${REPO_B}"`)
     expect(describeRecordForReconcile(discovery('x', 'environment'))).not.toContain('observedIn')
+  })
+})
+
+describe('write reconciliation content preservation', () => {
+  const longProc: ProcedureRecord = {
+    id: '43b048d3-proc',
+    type: 'procedure',
+    scope: 'project',
+    project: 'repo:aura',
+    name: 'Publish and promote aura HK prompts in Promptly',
+    prerequisites: ['VPN connected', 'oc logged into ai-dev'],
+    steps: [
+      'Step 1: deploy gateway change first',
+      'Step 2: ' + 'Get a workspace-6 write key from secret cloudnative-pg-promptly-secret and run `oc -n ai-dev port-forward pod/promptly-db-1 5433:5432` then query workspace_api_keys for workspace 6 (the dev aura-chatbot-config key gets 403).',
+      'Step 3: check bundled fallback matches prompts.json',
+      'Step 4: POST /api/workspaces/6/prompts/{id}/create_version with body {"content": ...}',
+      'Step 5: rollout restart deployment/aura-chatbot',
+      'Step 6: smoke test dev',
+      'Step 7: promote version to prod',
+      'Step 8: rollout restart prod chatbot',
+      'Step 9: verify prod prompt hash matches'
+    ],
+    context: { project: 'repo:aura' }
+  }
+
+  it('passes complete procedure steps (>8 items, >160 chars) and prerequisites untruncated to reconcile prompt', () => {
+    const desc = describeRecordForReconcile(longProc)
+    expect(desc).toContain('oc -n ai-dev port-forward pod/promptly-db-1 5433:5432')
+    expect(desc).toContain('Step 9: verify prod prompt hash matches')
+    expect(desc).toContain('oc logged into ai-dev')
+  })
+
+  it('rejects clipped ellipsis and edit-instruction replacements while allowing pre-existing ellipsis and clean full updates', () => {
+    // 1. Clipped command token inside step (43b048d3 regression)
+    expect(sanitizeMergedUpdates(longProc, {
+      steps: [
+        longProc.steps[0],
+        'Get a key and run `oc port-for...`. Do not use the dev key.'
+      ]
+    })).toBeUndefined()
+
+    // 2. Trailing 157-char preview clip (46bc3ad9 / 2b2be43b / ac51969b regressions)
+    expect(sanitizeMergedUpdates(longProc, {
+      steps: ['cd /mnt/Programming/saccade && python3 -m py_compile or py_co...']
+    })).toBeUndefined()
+    expect(sanitizeMergedUpdates(longProc, {
+      steps: ['C protocol test: cc -Wall main/arc_protocol.c tests/tes...']
+    })).toBeUndefined()
+    expect(sanitizeMergedUpdates(longProc, {
+      steps: ['Approve the install manually on the ...']
+    })).toBeUndefined()
+
+    // 3. Clipped path in discovery (93155a60 regression)
+    const disc = discovery('d-clip', 'project', REPO_A, { what: 'State lives at /mnt/Programming/saccade/.local/memory.json' })
+    expect(sanitizeMergedUpdates(disc, {
+      what: 'State lives at /mnt/Programming/saccade/.local/memor...'
+    })).toBeUndefined()
+
+    // 4. Edit-instruction pseudo-content (906fba57 & 93155a60 regressions) + standalone ellipsis placeholder
+    const envDisc = discovery('d-inst', 'environment', '', { what: 'ESP-IDF v5.5.6 lives under /mnt/esp/esp-idf-v5.5.6.' })
+    expect(sanitizeMergedUpdates(envDisc, {
+      what: 'Append to the existing text: The Xtensa toolchain is crosstool-NG esp-14.2.0.'
+    })).toBeUndefined()
+    expect(sanitizeMergedUpdates(envDisc, {
+      what: 'Add to the existing telemetry layout:\n- .local/eval_rec/eval_trace.jsonl'
+    })).toBeUndefined()
+    expect(sanitizeMergedUpdates(longProc, {
+      steps: ['Keep existing steps 1-8 and add step 9']
+    })).toBeUndefined()
+    expect(sanitizeMergedUpdates(longProc, {
+      steps: [...longProc.steps.slice(0, 7), 'Keep existing steps', 'Step 10: tag']
+    })).toBeUndefined()
+    // Standalone "..." must be rejected even though Step 4 legitimately contains `{"content": ...}`
+    expect(sanitizeMergedUpdates(longProc, {
+      steps: ['...']
+    })).toBeUndefined()
+    expect(sanitizeMergedUpdates(longProc, {
+      steps: [...longProc.steps.slice(0, 7), '...', 'Step 9: verify']
+    })).toBeUndefined()
+
+    // 4b. Destructive step-list shrinkage (9 steps collapsed to 3) must be rejected
+    expect(sanitizeMergedUpdates(longProc, {
+      steps: ['Step 1', 'Step 2', 'Step 3']
+    })).toBeUndefined()
+
+    // 5. Mixed invalid array elements in steps reject the update instead of silently dropping steps
+    expect(sanitizeMergedUpdates(longProc, {
+      steps: ['Valid step 1', '', 'Valid step 3']
+    })).toBeUndefined()
+
+    // 6. Field truncated in prompt cannot be overwritten
+    expect(sanitizeMergedUpdates(disc, { what: 'Shorter rewrite' }, { truncatedFields: new Set(['what']) })).toBeUndefined()
+
+    // 7. Pre-existing ellipsis (`{"content": ...}` in Step 4), normal range syntax (`main...HEAD`),
+    //    and non-meta "Edit existing comments..." steps pass cleanly
+    const clean = sanitizeMergedUpdates(longProc, {
+      steps: [
+        ...longProc.steps,
+        'Edit existing comments via gh api before tagging',
+        'Step 11: check git diff main...HEAD before merging'
+      ]
+    }) as Partial<ProcedureRecord> | undefined
+    expect(clean?.steps).toHaveLength(11)
+    expect(clean?.steps?.[3]).toContain('{"content": ...}')
+  })
+
+  it('falls back to ADD with tokenUsage preserved when reconcileIncomingRecordCore rejects a corrupted UPDATE', async () => {
+    const giantTarget = discovery('giant', 'project', REPO_A, {
+      what: 'A'.repeat(4500)
+    })
+    const incoming = discovery('inc', 'project', REPO_A, { what: 'Short extra note' })
+    const llm: LlmTransport = {
+      complete: async () => ({
+        toolUse: {
+          name: 'emit_reconciliation_decision',
+          input: {
+            action: 'UPDATE',
+            targetIndex: 0,
+            reason: 'Add note',
+            mergedUpdates: { what: 'Shortened summary without full 4500 chars' }
+          }
+        },
+        usage: { inputTokens: 12, outputTokens: 7, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+      })
+    }
+
+    const res = await reconcileIncomingRecordCore(incoming, [{ record: giantTarget, similarity: 0.9 }], {
+      llm,
+      model: 'test-model'
+    })
+    expect(res?.action).toBe('ADD')
+    expect(res?.mergedUpdates).toBeUndefined()
+    expect(res?.tokenUsage).toEqual({
+      inputTokens: 12,
+      outputTokens: 7,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0
+    })
+  })
+
+  it('invokes reconciliation for procedure updates that only add or refine prerequisites', async () => {
+    const existingProc: ProcedureRecord = {
+      id: 'proc-base',
+      type: 'procedure',
+      scope: 'project',
+      project: REPO_A,
+      name: 'Deploy service',
+      steps: ['Run build', 'Restart service'],
+      context: { project: REPO_A }
+    }
+    const incomingProc: ProcedureRecord = {
+      ...existingProc,
+      id: 'proc-inc',
+      prerequisites: ['VPN connected']
+    }
+    const { requests, result, calls } = await ingest(incomingProc, [existingProc], {
+      action: 'UPDATE',
+      mergedUpdates: { prerequisites: ['VPN connected'] },
+      observedProjects: [REPO_A]
+    })
+    expect(requests).toHaveLength(1)
+    expect(result.updated).toBe(1)
+    expect(calls).toContainEqual(expect.objectContaining({
+      op: 'update',
+      id: 'proc-base',
+      updates: expect.objectContaining({ prerequisites: ['VPN connected'] })
+    }))
   })
 })

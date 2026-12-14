@@ -90,6 +90,7 @@ export interface VectorSimilarQuery {
   embedding: EmbeddingVector
   limit: number
   similarityThreshold: number
+  scope?: RecordScope
   project?: string
   type?: RecordType
   excludeType?: RecordType

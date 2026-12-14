@@ -68,9 +68,14 @@ export function aggregateResults(results: OperationResult[]): MaintenanceRunSumm
         case 'update':
           summary.totalUpdated += 1
           break
-        case 'merge':
+        case 'merge': {
           summary.totalMerged += 1
+          const deprecatedIds = action.details?.deprecatedIds
+          if (Array.isArray(deprecatedIds)) {
+            summary.totalDeprecated += deprecatedIds.length
+          }
           break
+        }
         case 'promote':
           summary.totalPromoted += 1
           break

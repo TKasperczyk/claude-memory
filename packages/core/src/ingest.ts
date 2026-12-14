@@ -112,7 +112,10 @@ export function hasIdenticalCoreStatement(existing: MemoryRecord, incoming: Memo
     }
     case 'procedure': {
       const inc = incoming as typeof existing
-      return existing.name === inc.name && sameStringList(existing.steps, inc.steps)
+      return existing.name === inc.name
+        && sameStringList(existing.steps, inc.steps)
+        && (!inc.prerequisites?.length || sameStringList(existing.prerequisites, inc.prerequisites))
+        && (!inc.verification || existing.verification === inc.verification)
     }
     case 'warning': {
       const inc = incoming as typeof existing
