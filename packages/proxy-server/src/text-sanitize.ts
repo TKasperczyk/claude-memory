@@ -1,4 +1,4 @@
-import { CONTEXT_PREAMBLE, SERVER_CONTEXT_PREAMBLE } from '@claude-memory/core'
+import { CONTEXT_PREAMBLE, LEGACY_CONTEXT_PREAMBLES, SERVER_CONTEXT_PREAMBLE } from '@claude-memory/core'
 
 export { SERVER_CONTEXT_PREAMBLE }
 
@@ -254,11 +254,10 @@ export function stripInjectedAndMachineText(raw: string): string {
     allowLocalCommandPrefix: true,
     stripUnclosed: false
   })
-  if (cleaned.includes(CONTEXT_PREAMBLE)) {
-    cleaned = cleaned.split(CONTEXT_PREAMBLE).join('')
-  }
-  if (cleaned.includes(SERVER_CONTEXT_PREAMBLE)) {
-    cleaned = cleaned.split(SERVER_CONTEXT_PREAMBLE).join('')
+  for (const preamble of [CONTEXT_PREAMBLE, SERVER_CONTEXT_PREAMBLE, ...LEGACY_CONTEXT_PREAMBLES]) {
+    if (cleaned.includes(preamble)) {
+      cleaned = cleaned.split(preamble).join('')
+    }
   }
   return cleaned.trim()
 }

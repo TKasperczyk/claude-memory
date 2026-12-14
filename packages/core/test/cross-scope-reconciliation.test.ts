@@ -200,7 +200,7 @@ describe('ingestExtractedRecords cross-scope reconciliation', () => {
 
     it(`applies ${scope} UPDATE text edits and widens only when observed outside the target repo`, async () => {
       const mergedUpdates = { evidence: 'seen in two repos' }
-      const textUpdate = { op: 'update', id: 'target', updates: { ...mergedUpdates, lastUsed: 5000 } }
+      const textUpdate = { op: 'update', id: 'target', updates: { ...mergedUpdates, observedAt: 5000, lastUsed: 5000 } }
 
       const elsewhere = await ingest(incoming, [projectTarget], { action: 'UPDATE', mergedUpdates, observedProjects: [REPO_B] })
       expect(elsewhere.calls.filter(c => c.op !== 'find')).toEqual([textUpdate, widenPatch(scope)])
@@ -232,7 +232,7 @@ describe('ingestExtractedRecords cross-scope reconciliation', () => {
       mergedUpdates: { resolution: 'use the registry mirror' }
     })
     expect(calls.filter(c => c.op !== 'find')).toEqual([
-      { op: 'update', id: 'target', updates: { resolution: 'use the registry mirror', lastUsed: 5000 } }
+      { op: 'update', id: 'target', updates: { resolution: 'use the registry mirror', observedAt: 5000, lastUsed: 5000 } }
     ])
   })
 

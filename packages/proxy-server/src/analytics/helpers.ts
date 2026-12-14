@@ -1,5 +1,6 @@
 import {
   formatRecordSnippet,
+  getRecordCreatedTimestamp,
   getRecordSummary,
   getRunStatus,
   stripRecordEmbedding,
@@ -309,7 +310,7 @@ export function formatMeRecordPayload(record: MemoryRecord): MeRecordPayload {
     ...clean,
     title: readable.title,
     details: readable.details,
-    createdAt: clean.timestamp ?? 0,
+    createdAt: getRecordCreatedTimestamp(clean) ?? 0,
     updatedAt: clean.timestamp ?? 0
   } as MeRecordPayload
 }

@@ -1,4 +1,4 @@
-import { defaultProjectLabel } from './context.js'
+import { defaultProjectLabel, formatProcedureText, MAX_ENTRY_CHARS } from './context.js'
 import { completeWithTool } from './llm-helpers.js'
 import { asTrimmedString, isPlainObject } from './parsing.js'
 import {
@@ -9,6 +9,7 @@ import {
   type TranscriptContextProvider,
   type TranscriptContextTurn
 } from './ports.js'
+import { getRecordEvidenceTimestamp } from './records.js'
 import { truncateText, withTimeout } from './shared.js'
 import type { HybridSearchResult, MemoryRecord, TokenUsage } from './types.js'
 
@@ -17,7 +18,7 @@ const DEFAULT_RERANK_MODEL = 'claude-haiku-5-5'
 const RERANK_MAX_TOKENS = 256
 const MAX_CONTEXT_TURNS = 4
 const MAX_TURN_CHARS = 500
-const MAX_CANDIDATE_CHARS = 320
+const MAX_CANDIDATE_CHARS = MAX_ENTRY_CHARS
 
 export const RERANK_SYSTEM_PROMPT = `You are a high-precision memory reranker and abstention gate for a coding assistant.
 
@@ -37,7 +38,7 @@ Strict precision & abstention rules:
 2. Select a memory ONLY if it provides concrete, actionable value for THIS prompt:
    - Exact fix/cause for an error or failure mentioned in the prompt.
    - A specific command, flag, endpoint, credential location, or procedure directly needed for the task.
-   - A non-obvious warning, constraint, architecture quirk, or past decision that prevents a real mistake on this task.
+   - A non-obvious warning, safety/operational constraint, architecture quirk, or past decision that prevents a real mistake on this task (excluding mutable runtime-setting defaults - see rule 5).
 3. Recent-context discipline:
    - Use RECENT_CONTEXT ONLY to resolve explicit pronouns or references in USER_PROMPT (e.g., "fix that crash", "deploy it").
    - If USER_PROMPT is a short bare approval, reaction, or continuation (e.g., "go ahead", "inspect for now", "that caught something useful", "commit only your changes") that introduces no new technical target, error, or procedure beyond what the assistant is already doing in RECENT_CONTEXT, abstain (selectedIndices: []). (Explicit tasks that name a subsystem, monitoring check, review target, or command DO qualify when a candidate gives a concrete baseline, warning, or procedure for that exact target.)
@@ -51,8 +52,12 @@ Strict precision & abstention rules:
    - Belong to a different project and describe project-local details unrelated to the current project.
    - Duplicate another selected candidate (pick only the single most complete/recent one).
    - State obvious general programming facts or outdated one-off status notes.
-5. Never pad results to reach MAX_RECORDS. Returning 0, 1, or 2 records is often optimal.
-6. Output ONLY via the tool "${TOOL_NAME}": write a terse 1-sentence briefCheck first, then selectedIndices from [0..N-1].`
+5. Hard rule on mutable runtime settings (speed/service tier, model defaults, reasoning effort, quota throttling, concurrency limits) - live config and current directives govern mutable defaults, never historical memories:
+   - ALWAYS REJECT any candidate (including a [critical] warning or an otherwise matching procedure) that tells the assistant to force, default to, or avoid a mutable runtime setting when USER_PROMPT did not ask to override it (for example, any rule/step telling agents to pass a default speed tier or throttle quota when the user didn't name one).
+   - ALWAYS REJECT any runtime-setting warning or default-speed rule when USER_PROMPT already explicitly names the setting/tier it wants (an "unless explicitly requested" rule adds zero value once the user already requested it).
+   - DO keep informational/diagnostic memories explaining how a subsystem chooses or inspects a setting (e.g., where to verify actual effort/model/config), and named-workflow memories that do NOT tell the assistant to force an unrequested speed/tier/quota override.
+6. Never pad results to reach MAX_RECORDS. Returning 0, 1, or 2 records is often optimal.
+7. Output ONLY via the tool "${TOOL_NAME}": write a terse 1-sentence briefCheck first, then selectedIndices from [0..N-1].`
 
 export type RerankFailureReason = 'timeout' | 'error' | 'invalid_output' | 'aborted'
 
@@ -94,7 +99,7 @@ export function buildRerankTool(maxCandidateIndex: number, maxRecords: number): 
       properties: {
         briefCheck: {
           type: 'string',
-          description: 'One terse sentence (<=12 words): state target of USER_PROMPT and note any mismatch/bare-followup.'
+          description: 'One terse sentence (<=16 words): state USER_PROMPT target and note any mismatch, bare-followup, or unrequested runtime-setting override.'
         },
         selectedIndices: {
           type: 'array',
@@ -149,8 +154,7 @@ export function summarizeCandidateForRerank(record: MemoryRecord): string {
       return truncateText(parts.join(' — '), MAX_CANDIDATE_CHARS)
     }
     case 'procedure': {
-      const steps = record.steps.slice(0, 4).join(' -> ')
-      return truncateText(`${record.name}: ${steps}`, MAX_CANDIDATE_CHARS)
+      return formatProcedureText(record, { includePrerequisites: true })
     }
     case 'warning': {
       const parts = [`[${record.severity}] avoid: ${record.avoid} -> use: ${record.useInstead}`]
@@ -174,7 +178,7 @@ export function formatCandidateProvenance(
         : record.project
           ? (defaultProjectLabel(record.project) || record.project)
           : 'project'
-  const age = formatCompactAge(record.timestamp ?? record.lastUsed, nowMs)
+  const age = formatCompactAge(getRecordEvidenceTimestamp(record), nowMs)
   return age ? `${scopeLabel} | ${age}` : scopeLabel
 }
 
@@ -214,6 +218,7 @@ export function buildRerankUserPrompt(
   const candidateLines = candidates.map((candidate, index) => {
     const { record } = candidate
     const prov = formatCandidateProvenance(record, project, nowMs)
+    const volTag = record.volatility === 'ephemeral' ? ' | ephemeral' : ''
     const signals: string[] = []
     if (candidate.similarity > 0) signals.push(`sim=${candidate.similarity.toFixed(2)}`)
     if (candidate.keywordMatch) {
@@ -221,7 +226,7 @@ export function buildRerankUserPrompt(
     }
     const signalStr = signals.length > 0 ? ` (${signals.join(', ')})` : ''
     const summary = summarizeCandidateForRerank(record)
-    return `[${index}] [${record.type} | ${prov}]${signalStr} ${summary}`
+    return `[${index}] [${record.type} | ${prov}${volTag}]${signalStr} ${summary}`
   })
   sections.push(`CANDIDATES:\n${candidateLines.join('\n')}`)
 

@@ -415,6 +415,10 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
     const patchedJson = (await patchOk.json()) as Record<string, unknown>
     expect(patchedJson.what).toBe('Updated valid discovery fact')
     expect(patchedJson.embedding).toBeUndefined()
+    expect(patchedJson.createdAt).toBe(5000)
+    expect(patchedJson.observedAt).toBe(5000)
+    expect(typeof patchedJson.updatedAt).toBe('number')
+    expect(patchedJson.updatedAt as number).toBeGreaterThan(5000)
     expect(getBlobHex()).not.toBe(originalHex)
 
     // Deprecate validation & 0 OpenRouter calls

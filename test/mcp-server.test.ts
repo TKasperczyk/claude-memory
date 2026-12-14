@@ -182,7 +182,17 @@ describe('MCP update_memory', () => {
     const result = await runUpdateMemoryTool({ id: '12345678', what: 'corrected claim' })
 
     expect(result.isError).toBeUndefined()
-    expect(mockedUpdateRecord).toHaveBeenCalledWith(LIVE_ID, { what: 'corrected claim' }, expect.anything(), expect.anything())
+    expect(mockedUpdateRecord).toHaveBeenCalledWith(
+      LIVE_ID,
+      expect.objectContaining({
+        what: 'corrected claim',
+        createdAt: 1,
+        observedAt: 1,
+        timestamp: expect.any(Number)
+      }),
+      expect.anything(),
+      expect.anything()
+    )
     expect(mockedGetRecord).toHaveBeenCalledWith(LIVE_ID, expect.anything(), { includeEmbedding: false })
     expect(JSON.parse(result.content[0].text).record.id).toBe(LIVE_ID)
   })
@@ -257,7 +267,17 @@ describe('MCP update_memory', () => {
     mockedUpdateRecord.mockResolvedValue(true)
     const valid = await runUpdateMemoryTool({ id: LIVE_ID, evidence: 'Measured directly' })
     expect(valid.isError).toBeUndefined()
-    expect(mockedUpdateRecord).toHaveBeenCalledWith(LIVE_ID, { evidence: 'Measured directly' }, expect.anything(), expect.anything())
+    expect(mockedUpdateRecord).toHaveBeenCalledWith(
+      LIVE_ID,
+      expect.objectContaining({
+        evidence: 'Measured directly',
+        createdAt: 1,
+        observedAt: 1,
+        timestamp: expect.any(Number)
+      }),
+      expect.anything(),
+      expect.anything()
+    )
     expect(JSON.parse(valid.content[0].text).record.evidence).toBe('Measured directly')
   })
 })

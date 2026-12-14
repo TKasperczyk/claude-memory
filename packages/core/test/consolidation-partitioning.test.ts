@@ -450,7 +450,9 @@ describe('runConsolidationCore check stamping after synthesis', () => {
       prerequisites: ['Use main checkout venv']
     })
 
-    const procDup: ProcedureRecord = { ...procKeeper, id: 'dup', timestamp: 900 }
+    // Duplicate is newer (9000) than keeper (1000): synthesis must preserve the keeper's own
+    // createdAt/observedAt (1000) rather than advancing the keeper's apparent evidence age.
+    const procDup: ProcedureRecord = { ...procKeeper, id: 'dup', timestamp: 9000, observedAt: 9000 }
     const arrayStepsLlm: LlmTransport = {
       complete: async () => ({
         toolUse: {
@@ -477,7 +479,11 @@ describe('runConsolidationCore check stamping after synthesis', () => {
     expect(res.summary).toMatchObject({ merged: 1, deprecated: 1, errors: 0 })
     expect(procStore.updates).toContainEqual({
       id: 'keeper',
-      updates: { steps: ['Run CORTEX_TEST_ALLOW_NO_DB=1 pytest -o addopts=""', 'Run ruff check'] }
+      updates: {
+        steps: ['Run CORTEX_TEST_ALLOW_NO_DB=1 pytest -o addopts=""', 'Run ruff check'],
+        createdAt: 1000,
+        observedAt: 1000
+      }
     })
   })
 })

@@ -1018,4 +1018,74 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     expect(desc).toContain('"sameSession":true')
     expect(desc).toContain('"sourceExcerpt":"stdout was empty"')
   })
+
+  it('does not advance observedAt of a successful command when a failed execution merges onto it', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    const oldTs = Date.UTC(2026, 10, 1)
+    const nowTs = oldTs + 40 * DAY
+    const existingCmd: CommandRecord = {
+      id: 'cmd-success-40d',
+      type: 'command',
+      command: 'pnpm run deploy:staging',
+      outcome: 'success',
+      exitCode: 0,
+      context: { project: 'repo:app', cwd: '/srv/app', intent: 'deploy staging' },
+      project: 'repo:app',
+      scope: 'project',
+      timestamp: oldTs,
+      createdAt: oldTs,
+      observedAt: oldTs,
+      successCount: 2,
+      failureCount: 0,
+      embedding: [1, 0, 0, 0]
+    }
+    const incomingFail: CommandRecord = {
+      id: 'cmd-fail-new',
+      type: 'command',
+      command: 'pnpm run deploy:staging',
+      outcome: 'failure',
+      exitCode: 1,
+      context: { project: 'repo:app', cwd: '/srv/app', intent: 'deploy staging' },
+      project: 'repo:app',
+      scope: 'project',
+      timestamp: nowTs
+    }
+    let capturedUpdate: Partial<MemoryRecord> | null = null
+    const store = {
+      insert: async () => {},
+      getById: async (id: string) => (id === existingCmd.id ? existingCmd : null),
+      update: async (_id: string, updates: Partial<MemoryRecord>) => {
+        capturedUpdate = updates
+        return true
+      },
+      findSimilarToRecord: async () => [{ record: existingCmd, similarity: 1.0 }],
+      patchMany: async (ids: string[]) => ids.length
+    } as unknown as MemoryStore
+    const embedder = {
+      dimensions: 4,
+      embed: async () => [new Float32Array([1, 0, 0, 0])]
+    }
+    const res = await ingestExtractedRecords(
+      {
+        records: [incomingFail],
+        sessionId: 'sess-fail',
+        settings: {
+          enableWriteReconciliation: false,
+          writeReconciliationThreshold: 0.7,
+          extractionDedupThreshold: 0.85
+        }
+      },
+      {
+        store,
+        embedder,
+        clock: { now: () => nowTs }
+      }
+    )
+    expect(res.updated).toBe(1)
+    expect(capturedUpdate).toMatchObject({
+      failureCount: 1,
+      createdAt: oldTs,
+      observedAt: oldTs
+    })
+  })
 })

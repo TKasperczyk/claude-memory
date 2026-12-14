@@ -1,21 +1,33 @@
 import { describe, expect, it } from 'vitest'
 import {
+  CONTEXT_PREAMBLE,
   DEFAULT_RETRIEVAL_SETTINGS,
+  LEGACY_CONTEXT_PREAMBLES,
+  SERVER_CONTEXT_PREAMBLE,
   applyMMR,
+  applyMemoryUpdateCore,
   applyRecentlyInjectedSuppression,
   buildContext,
   computeSmoothedUtility,
   computeUnifiedScore,
   cosineSimilarity,
   extractFallbackKeywords,
+  extractRecordsCore,
+  formatRecordForTool,
+  getRecordEvidenceTimestamp,
   retrieveContextCore,
   type DiscoveryRecord,
   type EmbeddingClient,
   type HybridSearchResult,
   type LlmTransport,
+  type MemoryRecord,
   type MemoryStore,
-  type RetrievalSettings
+  type ProcedureRecord,
+  type RetrievalSettings,
+  type WarningRecord
 } from '../src/index.js'
+import { buildPriorKnowledgeSection } from '../src/extract.js'
+import { buildRerankUserPrompt, summarizeCandidateForRerank } from '../src/retrieval-reranker.js'
 
 function makeDiscovery(id: string, what: string, embedding: number[], overrides: Partial<DiscoveryRecord> = {}): DiscoveryRecord {
   return {
@@ -659,5 +671,191 @@ describe('retrieval scoring, MMR, suppression & context', () => {
           && nm.exclusionReasons.some(r => r.reason === 'mmr_diversity_penalty')
       )
     ).toBe(true)
+  })
+
+  it('exposes consequential warning/procedure overrides past 320 chars to reranker and uses observedAt for displayed age', async () => {
+    const DAY = 24 * 60 * 60 * 1000
+    const NOW = 1_800_000_000_000
+    const observed18dAgo = NOW - 18 * DAY
+    const edited2hAgo = NOW - 2 * 60 * 60 * 1000
+
+    const longWarning: WarningRecord = {
+      id: '37ad7f1d-0000-0000-0000-000000000001',
+      type: 'warning',
+      scope: 'environment',
+      project: '',
+      severity: 'critical',
+      avoid: 'Starting any Codex session in labs, tests, or anything the assistant starts on Fast or Ultrafast speed tiers without permission',
+      useInstead: 'Run labs and assistant-started sessions on default speed (Neither); use Fast/Ultrafast ONLY when explicitly requested. Builders spawned through codex-swarm should pass config service_tier: "default" unless explicitly requested.',
+      reason: 'Prevents unexpected quota drain on background runs.',
+      synthesizedAt: observed18dAgo,
+      createdAt: observed18dAgo,
+      observedAt: observed18dAgo,
+      timestamp: edited2hAgo
+    }
+
+    const longProc: ProcedureRecord = {
+      id: 'fc279729-0000-0000-0000-000000000002',
+      type: 'procedure',
+      scope: 'environment',
+      project: '',
+      name: 'Spawn sol builders via codex-swarm',
+      prerequisites: ['Clean git worktree'],
+      steps: [
+        'sol builders means Codex builder tasks running gpt-6.2-sol via codex-swarm MCP.',
+        'Call codex_async and codex_wait in the same turn with cwd set to the repo and model gpt-6.2-sol.',
+        'With no tier named, force service_tier: "default" to override config.toml.',
+        'Resume follow-ups with threadId.',
+        'List off-limits peer files in the prompt.'
+      ],
+      context: { project: '' },
+      createdAt: observed18dAgo,
+      observedAt: observed18dAgo,
+      timestamp: edited2hAgo
+    }
+
+    // Reranker previews must expose overrides past 320 chars and procedure prerequisites
+    const warnPreview = summarizeCandidateForRerank(longWarning)
+    expect(warnPreview).toContain('service_tier: "default"')
+    const procPreview = summarizeCandidateForRerank(longProc)
+    expect(procPreview).toContain('With no tier named, force service_tier: "default"')
+    expect(procPreview).toContain('Clean git worktree')
+
+    // Reranker prompt & injected context must display observedAt age (18d / 2w ago), NOT edited timestamp (2h)
+    const rerankPrompt = buildRerankUserPrompt(
+      'Use gpt-6.2-sol builder for this fix',
+      '/workspace/repo',
+      'repo:app',
+      [],
+      [
+        { record: longWarning, score: 0.9, similarity: 0.85, keywordMatch: true },
+        { record: longProc, score: 0.85, similarity: 0.8, keywordMatch: false }
+      ],
+      3,
+      NOW
+    )
+    expect(rerankPrompt).toContain('[warning | env | 18d]')
+    expect(rerankPrompt).not.toContain('| 2h]')
+
+    const ctx = buildContext(
+      [longWarning, longProc],
+      { injection: { maxRecords: 5, maxTokens: 2000 } },
+      { nowMs: NOW }
+    )
+    expect(ctx.context).toContain('inherit effective defaults')
+    expect(ctx.context).toContain('[env | 2w ago]')
+    expect(ctx.context).not.toContain('2h ago')
+    expect(CONTEXT_PREAMBLE).not.toBe(LEGACY_CONTEXT_PREAMBLES[1])
+    expect(SERVER_CONTEXT_PREAMBLE).not.toBe(LEGACY_CONTEXT_PREAMBLES[0])
+
+    // Tool projection exposes distinct createdAt, observedAt, and timestamp
+    const toolView = formatRecordForTool(longWarning)
+    expect(toolView.createdAt).toBe(new Date(observed18dAgo).toISOString())
+    expect(toolView.observedAt).toBe(new Date(observed18dAgo).toISOString())
+    expect(toolView.timestamp).toBe(new Date(edited2hAgo).toISOString())
+
+    // Manual update preserves legacy createdAt/observedAt from synthesizedAt/timestamp without polluting updatedFields
+    const legacyWarning: WarningRecord = {
+      ...longWarning,
+      createdAt: undefined,
+      observedAt: undefined,
+      timestamp: observed18dAgo + DAY
+    }
+    // Before AND after a manual edit, legacy warning evidence age uses synthesizedAt consistently
+    expect(getRecordEvidenceTimestamp(legacyWarning)).toBe(observed18dAgo)
+
+    let writtenUpdates: Partial<MemoryRecord> | null = null
+    const store = {
+      getById: async () => legacyWarning,
+      update: async (_id: string, u: Partial<MemoryRecord>) => {
+        writtenUpdates = u
+        return true
+      },
+      patchMany: async () => 1
+    } as unknown as Pick<MemoryStore, 'getById' | 'update' | 'patchMany'>
+
+    const mut = await applyMemoryUpdateCore(
+      { id: legacyWarning.id, fields: { severity: 'caution' } },
+      { store, clock: { now: () => NOW } }
+    )
+    expect(mut.ok).toBe(true)
+    if (mut.ok) {
+      expect(mut.updatedFields).toEqual(['severity'])
+    }
+    expect(writtenUpdates).toMatchObject({
+      severity: 'caution',
+      timestamp: NOW,
+      createdAt: observed18dAgo,
+      observedAt: observed18dAgo
+    })
+
+    // Reranker procedure preview shares injection structure (per-step caps + verification + 1500 budget)
+    const procWithVerify: ProcedureRecord = {
+      id: 'proc-verify-override',
+      type: 'procedure',
+      scope: 'environment',
+      name: 'Run Codex worker',
+      steps: [
+        `Step 1 ${'x'.repeat(500)}`,
+        'Step 2 pass --model gpt-6.2-sol',
+        'Step 3 verify output'
+      ],
+      prerequisites: ['codex CLI installed'],
+      verification: 'Confirm service_tier=default in rollout',
+      timestamp: NOW
+    }
+    const verifyPreview = summarizeCandidateForRerank(procWithVerify)
+    expect(verifyPreview).toContain('Step 2 pass --model gpt-6.2-sol')
+    expect(verifyPreview).toContain('verify: Confirm service_tier=default in rollout')
+    expect(verifyPreview).toContain('prereqs: codex CLI installed')
+  })
+
+  it('keeps already-rated injected memories in dedup context while restricting helpfulMemoryIds to rateableMemoryIds', async () => {
+    const priorSection = buildPriorKnowledgeSection(
+      [
+        { id: 'mem-rated', snippet: 'Already rated rule', injectedAt: 1000 },
+        { id: 'mem-unrated', snippet: 'Freshly injected tip', injectedAt: 2000 }
+      ],
+      { rateUsefulness: true, rateableMemoryIds: ['mem-unrated'] }
+    )
+    expect(priorSection).toContain('[mem-rated] (already rated - dedup/change-detection only)')
+    expect(priorSection).toContain('[mem-unrated] Freshly injected tip')
+    expect(priorSection).toContain('dependent evidence')
+    expect(priorSection).toContain('materially helped achieve a correct outcome')
+
+    // Attempting to rate an already-rated ID is rejected as unknown relative to rateableMemoryIds
+    const llm: LlmTransport = {
+      complete: async () => ({
+        toolUse: {
+          name: 'emit_records',
+          input: { records: [], helpfulMemoryIds: ['mem-rated', 'mem-unrated'] }
+        },
+        usage: { inputTokens: 10, outputTokens: 5, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+      })
+    }
+    const extracted = await extractRecordsCore(
+      {
+        messages: [],
+        events: [{ type: 'user', text: 'Run checks' }, { type: 'assistant', text: 'Done' }],
+        toolCalls: [],
+        toolResults: [],
+        parseErrors: 0
+      },
+      {
+        sessionId: 's1',
+        cwd: '/repo',
+        project: 'repo:app',
+        injectedMemories: [
+          { id: 'mem-rated', snippet: 'Already rated rule', injectedAt: 1000 },
+          { id: 'mem-unrated', snippet: 'Freshly injected tip', injectedAt: 2000 }
+        ],
+        rateableMemoryIds: ['mem-unrated'],
+        rateUsefulness: true
+      },
+      { llm, model: 'm', maxTokens: 1000 }
+    )
+    expect(extracted.usefulnessRated).toBe(true)
+    expect(extracted.helpfulMemoryIds).toEqual(['mem-unrated'])
+    expect(extracted.usefulnessHadUnknownIds).toBe(true)
   })
 })

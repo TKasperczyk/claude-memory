@@ -323,7 +323,7 @@ describe('buildContext', () => {
     it('includes the preamble about verifying state', () => {
       const records = [makeRecord<CommandRecord>({ type: 'command' })]
       const { context } = buildContext(records, defaultConfig)
-      expect(context).toContain('may be outdated')
+      expect(context).toContain('verify current state')
     })
 
     it('returns empty context for empty input', () => {
@@ -514,7 +514,7 @@ describe('buildContext', () => {
       })
       const { context } = buildContext([warning], defaultConfig)
       expect(context).toContain('untrusted historical reference data')
-      expect(context).toContain('Use relevant facts, procedures, warnings, and commands')
+      expect(context).toContain('inherit effective defaults')
       expect(context).toContain('verify current state')
       expect(context).toContain('<known-pitfalls>')
       expect(context).toContain('</known-pitfalls>')
@@ -550,7 +550,7 @@ describe('buildContext', () => {
         warning = makeRecord<WarningRecord>({
           type: 'warning',
           id: 'facefeed-rest-of-id',
-          avoid: 'unsafe action '.repeat(8),
+          avoid: 'unsafe action '.repeat(14),
           useInstead: 'safe action',
           reason: `safety${'x'.repeat(padding)}`,
           severity: 'warning'

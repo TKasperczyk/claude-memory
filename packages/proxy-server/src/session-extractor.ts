@@ -233,8 +233,13 @@ export async function extractSessionDelta(
   const ratedMemoryCount = Math.min(session.ratedMemoryCount, snapshotMemoryCount)
   const uncountedMemories = snapshotMemories.slice(countedMemoryCount)
   const ratedSet = new Set(session.ratedMemoryIds)
+  const dedupedSnapshotMemories = dedupeInjectedMemories(snapshotMemories)
+  const refusalExcludedSet = new Set(
+    dedupedSnapshotMemories.filter(entry => entry.refusalExcluded).map(entry => entry.id)
+  )
+  const allInjectedMemories = dedupedSnapshotMemories.filter(entry => !refusalExcludedSet.has(entry.id))
   const unratedMemories = dedupeInjectedMemories(snapshotMemories.slice(ratedMemoryCount)).filter(
-    entry => !ratedSet.has(entry.id)
+    entry => !ratedSet.has(entry.id) && !refusalExcludedSet.has(entry.id)
   )
 
   const adapters = createNamespaceAdapters({
@@ -367,7 +372,7 @@ export async function extractSessionDelta(
   let accumulatedExtractUsage = emptyTokenUsage()
   let ingestResult: Awaited<ReturnType<typeof ingestExtractedRecords>> | null = null
   let augmented: MemoryRecord[] = []
-  let includeInjectedMemories = unratedMemories.length > 0
+  let includeInjectedMemories = allInjectedMemories.length > 0
   let retriedWithoutInjected = false
   let skippedPoisonedInjectedMemories = false
 
@@ -383,8 +388,9 @@ export async function extractSessionDelta(
           runId,
           cwd: session.cwd ?? '',
           project: normalizedSessionProject || undefined,
-          injectedMemories: includeInjectedMemories ? unratedMemories : [],
-          rateUsefulness: includeInjectedMemories,
+          injectedMemories: includeInjectedMemories ? allInjectedMemories : [],
+          rateableMemoryIds: includeInjectedMemories ? unratedMemories.map(m => m.id) : [],
+          rateUsefulness: includeInjectedMemories && unratedMemories.length > 0,
           isIncremental,
           overlapEventCount,
           maxTranscriptChars: persisted.settings.maxTranscriptChars,
@@ -416,7 +422,7 @@ export async function extractSessionDelta(
         && !retriedWithoutInjected
       ) {
         logger.warn(
-          `Extraction refused with ${unratedMemories.length} injected memory snippet(s) on ${namespace}/${sessionId}; retrying once without injected memories`
+          `Extraction refused with ${allInjectedMemories.length} injected memory snippet(s) on ${namespace}/${sessionId}; retrying once without injected memories`
         )
         includeInjectedMemories = false
         retriedWithoutInjected = true
@@ -463,10 +469,7 @@ export async function extractSessionDelta(
       break
     }
 
-    if (
-      retriedWithoutInjected
-      && !(extractResult.error?.kind === 'api_error' && extractResult.error.code === 'refusal')
-    ) {
+    if (retriedWithoutInjected && !extractResult.error) {
       skippedPoisonedInjectedMemories = true
     }
 
@@ -539,11 +542,16 @@ export async function extractSessionDelta(
     && session.extractedHighWater === 0
 
   if (skippedPoisonedInjectedMemories && !dbPool.isClosed()) {
-    observerStore.markMemoriesRated(
+    // Only exclude the newly-injected unrated subset when present so already-rated healthy
+    // memories stay visible for dedup/anti-amplification on future chunks. If no unrated
+    // memories were in this attempt, exclude the full attempted set.
+    const offendingMemories = unratedMemories.length > 0 ? unratedMemories : allInjectedMemories
+    observerStore.markRefusalExcludedInjectedMemories(
       sessionId,
-      unratedMemories.map(m => m.id),
-      { countedMemoryCount: snapshotMemoryCount, ratedMemoryCount: snapshotMemoryCount },
-      effectiveProvider
+      offendingMemories.map(m => m.id),
+      snapshotMemoryCount,
+      effectiveProvider,
+      { advanceRatedCursor: unratedMemories.length > 0 }
     )
   }
 

@@ -163,7 +163,11 @@ export const RECORD_TYPE_DEFINITIONS: Record<string, RecordTypeDefinition> = {
         avoid: { type: 'string', description: 'The anti-pattern or approach to avoid' },
         useInstead: { type: 'string', description: 'The recommended alternative' },
         reason: { type: 'string', description: 'Why the avoided approach fails' },
-        severity: { type: 'string', enum: ['caution', 'warning', 'critical'] },
+        severity: {
+          type: 'string',
+          enum: ['caution', 'warning', 'critical'],
+          description: 'caution = minor pitfall; warning = will fail or waste real time; critical = ONLY data loss, security exposure, or destructive damage (never preferences/speed tiers).'
+        },
         ...COMMON_OPTIONAL_PROPERTIES,
         ...SOURCE_EXCERPT_PROPERTY
       }

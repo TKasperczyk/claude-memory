@@ -1131,6 +1131,8 @@ export function getSessionDetail(params: GetSessionDetailParams): SessionDetailR
 // Overview dashboard query (decomposed into focused SQL-aggregated helpers)
 // ---------------------------------------------------------------------------
 
+const EFFECTIVE_CREATED_AT_SQL = `COALESCE(CAST(json_extract(content_json, '$.createdAt') AS INTEGER), timestamp)`
+
 function buildPoolOverviewMetrics(
   db: Database,
   windowStart: number,
@@ -1148,7 +1150,7 @@ function buildPoolOverviewMetrics(
   byProject: OverviewBreakdowns['byProject']
 } {
   const addedRow = db
-    .query<{ cnt: number }, [number]>(`SELECT COUNT(*) AS cnt FROM memories WHERE timestamp >= ?`)
+    .query<{ cnt: number }, [number]>(`SELECT COUNT(*) AS cnt FROM memories WHERE ${EFFECTIVE_CREATED_AT_SQL} >= ?`)
     .get(windowStart)
 
   const byType: Record<RecordType, number> = {
@@ -1416,9 +1418,9 @@ function buildOverviewTimeseries(
   const createdByDay = new Map<number, number>()
   for (const row of db
     .query<{ day_idx: number; cnt: number }, [number, number]>(
-      `SELECT CAST(timestamp / 86400000 AS INTEGER) AS day_idx, COUNT(*) AS cnt
+      `SELECT CAST(${EFFECTIVE_CREATED_AT_SQL} / 86400000 AS INTEGER) AS day_idx, COUNT(*) AS cnt
        FROM memories
-       WHERE timestamp >= ? AND timestamp < ?
+       WHERE ${EFFECTIVE_CREATED_AT_SQL} >= ? AND ${EFFECTIVE_CREATED_AT_SQL} < ?
        GROUP BY day_idx`
     )
     .all(windowStart, windowEnd)) {
@@ -1433,9 +1435,9 @@ function buildOverviewTimeseries(
       .query<{ base_created: number; base_deprecated: number | null }, [number, number]>(
         `SELECT
           COUNT(*) AS base_created,
-          SUM(CASE WHEN deprecated != 0 AND MAX(timestamp, COALESCE(deprecated_at, timestamp)) < ? THEN 1 ELSE 0 END) AS base_deprecated
+          SUM(CASE WHEN deprecated != 0 AND MAX(${EFFECTIVE_CREATED_AT_SQL}, COALESCE(deprecated_at, timestamp)) < ? THEN 1 ELSE 0 END) AS base_deprecated
          FROM memories
-         WHERE timestamp < ?`
+         WHERE ${EFFECTIVE_CREATED_AT_SQL} < ?`
       )
       .get(windowStart, windowStart)
     runningCreated = baseRow?.base_created ?? 0
@@ -1444,12 +1446,12 @@ function buildOverviewTimeseries(
     for (const row of db
       .query<{ day_idx: number; cnt: number }, [number, number]>(
         `SELECT
-          CAST(MAX(timestamp, COALESCE(deprecated_at, timestamp)) / 86400000 AS INTEGER) AS day_idx,
+          CAST(MAX(${EFFECTIVE_CREATED_AT_SQL}, COALESCE(deprecated_at, timestamp)) / 86400000 AS INTEGER) AS day_idx,
           COUNT(*) AS cnt
          FROM memories
          WHERE deprecated != 0
-           AND MAX(timestamp, COALESCE(deprecated_at, timestamp)) >= ?
-           AND MAX(timestamp, COALESCE(deprecated_at, timestamp)) < ?
+           AND MAX(${EFFECTIVE_CREATED_AT_SQL}, COALESCE(deprecated_at, timestamp)) >= ?
+           AND MAX(${EFFECTIVE_CREATED_AT_SQL}, COALESCE(deprecated_at, timestamp)) < ?
          GROUP BY day_idx`
       )
       .all(windowStart, windowEnd)) {

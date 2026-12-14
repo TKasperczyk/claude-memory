@@ -1398,6 +1398,63 @@ export class SqliteSessionObserverStore {
     tx.immediate()
   }
 
+  markRefusalExcludedInjectedMemories(
+    sessionId: string,
+    excludedIds: string[],
+    snapshotMemoryCount: number,
+    provider: WireProvider = 'anthropic',
+    options: { advanceRatedCursor?: boolean } = {}
+  ): void {
+    if (!sessionId) return
+    const excludedSet = new Set(excludedIds.map(id => id.trim()).filter(Boolean))
+    if (excludedSet.size === 0) return
+
+    const db = this.dbPool.getDb(this.namespace)
+    const tx = db.transaction(() => {
+      const existing = db
+        .query<{
+          injected_memories_json: string
+          rated_memory_ids_json: string
+          rated_memory_count: number
+        }, [string, string]>(
+          `SELECT injected_memories_json, rated_memory_ids_json, rated_memory_count
+           FROM active_sessions
+           WHERE session_id = ? AND provider = ?`
+        )
+        .get(sessionId, provider)
+      if (!existing) return
+
+      const currentEntries = coerceMemoryEntries(parseJsonArraySafe(existing.injected_memories_json))
+      const boundedSnapshot = Math.min(clampSafeNonNegativeInt(snapshotMemoryCount, 0), currentEntries.length)
+      const updatedEntries = currentEntries.map(entry =>
+        excludedSet.has(entry.id)
+          ? { ...entry, refusalExcluded: true }
+          : entry
+      )
+
+      const mergedRated = new Set<string>(parseStringIdsArraySafe(existing.rated_memory_ids_json))
+      for (const id of excludedSet) mergedRated.add(id)
+
+      const nextRatedCount = options.advanceRatedCursor
+        ? Math.max(existing.rated_memory_count, boundedSnapshot)
+        : existing.rated_memory_count
+
+      db.run(
+        `UPDATE active_sessions
+         SET injected_memories_json = ?,
+             rated_memory_ids_json = ?,
+             rated_memory_count = ?
+         WHERE session_id = ? AND provider = ?`,
+        JSON.stringify(updatedEntries),
+        JSON.stringify(Array.from(mergedRated)),
+        nextRatedCount,
+        sessionId,
+        provider
+      )
+    })
+    tx.immediate()
+  }
+
   getSessionWatermark(sessionId: string, provider: WireProvider = 'anthropic'): SessionWatermark | null {
     if (!sessionId) return null
     const db = this.dbPool.getDb(this.namespace)

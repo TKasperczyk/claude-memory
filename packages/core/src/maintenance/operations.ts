@@ -12,7 +12,7 @@ import {
   type TokenUsageRecorder
 } from '../ports.js'
 import { buildCacheControl } from '../prompt-cache.js'
-import { buildEmbeddingInput } from '../records.js'
+import { buildEmbeddingInput, getRecordEvidenceTimestamp } from '../records.js'
 import { upsertRelation } from '../relations.js'
 import { offsetSimilarityThreshold } from '../settings-schema.js'
 import { buildCandidateRecord, buildRecordSnippet, truncateSnippet } from '../shared.js'
@@ -334,6 +334,11 @@ export async function synthesizeWarningCore(
   }
 
   const firstRecord = candidate.records[0]
+  const nowMs = clock.now()
+  const clusterObservedTimes = candidate.records
+    .map(r => getRecordEvidenceTimestamp(r))
+    .filter((t): t is number => typeof t === 'number' && Number.isFinite(t) && t > 0)
+  const observedAt = clusterObservedTimes.length > 0 ? Math.max(...clusterObservedTimes) : nowMs
   const warning: WarningRecord = {
     id: ids.nextId(),
     type: 'warning',
@@ -342,7 +347,9 @@ export async function synthesizeWarningCore(
     reason,
     severity,
     sourceRecordIds,
-    synthesizedAt: clock.now(),
+    synthesizedAt: nowMs,
+    createdAt: nowMs,
+    observedAt,
     project: firstRecord.project,
     scope: firstRecord.scope
   }

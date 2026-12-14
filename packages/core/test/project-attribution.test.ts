@@ -326,8 +326,9 @@ describe('extraction prompts and cache-stable tool schema', () => {
       expect(prompt).toContain(oneOff)
     }
     expect(prompt).toContain('emit a discovery or procedure about the reusable part instead')
-    expect(prompt).toContain('A standing preference is an ongoing rule the user wants applied to future tasks')
-    expect(prompt).toContain('only settled how to execute the current task or migration')
+    expect(prompt).toContain('A standing preference is an ongoing rule the user explicitly intends to govern future tasks')
+    expect(prompt).toContain('NOT a one-off task/migration decision')
+    expect(prompt).toContain('NEVER use "critical" for speed tiers, model defaults, or routine workflow preferences')
 
     const userPrompt = buildUserPrompt(transcript, repoContext())
     expect(userPrompt).toContain('Keep errorText EXACT (verbatim). Keep commands verbatim except for <placeholders>')

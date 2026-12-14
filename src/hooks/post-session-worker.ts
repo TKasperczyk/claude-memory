@@ -653,8 +653,11 @@ async function processSingleSessionPayload(
   })
   const snapshotMemoryCount = session?.memories.length ?? 0
   const snapshotRetrievalStateVersion = session?.retrievalStateVersion ?? 0
-  const injectedMemories = session ? selectUnratedMemories(session, snapshotMemoryCount) : []
-  debugLog(`Loaded ${injectedMemories.length} unrated injected memories for change detection & usefulness rating`)
+  const allInjectedMemories = session ? dedupeInjectedMemories(session.memories.slice(0, snapshotMemoryCount)) : []
+  const unratedMemories = session ? selectUnratedMemories(session, snapshotMemoryCount) : []
+  debugLog(
+    `Loaded ${allInjectedMemories.length} injected memories (${unratedMemories.length} unrated) for dedup, change detection & usefulness rating`
+  )
 
   // Check for prior extraction of this session (incremental extraction)
   const priorRun = getLastExtractionRunForSession(payload.session_id, collection)
@@ -684,7 +687,8 @@ async function processSingleSessionPayload(
     debugLog('Running extraction...')
     result = await handlePostSession(payload, config, {
       flush: 'end-of-batch',
-      injectedMemories,
+      injectedMemories: allInjectedMemories,
+      rateableMemoryIds: unratedMemories.map(m => m.id),
       previousExtractionEventCount: previousEventCount,
       plannedRunId,
       memoryWriteHints,

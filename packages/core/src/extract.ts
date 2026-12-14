@@ -49,6 +49,12 @@ export interface ExtractionContext {
   transcriptPath?: string
   intent?: string
   injectedMemories?: InjectedMemoryEntry[]
+  /**
+   * Optional subset of `injectedMemories` IDs still awaiting usefulness rating.
+   * When provided, all `injectedMemories` stay visible for duplicate/amplification prevention,
+   * while usefulness rating (`helpfulMemoryIds`) is restricted to this subset.
+   */
+  rateableMemoryIds?: string[]
   /** When false (e.g. partial mid-session/marathon chunk), include prior knowledge for dedup/supersedes only without rating usefulness. Defaults to true. */
   rateUsefulness?: boolean
   isIncremental?: boolean
@@ -196,7 +202,12 @@ Admission test (CRITICAL) - drop the candidate if any answer is no:
 4. Does it apply beyond this one task?
 Zero records is the normal result for most windows.
 Keep: user corrections and standing preferences; cause-and-fix for errors that will recur; where things live (not their contents); constraints that contradict a reasonable assumption; repeatable procedures in final form.
-A standing preference is an ongoing rule the user wants applied to future tasks ("always X", "never Y"). A decision that only settled how to execute the current task or migration (which option to pick, which files to touch, what order to do steps in) is not a preference: drop it.
+A standing preference is an ongoing rule the user explicitly intends to govern future tasks ("always X", "never Y") - NOT a one-off task/migration decision, NOT a temporary quota/speed throttle, and NOT an incidental parameter from a single invocation. A successful invocation demonstrates what worked once; never infer an unspecified default, standing exception, or config override (model, speed/service tier, effort) from an assistant's choice, a delegated brief, or compliance with prior memory. Always preserve any explicit condition limiting when a rule applies.
+
+Warning severity criteria:
+- "caution": minor inconvenience or style/workflow pitfall.
+- "warning": will fail, break, or waste real time.
+- "critical": ONLY data loss, security/credential exposure, or destructive production/system damage. NEVER use "critical" for speed tiers, model defaults, or routine workflow preferences.
 
 Scope and project attribution:
 - scope "project" covers anything tied to a specific repo, app, or service, including its local config/state paths (e.g. ~/.local/state/<app>), its test commands, its localhost port, and its production deployment, cluster, or DB.
@@ -262,11 +273,12 @@ Durability & Volatility:
 `
 }
 
-export const USEFULNESS_SYSTEM_PROMPT = `You evaluate which injected memories were actually used or helpful.
+export const USEFULNESS_SYSTEM_PROMPT = `You evaluate which injected memories genuinely helped achieve a correct outcome in this session.
 
 Rules:
 - Only return IDs from the provided list.
-- Only include a memory if it clearly influenced the solution.
+- Include a memory ONLY when it materially helped achieve a beneficial result (saved debugging time, prevented a real mistake, or supplied a needed fact/command).
+- Do NOT credit a memory merely because the assistant followed or mentioned it, because it caused an unnecessary override, or when the user corrected or rejected its advice.
 - If unsure, omit it.
 - Output ONLY via the tool call "${EMIT_USEFULNESS_TOOL_NAME}" exactly once.
 `
@@ -290,7 +302,7 @@ export const EMIT_RECORDS_TOOL: CoreToolDefinition = {
       helpfulMemoryIds: {
         type: 'array',
         items: { type: 'string' },
-        description: 'UUIDs from the Prior knowledge section that clearly helped or influenced the solution in this session. Pass [] explicitly when evaluated and none helped.'
+        description: 'UUIDs from the Prior knowledge section (excluding entries marked already rated) that materially helped achieve a correct outcome in this session. Do NOT credit mere compliance, unnecessary overrides, or user-corrected obedience. Pass [] explicitly when evaluated and none genuinely helped.'
       }
     }
   }
@@ -462,10 +474,14 @@ export async function extractRecordsCore(
     }
 
     const injected = context.injectedMemories ?? []
-    const allowedInjectedIds = new Set(injected.map(entry => entry.id))
+    const allowedInjectedIds = new Set(
+      context.rateableMemoryIds !== undefined
+        ? context.rateableMemoryIds.filter(id => injected.some(entry => entry.id === id))
+        : injected.map(entry => entry.id)
+    )
     const rawHelpful = (toolInput as Record<string, unknown>).helpfulMemoryIds
     const validation =
-      context.rateUsefulness !== false && injected.length > 0 && !extractionError
+      context.rateUsefulness !== false && allowedInjectedIds.size > 0 && !extractionError
         ? validateHelpfulIdsInput(rawHelpful, allowedInjectedIds)
         : null
     const hasMergedUsefulness = Boolean(validation?.valid)
@@ -629,7 +645,10 @@ function buildUserPromptFromText(
     : ''
   const priorKnowledgeSection = buildPriorKnowledgeSection(
     context.injectedMemories,
-    context.rateUsefulness !== false
+    {
+      rateUsefulness: context.rateUsefulness !== false,
+      rateableMemoryIds: context.rateableMemoryIds
+    }
   )
   const memoryWriteHintSection = buildMemoryWriteHintSection(context.memoryWriteHints)
   const staticDocsSection = context.staticDocsDigest?.trim()
@@ -734,7 +753,7 @@ function buildUsefulnessPromptFromText(
 ): string {
   const memoriesText = injectedMemories.map(formatInjectedMemory).join('\n')
 
-  return `Question: Which of these injected memories were actually used or helpful in solving the user's task?
+  return `Question: Which of these injected memories materially helped achieve a correct outcome in the user's task? (Do NOT credit mere compliance, mention, unnecessary overrides, or advice the user corrected/rejected.)
 
 Injected memories:
 ${memoriesText || '(none)'}
@@ -752,35 +771,51 @@ function formatInjectedMemory(entry: InjectedMemoryEntry): string {
 
 export function buildPriorKnowledgeSection(
   injectedMemories?: InjectedMemoryEntry[],
-  includeUsefulnessRating = true
+  options: boolean | { rateUsefulness?: boolean; rateableMemoryIds?: readonly string[] } = true
 ): string {
   if (!injectedMemories || injectedMemories.length === 0) {
     return ''
   }
 
+  const rateUsefulness = typeof options === 'boolean' ? options : options.rateUsefulness !== false
+  const rateableIdSet = typeof options === 'object' && options.rateableMemoryIds !== undefined
+    ? new Set(options.rateableMemoryIds)
+    : null
+  const hasAnyRateable = rateUsefulness && (
+    rateableIdSet === null
+      ? injectedMemories.length > 0
+      : injectedMemories.some(entry => rateableIdSet.has(entry.id))
+  )
+
   const memoriesText = injectedMemories
-    .map(entry => `- [${entry.id}] ${cleanInline(entry.snippet)}`)
+    .map(entry => {
+      const tag = rateableIdSet !== null && !rateableIdSet.has(entry.id)
+        ? ' (already rated - dedup/change-detection only)'
+        : ''
+      return `- [${entry.id}]${tag} ${cleanInline(entry.snippet)}`
+    })
     .join('\n')
 
-  const usefulnessSection = includeUsefulnessRating
+  const usefulnessSection = hasAnyRateable
     ? `\nIMPORTANT - Usefulness rating:
-In the same "${EMIT_RECORDS_TOOL_NAME}" tool call, also populate "helpfulMemoryIds" with the exact full UUID(s) from the Prior knowledge list above that clearly influenced or helped the solution in this session. Explicitly pass "helpfulMemoryIds": [] if you evaluated them and none clearly helped (do not omit the field).`
+In the same "${EMIT_RECORDS_TOOL_NAME}" tool call, also populate "helpfulMemoryIds" with the exact full UUID(s) from the Prior knowledge list above${rateableIdSet !== null ? ' (excluding entries marked already rated)' : ''} that materially helped achieve a correct outcome in this session (saved debugging time, prevented a mistake, or supplied a needed fact/command). Do NOT credit a memory merely because the assistant followed or mentioned it, made an unnecessary override, or was corrected/rejected by the user. Explicitly pass "helpfulMemoryIds": [] if you evaluated them and none genuinely helped (do not omit the field).`
     : ''
 
   return `
 Prior knowledge (memories injected during this session):
 ${memoriesText}
 
-IMPORTANT - Duplicate prevention:
+IMPORTANT - Duplicate & amplification prevention:
 Do NOT extract records that duplicate information already captured in prior knowledge above.
+Treat injected prior knowledge, assistant paraphrases of it, and tool calls performed because of it as dependent evidence - NEVER re-extract an inherited rule, exception, or parameter override from prior knowledge into a new discovery, procedure, or warning without independent user/tool evidence in this transcript.
 If a discovery/procedure/warning is essentially the same as an injected memory, skip it entirely.
 Only extract if:
-- The information is NEW (not in prior knowledge)
+- The information is NEW and independently supported in this transcript (not merely complying with or paraphrasing prior knowledge)
 - OR the transcript shows prior knowledge is OUTDATED/INCORRECT (use supersedes field)
 
 IMPORTANT - Change detection:
-If the transcript shows that any of the above prior knowledge is now OUTDATED, INCORRECT, or SUPERSEDED:
-- Extract a new discovery or warning that captures the CURRENT correct information
+If the transcript shows that any of the above prior knowledge is now OUTDATED, INCORRECT, or SUPERSEDED (including when the user corrects or rejects an injected memory):
+- Extract a new discovery or warning that captures the CURRENT correct information (or omit if the old rule should simply stop applying)
 - Set the "supersedes" field to the full UUID of the outdated memory (shown in brackets above)
 - Keep sourceExcerpt as a verbatim transcript quote - do NOT put the supersedes ID there
 - Example: if prior knowledge [b5049b3a-...] says "uses individual updateRecord calls" but transcript shows batch updates,

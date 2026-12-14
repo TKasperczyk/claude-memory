@@ -10,6 +10,7 @@ import {
   type MemoryStore,
   type TokenUsageRecorder
 } from '../../ports.js'
+import { getRecordEvidenceTimestamp } from '../../records.js'
 import { offsetSimilarityThreshold } from '../../settings-schema.js'
 import { buildCandidateRecord, buildRecordSnippet } from '../../shared.js'
 import type { DiscoveryRecord, MaintenanceCandidateGroup, MaintenanceSettings, MemoryRecord } from '../../types.js'
@@ -397,7 +398,8 @@ export function buildCurrentnessInput(records: DiscoveryRecord[]): Record<string
   return {
     records: records.map(record => ({
       id: record.id,
-      timestamp: record.timestamp ?? 0,
+      timestamp: getRecordEvidenceTimestamp(record) ?? record.timestamp ?? 0,
+      updatedAt: record.timestamp ?? 0,
       snippet: buildRecordSnippet(record),
       record: buildGeneralizationInput(record)
     }))

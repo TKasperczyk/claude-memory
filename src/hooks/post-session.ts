@@ -96,8 +96,10 @@ export async function handlePostSession(
   options: {
     flush?: FlushMode
     recordAugmenter?: (record: MemoryRecord, transcript: Transcript) => MemoryRecord
-    /** Memories injected during this session - used for change detection */
+    /** Memories injected during this session - used for dedup/anti-amplification & change detection */
     injectedMemories?: InjectedMemoryEntry[]
+    /** Subset of `injectedMemories` IDs still awaiting usefulness rating (defaults to all injectedMemories). */
+    rateableMemoryIds?: string[]
     /** Event count from a prior extraction of this session -- enables incremental mode */
     previousExtractionEventCount?: number
     /** How many user turns to overlap for context (default: from settings) */
@@ -250,6 +252,8 @@ export async function handlePostSession(
     project: projectRoot,
     transcriptPath: input.transcript_path,
     injectedMemories: options.injectedMemories,
+    rateableMemoryIds: options.rateableMemoryIds,
+    rateUsefulness: (options.rateableMemoryIds ?? options.injectedMemories ?? []).length > 0,
     memoryWriteHints,
     staticDocsDigest: staticDocs.digest || undefined,
     isIncremental,

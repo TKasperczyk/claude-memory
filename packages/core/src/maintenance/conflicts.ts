@@ -8,6 +8,7 @@ import {
   type MemoryStore,
   type TokenUsageRecorder
 } from '../ports.js'
+import { getRecordEvidenceTimestamp } from '../records.js'
 import { buildCandidateRecord, buildRecordSnippet, truncateSnippet } from '../shared.js'
 import type { MaintenanceCandidateGroup, MaintenanceSettings, MemoryRecord } from '../types.js'
 import { markDeprecatedCore } from './operations.js'
@@ -72,12 +73,14 @@ export function buildConflictAdjudicationInput(pair: ConflictPair): Record<strin
   return {
     existing: {
       id: pair.existingRecord.id,
-      timestamp: pair.existingRecord.timestamp,
+      timestamp: getRecordEvidenceTimestamp(pair.existingRecord) ?? pair.existingRecord.timestamp,
+      updatedAt: pair.existingRecord.timestamp,
       record: buildGeneralizationInput(pair.existingRecord)
     },
     candidate: {
       id: pair.newRecord.id,
-      timestamp: pair.newRecord.timestamp,
+      timestamp: getRecordEvidenceTimestamp(pair.newRecord) ?? pair.newRecord.timestamp,
+      updatedAt: pair.newRecord.timestamp,
       record: buildGeneralizationInput(pair.newRecord)
     }
   }

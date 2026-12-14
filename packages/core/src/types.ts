@@ -17,6 +17,10 @@ export interface BaseRecord {
   type: RecordType
   scope?: RecordScope
   timestamp?: number
+  /** Initial persistence timestamp (ms). Never advances on edits, reconciliation, or synthesis. */
+  createdAt?: number
+  /** Latest independent grounded observation/reconfirmation timestamp (ms). Preserved on manual edits and consolidation synthesis. */
+  observedAt?: number
   sourceSessionId?: string
   /** Compaction epoch in `sourceSessionId` when this record was extracted/updated. */
   sourceCompactionEpoch?: number
@@ -206,6 +210,8 @@ export interface InjectedMemoryEntry {
   similarity?: number
   keywordMatch?: boolean
   score?: number
+  /** Sticky per-session exclusion set when this injected snippet triggered a provider refusal. */
+  refusalExcluded?: boolean
 }
 
 export type InjectionStatus = 'injected' | 'no_matches' | 'empty_prompt' | 'trivial_prompt' | 'timeout' | 'error'

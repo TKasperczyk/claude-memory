@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'bun:test'
 import {
   DEFAULT_SERVER_EMBEDDING_DIM,
+  LEGACY_CONTEXT_PREAMBLES,
   MAX_ERROR_TOOL_RESULT_CHARS,
   MAX_TOOL_INPUT_CHARS,
   MAX_TOOL_RESULT_CHARS,
@@ -19,6 +20,7 @@ import { analyzeAnthropicRequest } from '../src/anthropic-parser.js'
 import { NamespaceDbPool } from '../src/db.js'
 import { analyzeGeminiRequest } from '../src/gemini-parser.js'
 import { SERVER_CONTEXT_PREAMBLE } from '../src/retrieval-service.js'
+import { stripInjectedAndMachineText } from '../src/text-sanitize.js'
 import {
   DEFAULT_EXTRACTION_CHUNK_MAX_CHARS,
   MAX_INCREMENTAL_OVERLAP_CHARS
@@ -33,6 +35,7 @@ import {
   SqliteSessionObserverStore,
   createNamespaceAdapters
 } from '../src/store-adapter.js'
+import { createSqliteSessionInjectionRepo } from '../src/sqlite-sessions.js'
 import { SessionInjectionStore } from '../src/turn-injector.js'
 import { VectorIndexCache } from '../src/vector-index.js'
 import { extractCompactObserveSnapshot } from '../src/wire-utils.js'
@@ -3805,6 +3808,247 @@ describe('session-observer.ts — async observer, triggers, reconciliation & rat
       expect(rec1?.sourceCompactionEpoch).toBe(1)
       expect(rec2?.sourceSessionId).toBe('sess-epoch-stamp')
       expect(rec2?.sourceCompactionEpoch).toBe(2)
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('keeps already-rated injected memories visible for dedup on later chunks without re-rating, and strips legacy preambles', async () => {
+    for (const legacy of LEGACY_CONTEXT_PREAMBLES) {
+      expect(stripInjectedAndMachineText(`${legacy}\nActual user prompt`)).toBe('Actual user prompt')
+    }
+    expect(stripInjectedAndMachineText(`${SERVER_CONTEXT_PREAMBLE}\nActual user prompt`)).toBe('Actual user prompt')
+
+    const root = makeTempDir()
+    let now = 10_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    const ns = 'obs_dedup_already_rated'
+    const adapters = createNamespaceAdapters({ namespace: ns, dbPool: pool, vectorCache, clock })
+    await adapters.store.insert({
+      id: 'mem-rated-1',
+      type: 'warning',
+      scope: 'environment',
+      avoid: 'Overriding speed tier without explicit user request',
+      reason: 'Old lab policy',
+      useInstead: 'Inherit effective defaults',
+      severity: 'caution',
+      timestamp: now - 86_400_000,
+      createdAt: now - 86_400_000,
+      observedAt: now - 86_400_000
+    })
+
+    const extractionPrompts: string[] = []
+    const toolNames: string[] = []
+    const llm: LlmTransport = {
+      async complete(request) {
+        const userText = request.messages.map(m => (typeof m.content === 'string' ? m.content : '')).join('\n')
+        const toolName = request.tools?.[0]?.name ?? 'unknown'
+        toolNames.push(toolName)
+        if (toolName === 'emit_records') {
+          extractionPrompts.push(userText)
+          return {
+            toolUse: { name: 'emit_records', input: { records: [], helpfulMemoryIds: [] } },
+            usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'tool_use'
+          }
+        }
+        return {
+          toolUse: { name: toolName, input: {} },
+          usage: { inputTokens: 10, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      defaultOpenRouterApiKey: 'sk-or-dedup-test',
+      llm,
+      clock
+    })
+
+    try {
+      const observerStore = new SqliteSessionObserverStore({ namespace: ns, dbPool: pool, clock })
+      observerStore.appendEvents({
+        sessionId: 'sess-dedup-rated',
+        provider: 'anthropic',
+        project: 'repo:test-app',
+        cwd: '/mnt/Programming/test-app',
+        events: [
+          { type: 'user', text: `First chunk prompt ${'a'.repeat(500)}`, timestampMs: now },
+          { type: 'assistant', text: `First chunk reply ${'b'.repeat(500)}`, timestampMs: now + 10 }
+        ],
+        nowMs: now
+      })
+      pool.getDb(ns).run(
+        'UPDATE active_sessions SET injected_memories_json = ? WHERE session_id = ? AND provider = ?',
+        JSON.stringify([{ id: 'mem-rated-1', type: 'warning', snippet: 'Legacy speed-tier warning snippet', injectedAt: now }]),
+        'sess-dedup-rated',
+        'anthropic'
+      )
+
+      await observer.flushSession(ns, 'sess-dedup-rated', 'compaction', { provider: 'anthropic' })
+      expect(extractionPrompts).toHaveLength(1)
+      expect(extractionPrompts[0]).toContain('[mem-rated-1]')
+      expect(extractionPrompts[0]).not.toContain('(already rated - dedup/change-detection only)')
+
+      now += 60_000
+      observerStore.appendEvents({
+        sessionId: 'sess-dedup-rated',
+        provider: 'anthropic',
+        project: 'repo:test-app',
+        cwd: '/mnt/Programming/test-app',
+        events: [
+          { type: 'user', text: `Second chunk prompt ${'c'.repeat(500)}`, timestampMs: now },
+          { type: 'assistant', text: `Second chunk reply ${'d'.repeat(500)}`, timestampMs: now + 10 }
+        ],
+        nowMs: now
+      })
+
+      await observer.flushSession(ns, 'sess-dedup-rated', 'compaction', { provider: 'anthropic' })
+      expect(extractionPrompts).toHaveLength(2)
+      expect(extractionPrompts[1]).toContain('[mem-rated-1]')
+      expect(extractionPrompts[1]).toContain('(already rated - dedup/change-detection only)')
+      expect(toolNames).toEqual(['emit_records', 'emit_records'])
+      expect(toolNames).not.toContain('emit_usefulness')
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
+  it('preserves already-rated healthy memories on refusal, keeps reinjected poisoned IDs excluded, and never excludes on retry timeout', async () => {
+    const root = makeTempDir()
+    let now = 11_000_000
+    const clock = { now: () => now }
+    const pool = new NamespaceDbPool({ dataDir: root, clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM, clock })
+    const ns = 'obs_refusal_sticky'
+
+    let failRetryWithTimeout = false
+    const seenPrompts: string[] = []
+    const llm: LlmTransport = {
+      async complete(request) {
+        const userText = request.messages.map(m => (typeof m.content === 'string' ? m.content : '')).join('\n')
+        seenPrompts.push(userText)
+        if (userText.includes('POISON_SNIPPET_MARKER')) {
+          return {
+            text: '',
+            usage: { inputTokens: 10, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+            stopReason: 'refusal'
+          }
+        }
+        if (failRetryWithTimeout) {
+          throw new Error('Request timed out')
+        }
+        return {
+          toolUse: { name: 'emit_records', input: { records: [], helpfulMemoryIds: [] } },
+          usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+          stopReason: 'tool_use'
+        }
+      }
+    }
+
+    const observer = new SessionObserver({
+      dbPool: pool,
+      vectorCache,
+      baseEmbedder: makeEmbedder(),
+      defaultOpenRouterApiKey: 'sk-or-refusal-sticky',
+      llm,
+      clock
+    })
+
+    try {
+      const observerStore = new SqliteSessionObserverStore({ namespace: ns, dbPool: pool, clock })
+      // Chunk 1: healthy memory gets rated cleanly
+      observerStore.appendEvents({
+        sessionId: 'sess-sticky',
+        provider: 'anthropic',
+        project: 'repo:test-app',
+        cwd: '/mnt/Programming/test-app',
+        events: [
+          { type: 'user', text: `Chunk 1 healthy ${'a'.repeat(500)}`, timestampMs: now },
+          { type: 'assistant', text: `Reply 1 ${'b'.repeat(500)}`, timestampMs: now + 10 }
+        ],
+        nowMs: now
+      })
+      pool.getDb(ns).run(
+        'UPDATE active_sessions SET injected_memories_json = ? WHERE session_id = ? AND provider = ?',
+        JSON.stringify([{ id: 'mem-healthy', type: 'discovery', snippet: 'HEALTHY_DEDUP_SNIPPET', injectedAt: now }]),
+        'sess-sticky',
+        'anthropic'
+      )
+      await observer.flushSession(ns, 'sess-sticky', 'compaction', { provider: 'anthropic' })
+      expect(seenPrompts).toHaveLength(1)
+      expect(seenPrompts[0]).toContain('HEALTHY_DEDUP_SNIPPET')
+
+      // Chunk 2: new poisoned snippet triggers refusal, retry times out -> NOTHING should be excluded yet
+      now += 10_000
+      failRetryWithTimeout = true
+      observerStore.appendEvents({
+        sessionId: 'sess-sticky',
+        provider: 'anthropic',
+        events: [
+          { type: 'user', text: `Chunk 2 timeout retry ${'c'.repeat(500)}`, timestampMs: now },
+          { type: 'assistant', text: `Reply 2 ${'d'.repeat(500)}`, timestampMs: now + 10 }
+        ],
+        nowMs: now
+      })
+      pool.getDb(ns).run(
+        'UPDATE active_sessions SET injected_memories_json = ? WHERE session_id = ? AND provider = ?',
+        JSON.stringify([
+          { id: 'mem-healthy', type: 'discovery', snippet: 'HEALTHY_DEDUP_SNIPPET', injectedAt: now - 10_000 },
+          { id: 'mem-poison', type: 'warning', snippet: 'POISON_SNIPPET_MARKER', injectedAt: now }
+        ]),
+        'sess-sticky',
+        'anthropic'
+      )
+      await observer.flushSession(ns, 'sess-sticky', 'compaction', { provider: 'anthropic' })
+      const afterTimeout = observerStore.loadSession('sess-sticky', 'anthropic')
+      expect(afterTimeout?.injectedMemories.some(m => m.refusalExcluded)).toBe(false)
+
+      // Retry succeeds now -> only mem-poison is marked refusalExcluded; mem-healthy stays active!
+      now += 10_000
+      failRetryWithTimeout = false
+      await observer.flushSession(ns, 'sess-sticky', 'compaction', { provider: 'anthropic' })
+      const afterClean = observerStore.loadSession('sess-sticky', 'anthropic')
+      expect(afterClean?.injectedMemories.find(m => m.id === 'mem-healthy')?.refusalExcluded).toBeUndefined()
+      expect(afterClean?.injectedMemories.find(m => m.id === 'mem-poison')?.refusalExcluded).toBe(true)
+
+      // Chunk 3: even if mem-poison is reinjected via commitInjectionTx, it stays excluded while mem-healthy remains in dedup prompt!
+      now += 10_000
+      const injRepo = createSqliteSessionInjectionRepo()
+      injRepo.commitInjectionTx(pool.getDb(ns), {
+        sessionId: 'sess-sticky',
+        provider: 'anthropic',
+        epoch: 1,
+        anchorKey: 'a3',
+        anchorKind: 'prompt',
+        occurrenceIdx: 0,
+        injectedText: '<prior-knowledge/>',
+        memoryIds: ['mem-poison'],
+        injectedMemories: [{ id: 'mem-poison', type: 'warning', snippet: 'POISON_SNIPPET_MARKER', injectedAt: now }],
+        nowMs: now
+      })
+      observerStore.appendEvents({
+        sessionId: 'sess-sticky',
+        provider: 'anthropic',
+        events: [
+          { type: 'user', text: `Chunk 3 after reinject ${'e'.repeat(500)}`, timestampMs: now },
+          { type: 'assistant', text: `Reply 3 ${'f'.repeat(500)}`, timestampMs: now + 10 }
+        ],
+        nowMs: now
+      })
+      const promptsBeforeChunk3 = seenPrompts.length
+      await observer.flushSession(ns, 'sess-sticky', 'compaction', { provider: 'anthropic' })
+      expect(seenPrompts).toHaveLength(promptsBeforeChunk3 + 1)
+      expect(seenPrompts[promptsBeforeChunk3]).toContain('HEALTHY_DEDUP_SNIPPET')
+      expect(seenPrompts[promptsBeforeChunk3]).not.toContain('POISON_SNIPPET_MARKER')
     } finally {
       await observer.stop()
       pool.closeAll()

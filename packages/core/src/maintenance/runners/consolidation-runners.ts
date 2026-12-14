@@ -10,6 +10,7 @@ import {
 } from '../../ports.js'
 import { isSameScopeAndProject } from '../../ingest.js'
 import { asStringArray } from '../../parsing.js'
+import { getRecordCreatedTimestamp, getRecordEvidenceTimestamp } from '../../records.js'
 import { isAbsolutePath } from '../../record-updates.js'
 import { buildCandidateRecord, buildRecordSnippet, truncateSnippet } from '../../shared.js'
 import type { MaintenanceAction, MaintenanceCandidateGroup, MaintenanceSettings, MemoryRecord } from '../../types.js'
@@ -45,6 +46,8 @@ const PROTECTED_SYNTHESIS_FIELDS = new Set([
   'usageCount',
   'lastUsed',
   'timestamp',
+  'createdAt',
+  'observedAt',
   'sourceSessionId',
   'sourceExcerpt',
   'project',
@@ -671,10 +674,18 @@ async function runConsolidationInternal(
             if (mergeRecords.length < 2) continue
 
             // Apply requested keeper synthesis BEFORE deprecating merged sources so unique
-            // details are never lost if synthesis fails.
+            // details are never lost if synthesis fails. Preserve provenance timestamps so
+            // rephrasing/combining existing records never rejuvenates their observation age.
             let synthesized = false
             if (preparedSynth) {
-              synthesized = await applySynthesized(group.keptId, preparedSynth)
+              const preservedCreatedAt = getRecordCreatedTimestamp(keeperRecord)
+              const preservedObservedAt = getRecordEvidenceTimestamp(keeperRecord)
+              const synthUpdate: Partial<MemoryRecord> = {
+                ...preparedSynth,
+                ...(preservedCreatedAt !== undefined ? { createdAt: preservedCreatedAt } : {}),
+                ...(preservedObservedAt !== undefined ? { observedAt: preservedObservedAt } : {})
+              }
+              synthesized = await applySynthesized(group.keptId, synthUpdate)
               if (!synthesized) {
                 counters.errors += 1
                 keepUncheckedIds.add(group.keptId)

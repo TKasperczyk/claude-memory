@@ -7,7 +7,14 @@ import {
   type MemoryStore
 } from './ports.js'
 import { sanitizeRecordUpdates, type SanitizeRecordUpdatesOptions } from './record-updates.js'
-import { isValidRecord, mergeRecords, normalizeRecord, resolveProject } from './records.js'
+import {
+  getRecordCreatedTimestamp,
+  getRecordEvidenceTimestamp,
+  isValidRecord,
+  mergeRecords,
+  normalizeRecord,
+  resolveProject
+} from './records.js'
 import type { MemoryRecord, RecordType } from './types.js'
 
 export type MemoryRecordResolution =
@@ -287,7 +294,18 @@ export async function applyMemoryUpdateCore(
 
   try {
     if (Object.keys(updates).length > 0) {
-      const ok = await deps.store.update(canonicalId, updates)
+      // Manual edits advance revision time (`timestamp`) even on metadata-only changes
+      // (such as severity or confidence) while preserving original creation and observation age
+      // via the shared provenance helpers so curating an old memory never shifts its displayed age.
+      const preservedCreatedAt = getRecordCreatedTimestamp(existing)
+      const preservedObservedAt = getRecordEvidenceTimestamp(existing)
+      const storeUpdates: Partial<MemoryRecord> = {
+        ...updates,
+        timestamp: clock.now(),
+        ...(preservedCreatedAt !== undefined ? { createdAt: preservedCreatedAt } : {}),
+        ...(preservedObservedAt !== undefined ? { observedAt: preservedObservedAt } : {})
+      }
+      const ok = await deps.store.update(canonicalId, storeUpdates)
       if (!ok) {
         return {
           ok: false,

@@ -58,6 +58,7 @@ Rules:
 - Respect scope boundaries: a repo-specific exception should not supersede a cross-project environment or global fact that remains valid elsewhere.
 - When INCOMING states the same fact as a neighbor from a different scope, choose NOOP (or UPDATE for genuinely new detail); the system decides whether the neighbor's scope should widen.
 - Prefer UPDATE when enriching an existing record (keep neighbor's identity and usage history).
+- Do NOT use UPDATE to broaden a conditional/task-specific rule into an unconditional standing override, or to bake an incidental parameter (model, speed/service tier, effort) from one invocation into an existing workflow as a permanent default.
 - Output ONLY via the tool "${TOOL_NAME}" exactly once.`
 
 export type WriteReconciliationAction = 'ADD' | 'NOOP' | 'UPDATE' | 'SUPERSEDE'

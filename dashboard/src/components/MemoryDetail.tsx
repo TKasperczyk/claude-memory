@@ -443,7 +443,13 @@ export default function MemoryDetail({
                     {displayRecord.scope ?? 'project'}
                   </span>
                 </Field>
-                <Field label="Created">{formatDateTime(displayRecord.timestamp)}</Field>
+                <Field label="Created">{formatDateTime(displayRecord.createdAt ?? displayRecord.timestamp)}</Field>
+                {displayRecord.observedAt ? (
+                  <Field label="Observed">{formatDateTime(displayRecord.observedAt)}</Field>
+                ) : null}
+                {displayRecord.createdAt && displayRecord.timestamp && displayRecord.timestamp !== displayRecord.createdAt ? (
+                  <Field label="Updated">{formatDateTime(displayRecord.timestamp)}</Field>
+                ) : null}
                 <Field label="Last used">
                   {formatRelativeTimeLong(displayRecord.lastUsed ?? displayRecord.timestamp)}
                 </Field>

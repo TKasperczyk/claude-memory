@@ -50,8 +50,11 @@ export function dedupeInjectedMemories(memories: InjectedMemoryEntry[]): Injecte
   for (const entry of memories) {
     if (!entry.id) continue
     const existing = byId.get(entry.id)
+    const refusalExcluded = Boolean(existing?.refusalExcluded || entry.refusalExcluded)
     if (!existing || entry.injectedAt >= existing.injectedAt) {
-      byId.set(entry.id, entry)
+      byId.set(entry.id, refusalExcluded ? { ...entry, refusalExcluded: true } : entry)
+    } else if (refusalExcluded && !existing.refusalExcluded) {
+      byId.set(entry.id, { ...existing, refusalExcluded: true })
     }
   }
 
@@ -150,6 +153,7 @@ export function coerceMemoryEntries(value: unknown): InjectedMemoryEntry[] {
     if (similarity !== null) entry.similarity = similarity
     if (keywordMatch !== null) entry.keywordMatch = keywordMatch
     if (score !== null) entry.score = score
+    if (record.refusalExcluded === true) entry.refusalExcluded = true
 
     entries.push(entry)
   }

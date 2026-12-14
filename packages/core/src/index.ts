@@ -407,6 +407,8 @@ export {
 export {
   buildEmbeddingInput,
   coerceCompactionEpoch,
+  getRecordCreatedTimestamp,
+  getRecordEvidenceTimestamp,
   isValidRecord,
   mergeRecords,
   needsEmbeddingRefresh,
@@ -459,6 +461,7 @@ export {
 
 export {
   CONTEXT_PREAMBLE,
+  LEGACY_CONTEXT_PREAMBLES,
   SERVER_CONTEXT_PREAMBLE,
   buildContext,
   buildContextPreamble,

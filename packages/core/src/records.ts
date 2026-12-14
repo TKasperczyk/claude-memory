@@ -49,6 +49,8 @@ export function parseRecordFromRow(row: Record<string, unknown>, nowMs: number =
   const topLevelTtlDays = toOptionalPositiveInt64(row.ttl_days as number | string | bigint | null | undefined)
   const volatility = topLevelVolatility ?? coerceOptionalVolatility(parsed.volatility)
   const ttlDays = topLevelTtlDays ?? toOptionalPositiveInt64(parsed.ttlDays)
+  const createdAt = toOptionalInt64(parsed.createdAt)
+  const observedAt = toOptionalInt64(parsed.observedAt)
 
   const record = {
     ...parsed,
@@ -59,6 +61,8 @@ export function parseRecordFromRow(row: Record<string, unknown>, nowMs: number =
     ...(volatility ? { volatility } : {}),
     ...(ttlDays !== undefined ? { ttlDays } : {}),
     timestamp: toInt64((row.timestamp as number | string | undefined) ?? parsed.timestamp, 0),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(observedAt !== undefined ? { observedAt } : {}),
     successCount: toInt64((row.success_count as number | string | undefined) ?? parsed.successCount, 0),
     failureCount: toInt64((row.failure_count as number | string | undefined) ?? parsed.failureCount, 0),
     retrievalCount: toInt64((row.retrieval_count as number | string | undefined) ?? parsed.retrievalCount, 0),
@@ -280,10 +284,41 @@ export function resolveProject(record: MemoryRecord): string | undefined {
   return undefined
 }
 
+export function getRecordCreatedTimestamp(record: MemoryRecord): number | undefined {
+  if (typeof record.createdAt === 'number' && Number.isFinite(record.createdAt) && record.createdAt > 0) {
+    return record.createdAt
+  }
+  if (record.type === 'warning' && typeof record.synthesizedAt === 'number' && Number.isFinite(record.synthesizedAt) && record.synthesizedAt > 0) {
+    return record.synthesizedAt
+  }
+  if (typeof record.timestamp === 'number' && Number.isFinite(record.timestamp) && record.timestamp > 0) {
+    return record.timestamp
+  }
+  return undefined
+}
+
+export function getRecordEvidenceTimestamp(record: MemoryRecord): number | undefined {
+  if (typeof record.observedAt === 'number' && Number.isFinite(record.observedAt) && record.observedAt > 0) {
+    return record.observedAt
+  }
+  if (record.type === 'warning' && typeof record.synthesizedAt === 'number' && Number.isFinite(record.synthesizedAt) && record.synthesizedAt > 0) {
+    return record.synthesizedAt
+  }
+  if (typeof record.timestamp === 'number' && Number.isFinite(record.timestamp) && record.timestamp > 0) {
+    return record.timestamp
+  }
+  if (typeof record.lastUsed === 'number' && Number.isFinite(record.lastUsed) && record.lastUsed > 0) {
+    return record.lastUsed
+  }
+  return undefined
+}
+
 export function normalizeRecord(record: MemoryRecord, nowMs: number = Date.now()): MemoryRecord {
   const project = record.project ?? resolveProject(record)
   const scope = normalizeScope(record.scope)
   const timestamp = toInt64(record.timestamp, nowMs)
+  const createdAt = toOptionalInt64(record.createdAt)
+  const observedAt = toOptionalInt64(record.observedAt)
   const successCount = toInt64(record.successCount, 0)
   const failureCount = toInt64(record.failureCount, 0)
   const retrievalCount = toInt64(record.retrievalCount, 0)
@@ -310,6 +345,8 @@ export function normalizeRecord(record: MemoryRecord, nowMs: number = Date.now()
     project,
     scope,
     timestamp,
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(observedAt !== undefined ? { observedAt } : {}),
     successCount,
     failureCount,
     retrievalCount,

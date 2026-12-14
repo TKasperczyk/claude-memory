@@ -8,7 +8,13 @@ import {
   type TokenUsageRecorder
 } from './ports.js'
 import { normalizeScope } from './parsing.js'
-import { buildEmbeddingInput, coerceCompactionEpoch, resolveProject } from './records.js'
+import {
+  buildEmbeddingInput,
+  coerceCompactionEpoch,
+  getRecordCreatedTimestamp,
+  getRecordEvidenceTimestamp,
+  resolveProject
+} from './records.js'
 import { offsetSimilarityThreshold } from './settings-schema.js'
 import { addTokenUsage, emptyTokenUsage } from './token-usage.js'
 import type { ExtractionRecordOutcome, MemoryRecord, TokenUsage } from './types.js'
@@ -154,6 +160,30 @@ export function shouldWidenTargetToSharedScope(
   return incomingScope
 }
 
+function supportsRetainedRecord(existing: MemoryRecord, incoming: MemoryRecord, hasLlmMergedUpdates = false): boolean {
+  if (hasLlmMergedUpdates) return true
+  if (existing.type === 'command' && incoming.type === 'command') {
+    return incoming.outcome === existing.outcome
+  }
+  return true
+}
+
+function withIngestProvenance(
+  existing: MemoryRecord,
+  updates: Partial<MemoryRecord>,
+  nowMs: number,
+  options: { advancesEvidence: boolean; touchLastUsed?: boolean }
+): Partial<MemoryRecord> {
+  const preservedCreatedAt = getRecordCreatedTimestamp(existing)
+  const preservedObservedAt = options.advancesEvidence ? nowMs : getRecordEvidenceTimestamp(existing)
+  return {
+    ...updates,
+    ...(preservedCreatedAt !== undefined ? { createdAt: preservedCreatedAt } : {}),
+    ...(preservedObservedAt !== undefined ? { observedAt: preservedObservedAt } : {}),
+    ...(options.touchLastUsed ? { lastUsed: nowMs } : {})
+  } as Partial<MemoryRecord>
+}
+
 export function buildRecordOutcome(
   record: MemoryRecord,
   outcome: ExtractionRecordOutcome,
@@ -188,8 +218,12 @@ export function deriveUsageDelta(record: MemoryRecord): { successDelta: number; 
 
 export function applyUsageCounters(record: MemoryRecord, nowMs: number = Date.now()): MemoryRecord {
   const { successDelta, failureDelta } = deriveUsageDelta(record)
+  const createdAt = record.createdAt ?? record.timestamp ?? nowMs
+  const observedAt = record.observedAt ?? record.timestamp ?? nowMs
   return {
     ...record,
+    createdAt,
+    observedAt,
     successCount: (record.successCount ?? 0) + successDelta,
     failureCount: (record.failureCount ?? 0) + failureDelta,
     lastUsed: nowMs
@@ -503,10 +537,15 @@ export async function ingestExtractedRecords(
                 continue
               }
               if (hasContentUpdates) {
-                const stored = await updateFn(target.id, {
-                  ...substantiveUpdates,
-                  lastUsed: clock.now()
-                } as Partial<MemoryRecord>)
+                const nowMs = clock.now()
+                const hasMergedContent = Boolean(decision.mergedUpdates && Object.keys(decision.mergedUpdates).length > 0)
+                const stored = await updateFn(
+                  target.id,
+                  withIngestProvenance(target, substantiveUpdates, nowMs, {
+                    advancesEvidence: supportsRetainedRecord(target, record, hasMergedContent),
+                    touchLastUsed: true
+                  })
+                )
                 if (!stored) {
                   failed += 1
                   recordOutcomes.push({ id: record.id, outcome: 'failed', storeError: 'record disappeared during update' })
@@ -562,7 +601,13 @@ export async function ingestExtractedRecords(
             const existing = sameTypeMatch.record
             const updates = buildUpdates(existing, record, clock.now())
             if (Object.keys(updates).length > 0) {
-              const stored = await updateFn(existing.id, updates)
+              const nowMs = clock.now()
+              const stored = await updateFn(
+                existing.id,
+                withIngestProvenance(existing, updates, nowMs, {
+                  advancesEvidence: supportsRetainedRecord(existing, record)
+                })
+              )
               if (!stored) {
                 failed += 1
                 recordOutcomes.push({ id: record.id, outcome: 'failed', storeError: 'record disappeared during update' })
@@ -591,7 +636,13 @@ export async function ingestExtractedRecords(
           const existing = sameTypeMatch.record
           const updates = buildUpdates(existing, record, clock.now())
           if (Object.keys(updates).length > 0) {
-            const stored = await updateFn(existing.id, updates)
+            const nowMs = clock.now()
+            const stored = await updateFn(
+              existing.id,
+              withIngestProvenance(existing, updates, nowMs, {
+                advancesEvidence: supportsRetainedRecord(existing, record)
+              })
+            )
             if (!stored) {
               failed += 1
               recordOutcomes.push({
