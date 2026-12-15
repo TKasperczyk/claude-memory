@@ -324,4 +324,321 @@ describe('failure lookup core', () => {
       normalizeFailureText('Failed in /tmp/varde-agy-probe-10rrfktb at 0x1a2b (id 550e8400-e29b-41d4-a716-446655440000)')
     ).toBe('failed in /tmp/varde-agy-probe-# at # (id #)')
   })
+
+  const makeSingleHitStore = (record: ErrorRecord): MemoryStore => ({
+    bm25Search: async () => [{ record, score: 3.0, similarity: 0, keywordMatch: true, bm25Score: 3.0 }]
+  }) as unknown as MemoryStore
+
+  it('preserves mixed HTTP, IPv4, and IPv6 literals in textual order without stripping leading IP:port prefixes', async () => {
+    expect(normalizeFailureText('10.0.0.1:8080 returned HTTP Error 403: Forbidden')).toBe(
+      '10.0.0.1:8080 returned http error 403: forbidden'
+    )
+    expect(normalizeFailureText('127.0.0.1:5432: connection refused')).toBe(
+      '127.0.0.1:5432: connection refused'
+    )
+    expect(normalizeFailureText('connect ECONNREFUSED [::1]:8080 after retry')).toBe(
+      'connect econnrefused [::1]:8080 after retry'
+    )
+
+    // Case-insensitive HTTP Status / HTTP/1.1 detection yields non-null failure signature
+    const sig503 = extractFailureSignature({
+      tool_name: 'Bash',
+      tool_input: { command: 'curl https://svc.example.test/health' },
+      error: 'HTTP Status 503: Service Unavailable'
+    })
+    expect(sig503?.errorCodes.has('http status 503')).toBe(true)
+
+    const sigHttp11 = extractFailureSignature({
+      tool_name: 'Bash',
+      tool_input: { command: 'curl -i https://svc.example.test' },
+      error: 'HTTP/1.1 503 Service Unavailable'
+    })
+    expect(sigHttp11?.errorCodes.has('http/1.1 503')).toBe(true)
+
+    // Boundary check: 127.0.0.1:80 must NOT match 127.0.0.1:8080
+    const port80Rec: ErrorRecord = {
+      id: 'err-port-80',
+      type: 'error',
+      errorText: 'connect ECONNREFUSED 127.0.0.1:80',
+      resolution: 'Start nginx on port 80',
+      scope: 'environment',
+      project: '',
+      context: {}
+    }
+    const port8080Res = await lookupFailureMemoriesCore(
+      {
+        payload: {
+          tool_name: 'Bash',
+          tool_input: { command: 'curl http://127.0.0.1:8080' },
+          error: 'connect ECONNREFUSED 127.0.0.1:8080'
+        },
+        project: 'repo:app'
+      },
+      makeSingleHitStore(port80Rec)
+    )
+    expect(port8080Res.records).toEqual([])
+  })
+
+  it('skips generic traceback headers and trailing stdout while preserving concrete Java/.NET exception lines', async () => {
+    const bareTbRec: ErrorRecord = {
+      id: 'err-bare-tb',
+      type: 'error',
+      errorText: 'Traceback (most recent call last):\n  File "app.py", line 10, in main\n    raise RuntimeError()',
+      resolution: 'Check config',
+      scope: 'global',
+      project: '',
+      context: {}
+    }
+    expect(extractRecordFailureNeedle(bareTbRec)).toBe('')
+
+    // Frame-first record with no concrete exception returns empty needle
+    const frameFirstRec: ErrorRecord = {
+      id: 'err-frame-first',
+      type: 'error',
+      errorText: '  File "app.py", line 10, in main\n    x = 1',
+      resolution: 'Check app.py',
+      scope: 'global',
+      project: '',
+      context: {}
+    }
+    expect(extractRecordFailureNeedle(frameFirstRec)).toBe('')
+
+    // Traceback followed by unrelated trailing stdout selects the concrete exception line, not stdout
+    const trailingStdoutRec: ErrorRecord = {
+      id: 'err-key-tb',
+      type: 'error',
+      errorText: "Traceback (most recent call last):\n  File \"app.py\", line 10, in main\n    return cfg['api_key']\nKeyError: 'missing_api_key_value'\nCleaning up temporary directory...",
+      resolution: 'Populate api_key in env',
+      scope: 'global',
+      project: '',
+      context: {}
+    }
+    expect(extractRecordFailureNeedle(trailingStdoutRec)).toBe("keyerror: 'missing_api_key_value'")
+
+    const valueErrRes = await lookupFailureMemoriesCore(
+      {
+        payload: {
+          tool_name: 'Bash',
+          tool_input: { command: 'python3 run.py' },
+          error: 'Traceback (most recent call last):\n  File "other.py", line 5, in run\n    int("abc")\nValueError: invalid literal'
+        },
+        project: 'repo:other'
+      },
+      makeSingleHitStore(trailingStdoutRec)
+    )
+    expect(valueErrRes.records).toEqual([])
+
+    // Concrete Java and .NET exception lines on line 1 are preserved, not discarded
+    const javaRec: ErrorRecord = {
+      id: 'err-java',
+      type: 'error',
+      errorText: 'Exception in thread "main" java.lang.IllegalStateException: Pool is closed\n\tat com.app.Main.run(Main.java:42)',
+      resolution: 'Reuse open pool instance',
+      scope: 'global',
+      project: '',
+      context: {}
+    }
+    expect(extractRecordFailureNeedle(javaRec)).toBe('exception in thread "main" java.lang.illegalstateexception: pool is closed')
+
+    const dotnetRec: ErrorRecord = {
+      id: 'err-dotnet',
+      type: 'error',
+      errorText: 'Unhandled exception. System.ArgumentException: Connection string missing\n   at App.Program.Main()',
+      resolution: 'Set ConnectionStrings__Default',
+      scope: 'global',
+      project: '',
+      context: {}
+    }
+    expect(extractRecordFailureNeedle(dotnetRec)).toBe('unhandled exception. system.argumentexception: connection string missing')
+  })
+
+  it('enforces bounded host corroboration across multiline heredocs and query URLs', async () => {
+    const api403Rec: ErrorRecord = {
+      id: 'err-api-403',
+      type: 'error',
+      errorText: 'urllib.error.HTTPError: HTTP Error 403: Forbidden',
+      resolution: 'Query the API with Node fetch instead of Python urllib',
+      scope: 'global',
+      project: '',
+      context: { file: 'https://api.example.test?q=version', tool: 'python3 urllib' }
+    }
+    const store = makeSingleHitStore(api403Rec)
+
+    // Unrelated host AND suffix-overlapping host (partner-api.example.test) are both rejected
+    for (const host of ['persistent.other.test', 'partner-api.example.test']) {
+      const res = await lookupFailureMemoriesCore(
+        {
+          payload: {
+            tool_name: 'Bash',
+            tool_input: {
+              command: `python3 - <<'EOF'\nimport urllib.request\nurl = 'https://${host}/asset.dmg'\nurllib.request.urlopen(url)\nEOF`
+            },
+            error: 'Traceback (most recent call last):\n  File "<stdin>", line 4, in <module>\nurllib.error.HTTPError: HTTP Error 403: Forbidden'
+          },
+          project: 'repo:jarvis-arc'
+        },
+        store
+      )
+      expect(res.records).toEqual([])
+      expect(res.signature?.errorText).toContain('HTTP Error 403')
+    }
+
+    // Wrong HTTP status on the same host is rejected
+    const wrongStatus = await lookupFailureMemoriesCore(
+      {
+        payload: {
+          tool_name: 'Bash',
+          tool_input: {
+            command: "python3 - <<'EOF'\nurl = 'https://api.example.test/v2/search/foo'\nEOF"
+          },
+          error: 'Traceback (most recent call last):\n  File "<stdin>", line 4, in <module>\nurllib.error.HTTPError: HTTP Error 401: Forbidden'
+        },
+        project: 'repo:jarvis-arc'
+      },
+      store
+    )
+    expect(wrongStatus.records).toEqual([])
+
+    // Exact host on line 4 of heredoc + matching 403 matches
+    const matched = await lookupFailureMemoriesCore(
+      {
+        payload: {
+          tool_name: 'Bash',
+          tool_input: {
+            command: "python3 - <<'EOF'\nimport urllib.request\nurl = 'https://api.example.test/v2/search/foo'\nurllib.request.urlopen(url)\nEOF"
+          },
+          error: 'Traceback (most recent call last):\n  File "<stdin>", line 4, in <module>\nurllib.error.HTTPError: HTTP Error 403: Forbidden'
+        },
+        project: 'repo:jarvis-arc'
+      },
+      store
+    )
+    expect(matched.records.map(r => r.id)).toEqual(['err-api-403'])
+  })
+
+  it('preserves distinct IPv4:port endpoints and enforces bounded tool corroboration without breaking self-identifying entities', async () => {
+    const vpnRec: ErrorRecord = {
+      id: 'err-vpn-timeout',
+      type: 'error',
+      errorText: 'TCP: connect to [AF_INET]195.225.36.3:1194 failed: Connection timed out',
+      resolution: 'Restart openvpn-client',
+      scope: 'environment',
+      project: '',
+      context: { tool: 'openvpn' }
+    }
+    const vpnStore = makeSingleHitStore(vpnRec)
+    expect(
+      (await lookupFailureMemoriesCore(
+        {
+          payload: {
+            tool_name: 'Bash',
+            tool_input: { command: 'journalctl -u db' },
+            error: 'TCP: connect to [AF_INET]10.0.0.5:5432 failed: Connection timed out'
+          },
+          project: 'repo:app'
+        },
+        vpnStore
+      )).records
+    ).toEqual([])
+    expect(
+      (await lookupFailureMemoriesCore(
+        {
+          payload: {
+            tool_name: 'Bash',
+            tool_input: { command: 'journalctl -u vpn-check' },
+            error: 'TCP: connect to [AF_INET]195.225.36.3:1194 failed: Connection timed out'
+          },
+          project: 'repo:app'
+        },
+        vpnStore
+      )).records.map(r => r.id)
+    ).toEqual(['err-vpn-timeout'])
+
+    // Tool anchor 'adb' must NOT match substring inside 'readback.py'
+    const adbRec: ErrorRecord = {
+      id: 'err-adb',
+      type: 'error',
+      errorText: 'error: device unauthorized during shell attach',
+      resolution: 'Accept USB debugging prompt on device',
+      scope: 'global',
+      project: '',
+      context: { tool: 'adb' }
+    }
+    const adbStore = makeSingleHitStore(adbRec)
+    expect(
+      (await lookupFailureMemoriesCore(
+        {
+          payload: {
+            tool_name: 'Bash',
+            tool_input: { command: 'python3 readback.py' },
+            error: 'error: device unauthorized during shell attach'
+          },
+          project: 'repo:app'
+        },
+        adbStore
+      )).records
+    ).toEqual([])
+    expect(
+      (await lookupFailureMemoriesCore(
+        {
+          payload: {
+            tool_name: 'Bash',
+            tool_input: { command: 'adb shell ls' },
+            error: 'error: device unauthorized during shell attach'
+          },
+          project: 'repo:app'
+        },
+        adbStore
+      )).records.map(r => r.id)
+    ).toEqual(['err-adb'])
+
+    // Self-identifying entity in needle ('cuda') allows PyTorch CUDA record to match plain `python3 train.py`
+    const cudaRec: ErrorRecord = {
+      id: 'err-cuda-oom',
+      type: 'error',
+      errorText: 'RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB',
+      resolution: 'Reduce batch size or free GPU memory first',
+      scope: 'global',
+      project: '',
+      context: { tool: 'pytorch' },
+      entities: ['pytorch', 'cuda']
+    }
+    expect(
+      (await lookupFailureMemoriesCore(
+        {
+          payload: {
+            tool_name: 'Bash',
+            tool_input: { command: 'python3 train.py' },
+            error: 'RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB'
+          },
+          project: 'repo:ml'
+        },
+        makeSingleHitStore(cudaRec)
+      )).records.map(r => r.id)
+    ).toEqual(['err-cuda-oom'])
+
+    // Universal python3 SyntaxError still matches any Python invocation
+    const pySyntaxRec: ErrorRecord = {
+      id: 'err-py-fstring',
+      type: 'error',
+      errorText: 'SyntaxError: unexpected character after line continuation character',
+      resolution: 'Assign values to plain variables outside f-string braces',
+      scope: 'global',
+      project: '',
+      context: { tool: 'python3 -c' }
+    }
+    expect(
+      (await lookupFailureMemoriesCore(
+        {
+          payload: {
+            tool_name: 'Bash',
+            tool_input: { command: 'ssh host "pytest test_script.py"' },
+            error: 'SyntaxError: unexpected character after line continuation character'
+          },
+          project: 'repo:any'
+        },
+        makeSingleHitStore(pySyntaxRec)
+      )).records.map(r => r.id)
+    ).toEqual(['err-py-fstring'])
+  })
 })

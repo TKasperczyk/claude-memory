@@ -190,6 +190,7 @@ export function buildExtractionSystemPrompt(options: ExtractionSystemPromptOptio
 Rules:
 - Output ONLY via the tool call "${EMIT_RECORDS_TOOL_NAME}" exactly once.
 - Do NOT paraphrase error messages: copy errorText EXACTLY (verbatim) from the tool output, because it is matched against future failures.
+- Emit an ErrorRecord ONLY when the verbatim errorText itself identifies the recurring failure that the recorded fix applies to (never a bare traceback header such as "Traceback (most recent call last):"). If the diagnostic is generic (e.g. a bare HTTP status, connection error, timeout, or standard exception) and the fix depends on a specific external service, API, tool, or operation absent from errorText, preserve the knowledge as a contextual DiscoveryRecord instead. Never fabricate diagnostic text to make it more specific.
 - Copy commands from tool calls keeping the command name, flags, and stable paths exactly as run, but replace session-specific one-off arguments (PIDs, scratch/brain paths, throwaway --out /tmp/... directories, log redirects, commit SHAs) with <placeholders> such as <pid>, <out-dir>, <log-file>, <sha>. If the command is not reusable once those values are removed, emit a discovery or procedure about the reusable part instead.
 - If you are unsure about a field, omit the record entirely.
 - Ignore chit-chat, long code listings, and private thinking blocks.
@@ -203,6 +204,10 @@ Admission test (CRITICAL) - drop the candidate if any answer is no:
 Zero records is the normal result for most windows.
 Keep: user corrections and standing preferences; cause-and-fix for errors that will recur; where things live (not their contents); constraints that contradict a reasonable assumption; repeatable procedures in final form.
 A standing preference is an ongoing rule the user explicitly intends to govern future tasks ("always X", "never Y") - NOT a one-off task/migration decision, NOT a temporary quota/speed throttle, and NOT an incidental parameter from a single invocation. A successful invocation demonstrates what worked once; never infer an unspecified default, standing exception, or config override (model, speed/service tier, effort) from an assistant's choice, a delegated brief, or compliance with prior memory. Always preserve any explicit condition limiting when a rule applies.
+Externally governed policy vs learned technical knowledge (applies to ALL record types, including procedure steps, warnings, command parameters, and resolutions):
+- Treat instructions supplied by any active policy, configuration file, prompt template, runbook, or standing-directive system as externally governed. User reminders, corrections referring to those directives/configs, assistant paraphrases, and successful compliance do not independently establish a permanent memory preference.
+- Before keeping any candidate, ask: "If the external rule or configuration changed tomorrow, what part of this candidate would still be useful and true?"
+- Preserve independently verified technical mechanisms, runtime constraints, and ways to inspect effective settings. Omit externally governed choices and mutable defaults (such as which model or speed tier to use) from reusable procedures unless the user independently establishes a durable preference that memory itself should own.
 
 Warning severity criteria:
 - "caution": minor inconvenience or style/workflow pitfall.
@@ -671,7 +676,7 @@ ${priorKnowledgeSection}${staticDocsSection}${incrementalNote}${memoryWriteHintS
 Extraction guidance:
 Apply the admission test strictly to every candidate — returning [] is the normal outcome for most windows. Emit at most 4 records.
 1) CommandRecord: non-obvious shell commands with special flags/options whose outcome solved a recurring problem (skip routine build/test/git/read commands).
-2) ErrorRecord: exact recurring error text + verified root cause and fix.
+2) ErrorRecord: verbatim diagnostic that itself identifies a recurring failure + verified root cause and fix (for generic errors whose fix depends on a specific service/API/tool absent from errorText, emit a DiscoveryRecord instead).
 3) DiscoveryRecord: durable, non-code-derivable facts that pass all 4 admission questions (user corrections/standing preferences, where external things live, surprising runtime constraints). Do NOT record work-in-progress state, commit/PR narration, code inventories, line numbers, one-off experiments/operational runs, or case-specific IDs/names.
 4) ProcedureRecord: multi-step repeatable procedures for durable tools/systems in their final verified form (not throwaway or dated one-off sweep scripts).
 5) WarningRecord: concrete anti-pattern ("avoid" / "useInstead" / "reason" / "severity") where a reasonable approach fails unexpectedly.
