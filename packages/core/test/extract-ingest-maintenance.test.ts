@@ -539,6 +539,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       id: 'incoming-1',
       type: 'discovery',
       what: 'Dashboard API listens on port 3001 with Express',
+      historyPreview: { topic: 'Express service', detail: 'The service uses port 3001.' },
       confidence: 'verified',
       project: '/repo',
       scope: 'project'
@@ -561,6 +562,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       embed: async texts => texts.map(() => [0.95, 0.31])
     }
 
+    const mergedPreview = { topic: 'Dashboard port', detail: 'The Express dashboard uses port 3001.' }
     const llm: LlmTransport = {
       complete: async () => ({
         toolUse: {
@@ -569,6 +571,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
             action: 'UPDATE',
             targetIndex: 0,
             mergedUpdates: { what: 'Dashboard API listens on port 3001 via Express' },
+            historyPreview: mergedPreview,
             reason: 'adds Express detail'
           }
         },
@@ -602,6 +605,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
 
     expect(ingested.updated).toBe(1)
     expect(ingested.updatedIds).toEqual(['existing-1'])
+    expect(mergeRecords(existing, updatedCalls[0].updates).historyPreview).toEqual(mergedPreview)
     expect(updatedCalls[0].updates).toMatchObject({
       what: 'Dashboard API listens on port 3001 via Express',
       lastUsed: 9999

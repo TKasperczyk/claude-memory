@@ -9,6 +9,7 @@ import {
   type TokenUsageRecorder
 } from './ports.js'
 import { getRecordSearchableTextParts } from './record-fields.js'
+import { asHistoryPreview, HISTORY_PREVIEW_SCHEMA } from './record-schema.js'
 import { truncateText, withTimeout } from './shared.js'
 import type { MemoryRecord, TokenUsage } from './types.js'
 
@@ -78,7 +79,7 @@ export interface WriteReconciliationResult {
   model: string
 }
 
-export function buildReconcileTool(maxNeighborIndex: number): CoreToolDefinition {
+export function buildReconcileTool(maxNeighborIndex: number, includeHistoryPreview = false): CoreToolDefinition {
   return {
     name: TOOL_NAME,
     description: 'Decide whether to ADD, NOOP, UPDATE, or SUPERSEDE an incoming memory record against existing neighbors.',
@@ -101,6 +102,12 @@ export function buildReconcileTool(maxNeighborIndex: number): CoreToolDefinition
           type: 'string',
           description: 'Short rationale for the reconciliation choice.'
         },
+        ...(includeHistoryPreview ? {
+          historyPreview: {
+            ...HISTORY_PREVIEW_SCHEMA,
+            description: `For UPDATE with mergedUpdates, provide a new preview of the complete merged record. Otherwise omit. ${HISTORY_PREVIEW_SCHEMA.description}`
+          }
+        } : {}),
         mergedUpdates: {
           type: 'object',
           description: 'Optional full-field replacements for UPDATE (only fields belonging to the target neighbor record type, e.g. what/evidence, resolution/cause, steps, prerequisites, avoid/useInstead/reason). Each provided field replaces the stored field verbatim - output complete values without edit instructions or "..." clipping, and omit unchanged fields.'
@@ -434,6 +441,7 @@ export async function reconcileIncomingRecordCore(
         observedIn: deps.observedProjects?.join(', ') || CATCH_ALL_OBSERVATION_SITE
       })
       const userPrompt = `INCOMING:\n${incomingBlock}\n\nNEIGHBORS:\n${neighborBlock}`
+      const includeHistoryPreview = Boolean(incoming.historyPreview || neighbors.some(n => n.record.historyPreview))
       const { toolInput, usage: tokenUsage } = await completeWithTool({
         llm: deps.llm,
         model,
@@ -441,7 +449,7 @@ export async function reconcileIncomingRecordCore(
         systemPrompt: RECONCILE_SYSTEM_PROMPT,
         cacheTtl: '1h',
         userPrompt,
-        tool: buildReconcileTool(neighbors.length - 1),
+        tool: buildReconcileTool(neighbors.length - 1, includeHistoryPreview),
         signal,
         tokenUsage: {
           recorder: deps.tokenUsage,
@@ -488,6 +496,9 @@ export async function reconcileIncomingRecordCore(
           }
         }
         mergedUpdates = sanitized.updates
+        // Display copy alone must never turn a skipped write into a content update.
+        const preview = includeHistoryPreview && asHistoryPreview(toolInput.historyPreview)
+        if (mergedUpdates && preview) mergedUpdates.historyPreview = preview
       }
 
       return {
