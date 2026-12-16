@@ -1,3 +1,6 @@
+import { asTrimmedString, isPlainObject } from './parsing.js'
+import type { MemoryRecord } from './types.js'
+
 /**
  * Single source of truth for record type schemas.
  * Used by both extraction (JSON schema) and review (human-readable description).
@@ -10,7 +13,10 @@ export interface ToolInputSchema {
   [k: string]: unknown
 }
 
-type JsonSchema = ToolInputSchema
+interface JsonSchema extends ToolInputSchema {
+  properties: Record<string, unknown>
+  required: string[]
+}
 
 interface RecordTypeDefinition {
   /** JSON Schema for this record type (used in extraction tool) */
@@ -176,8 +182,33 @@ export const RECORD_TYPE_DEFINITIONS: Record<string, RecordTypeDefinition> = {
   }
 }
 
-export function getRecordSchemaOneOf(): JsonSchema[] {
-  return Object.values(RECORD_TYPE_DEFINITIONS).map(def => def.schema)
+export const HISTORY_PREVIEW_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['topic', 'detail'],
+  description: 'Display copy for this record alone. Use plain language in the language of the record. No markdown, paths, IDs, logs or personal information. Keep full technical detail in the original fields.',
+  properties: {
+    topic: { type: 'string', maxLength: 40, description: 'Name the subject in 2-4 everyday words, e.g. "Mail search" or "Accented filenames". Use sentence case. No category prefix.' },
+    detail: { type: 'string', maxLength: 96, description: 'Give one useful fact or action in a short sentence, ideally under 70 characters. Preserve uncertainty. Skip jargon and avoid repeating the topic.' }
+  }
+} as const
+
+export function asHistoryPreview(value: unknown): MemoryRecord['historyPreview'] {
+  if (!isPlainObject(value)) return
+  const topic = asTrimmedString(value.topic)?.replace(/\s+/g, ' ')
+  const detail = asTrimmedString(value.detail)?.replace(/\s+/g, ' ')
+  const limits = HISTORY_PREVIEW_SCHEMA.properties
+  if (!topic || !detail || topic === detail
+    || topic.length > limits.topic.maxLength || detail.length > limits.detail.maxLength) return
+  return { topic, detail }
+}
+
+export function getRecordSchemaOneOf(includeHistoryPreview = false): JsonSchema[] {
+  return Object.values(RECORD_TYPE_DEFINITIONS).map(({ schema }) => includeHistoryPreview ? {
+    ...schema,
+    required: [...schema.required, 'historyPreview'],
+    properties: { ...schema.properties, historyPreview: HISTORY_PREVIEW_SCHEMA }
+  } : schema)
 }
 
 export function getSchemaDescription(): string {

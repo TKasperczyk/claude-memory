@@ -352,9 +352,13 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
   })
 
   it('extracts records & merged usefulness via extractRecordsCore and standalone rateInjectedMemoriesCore', async () => {
+    const historyPreview = { topic: 'Offline installs', detail: 'pnpm can link local packages offline.' }
     const llm: LlmTransport = {
       complete: async req => {
         if (req.tools?.[0]?.name === 'emit_records') {
+          expect(req.tools[0].input_schema).toMatchObject({
+            properties: { records: { items: { oneOf: getRecordSchemaOneOf(true) } } }
+          })
           return {
             toolUse: {
               name: 'emit_records',
@@ -362,6 +366,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
                 records: [
                   {
                     type: 'discovery',
+                    historyPreview,
                     what: 'pnpm install --offline links workspace packages without network',
                     where: 'pnpm-workspace.yaml',
                     evidence: 'Observed Exit 0 with Scope: all 3 workspace projects',
@@ -398,26 +403,36 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     }
 
     let idSeq = 0
+    const context = {
+      sessionId: transcript.sessionId,
+      cwd: '/repo',
+      project: '/repo',
+      injectedMemories: [{ id: 'mem-1', snippet: 'Prior fact', injectedAt: 1000 }]
+    }
     const extracted = await extractRecordsCore(
       transcript,
-      {
-        sessionId: 's-extract',
-        cwd: '/repo',
-        project: '/repo',
-        injectedMemories: [{ id: 'mem-1', snippet: 'Prior fact', injectedAt: 1000 }]
-      },
+      context,
       {
         llm,
         model: 'claude-sonnet-5-5',
         maxTokens: 4000,
         clock: { now: () => 5000 },
         ids: { nextId: () => `id-${++idSeq}` },
+        includeHistoryPreview: true,
         isCatchAllProject: p => p === '/catch-all'
       }
     )
 
     expect(extracted.records).toHaveLength(1)
     expect(extracted.records[0].id).toBe('id-1')
+    const fact = extracted.records[0]
+    expect(fact.historyPreview).toEqual(historyPreview)
+    expect(mergeRecords(fact, { usageCount: 3 }).historyPreview).toEqual(historyPreview)
+    expect(mergeRecords(fact, { what: 'Online installs only' }).historyPreview).toBeUndefined()
+    const badPreview = { ...fact, historyPreview: { ...historyPreview, topic: 'a'.repeat(100) } }
+    const [recovered] = coerceExtractionResult({ records: [badPreview] }, context)
+    expect(recovered.type).toBe(fact.type)
+    expect(recovered.historyPreview).toBeUndefined()
     // LLM-emitted project '/catch-all' is ignored in favor of authoritative context.project '/repo'
     expect(extracted.records[0].scope).toBe('project')
     expect(extracted.records[0].project).toBe('/repo')

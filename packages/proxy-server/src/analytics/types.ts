@@ -14,6 +14,7 @@ import type {
   MaintenanceRunSummary,
   MaintenanceTrigger,
   MemoryCounterDelta,
+  MemoryRecord,
   RecordScope,
   RecordType,
   RetrievalTelemetry
@@ -444,6 +445,7 @@ export interface OverviewTimeseriesPoint {
 }
 
 export interface OverviewTopHelpfulItem {
+  historyPreview?: MemoryRecord['historyPreview']
   id: string
   type: RecordType
   scope: RecordScope
@@ -456,6 +458,7 @@ export interface OverviewTopHelpfulItem {
 }
 
 export interface RecentMemoryItem {
+  historyPreview?: MemoryRecord['historyPreview']
   id: string
   type: RecordType
   scope: RecordScope

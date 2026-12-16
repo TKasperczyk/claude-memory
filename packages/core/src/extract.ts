@@ -24,7 +24,7 @@ import {
   type LlmTransport,
   type TokenUsageRecorder
 } from './ports.js'
-import { getRecordSchemaOneOf } from './record-schema.js'
+import { asHistoryPreview, getRecordSchemaOneOf } from './record-schema.js'
 import { emptyTokenUsage } from './token-usage.js'
 import type { CoreTranscript, CoreTranscriptEvent } from './transcript-types.js'
 import type {
@@ -288,7 +288,7 @@ Rules:
 - Output ONLY via the tool call "${EMIT_USEFULNESS_TOOL_NAME}" exactly once.
 `
 
-export const EMIT_RECORDS_TOOL: CoreToolDefinition = {
+const recordsTool = (includeHistoryPreview: boolean): CoreToolDefinition => ({
   name: EMIT_RECORDS_TOOL_NAME,
   description: 'Emit extracted durable knowledge records and optionally rate helpful injected memories.',
   input_schema: {
@@ -301,7 +301,7 @@ export const EMIT_RECORDS_TOOL: CoreToolDefinition = {
         maxItems: 4,
         description: 'At most 4 highest-value records that pass the admission test. Empty array [] is normal for most windows.',
         items: {
-          oneOf: getRecordSchemaOneOf()
+          oneOf: getRecordSchemaOneOf(includeHistoryPreview)
         }
       },
       helpfulMemoryIds: {
@@ -311,7 +311,10 @@ export const EMIT_RECORDS_TOOL: CoreToolDefinition = {
       }
     }
   }
-}
+})
+
+export const EMIT_RECORDS_TOOL = recordsTool(false)
+const HISTORY_RECORDS_TOOL = recordsTool(true)
 
 export const EMIT_USEFULNESS_TOOL: CoreToolDefinition = {
   name: EMIT_USEFULNESS_TOOL_NAME,
@@ -350,6 +353,7 @@ function computeReducedTranscriptCap(
 }
 
 export interface ExtractRecordsDeps {
+  includeHistoryPreview?: boolean
   llm: LlmTransport
   model: string
   maxTokens: number
@@ -409,7 +413,7 @@ export async function extractRecordsCore(
           systemPrompt,
           cacheTtl: '1h',
           userPrompt,
-          tool: EMIT_RECORDS_TOOL,
+          tool: deps.includeHistoryPreview ? HISTORY_RECORDS_TOOL : EMIT_RECORDS_TOOL,
           stream: true,
           tokenUsage: {
             recorder: deps.tokenUsage,
@@ -1634,6 +1638,9 @@ function coerceWarningRecord(
 }
 
 function applyCommonOptionalFields(record: MemoryRecord, input: Record<string, unknown>): void {
+  const preview = asHistoryPreview(input.historyPreview)
+  if (preview) record.historyPreview = preview
+
   const volatility = asVolatility(input.volatility)
   if (volatility) record.volatility = volatility
 

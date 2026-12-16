@@ -1,4 +1,4 @@
-import { getRecordSupplementalEmbeddingParts } from './record-fields.js'
+import { getRecordReviewFields, getRecordSupplementalEmbeddingParts } from './record-fields.js'
 import { buildExactText, stripRecordEmbedding } from './shared.js'
 import { isValidConfidence, isValidOutcome, isValidSeverity, isValidVolatility, normalizeScope } from './parsing.js'
 import { normalizeRelations, upsertRelation } from './relations.js'
@@ -267,6 +267,12 @@ export function mergeRecords(existing: MemoryRecord, updates: Partial<MemoryReco
     delete merged.deprecatedAt
     delete merged.deprecatedReason
     delete merged.supersedingRecordId
+  }
+
+  // Edits can change the takeaway even when the primary text is unchanged.
+  if (existing.historyPreview && !updates.historyPreview
+    && JSON.stringify(getRecordReviewFields(existing)) !== JSON.stringify(getRecordReviewFields(merged))) {
+    delete merged.historyPreview
   }
 
   return merged

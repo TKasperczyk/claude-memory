@@ -25,6 +25,8 @@ export interface BaseRecord {
   /** Compaction epoch in `sourceSessionId` when this record was extracted/updated. */
   sourceCompactionEpoch?: number
   sourceExcerpt?: string
+  /** Display copy only. Never replaces the source fields used by retrieval. */
+  historyPreview?: { topic: string; detail: string }
   project?: string
   successCount?: number
   failureCount?: number

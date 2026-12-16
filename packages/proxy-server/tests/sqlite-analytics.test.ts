@@ -549,6 +549,7 @@ describe('analytics/queries — Overview KPIs, SQL timeseries, and P1-4 helpfuln
         id: 'mem-old',
         type: 'discovery',
         what: 'Use bun:sqlite tx.immediate() for atomic multi-table updates',
+        historyPreview: { topic: 'SQLite transactions', detail: 'Update related tables together.' },
         where: 'packages/proxy-server',
         evidence: 'verified',
         confidence: 'verified',
@@ -820,6 +821,13 @@ describe('analytics/queries — Overview KPIs, SQL timeseries, and P1-4 helpfuln
       // Top helpful & health
       expect(overview.topHelpful.map(r => r.id)).toEqual(['mem-old', 'mem-new'])
       expect(overview.topHelpful[0]!.usageRatio).toBeCloseTo(0.9, 5)
+      const recent = overview.recentMemories.find(r => r.id === memOld.id)
+      expect(recent?.title).toBe(memOld.what)
+      expect(recent?.historyPreview).toEqual(memOld.historyPreview)
+      expect(overview.topHelpful[0]!.historyPreview).toEqual(memOld.historyPreview)
+      expect(overview.topHelpful[1]!.historyPreview).toBeUndefined()
+      const indexed = db.query('SELECT search_text, exact_text FROM memories WHERE id = ?').get(memOld.id)
+      expect(JSON.stringify(indexed)).not.toContain(memOld.historyPreview!.topic)
       expect(overview.health.warnings.some(w => w.id === 'rate_limited')).toBe(true)
       expect(overview.lastMaintenance?.runId).toBe('maint-1')
 

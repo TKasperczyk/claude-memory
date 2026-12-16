@@ -404,6 +404,7 @@ export async function extractSessionDelta(
           ids,
           tokenUsage: adapters.tokenUsage,
           isCatchAllProject: isCatchAllDirectory,
+          includeHistoryPreview: true,
           includeStaticDocsGuidance: false,
           includeWriteHintsGuidance: false
         }

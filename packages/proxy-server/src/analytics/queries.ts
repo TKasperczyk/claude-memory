@@ -1642,6 +1642,7 @@ function queryOverviewTopHelpful(
     const retrievalCount = hydrated.retrievalCount ?? row.retrieval_count
     const usageCount = hydrated.usageCount ?? row.usage_count
     topHelpful.push({
+      historyPreview: hydrated.historyPreview,
       id: hydrated.id,
       type: hydrated.type,
       scope: hydrated.scope ?? 'project',
@@ -1679,6 +1680,7 @@ function queryOverviewRecentMemories(
     const retrievalCount = hydrated.retrievalCount ?? row.retrieval_count
     const usageCount = hydrated.usageCount ?? row.usage_count
     recentMemories.push({
+      historyPreview: hydrated.historyPreview,
       id: hydrated.id,
       type: hydrated.type,
       scope: hydrated.scope ?? 'project',
