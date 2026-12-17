@@ -2,10 +2,15 @@ import { describe, expect, it } from 'bun:test'
 import {
   analyzeAnthropicRequest,
   applyAnthropicAnchor,
-  extractAnthropicCwd
+  extractAnthropicCwd,
+  isAnthropicCompactionPromptTurn,
+  isAnthropicNonConversationObserveTurn
 } from '../src/anthropic-parser.js'
 import { extractCompactObserveSnapshot } from '../src/wire-utils.js'
-import { extractEventsFromObservePayload } from '../src/session-wire-mapper.js'
+import {
+  extractEventsFromObservePayload,
+  isCompactionPayload
+} from '../src/session-wire-mapper.js'
 
 function makeAnthropicBody(
   messages: Array<Record<string, unknown>>,
@@ -1287,5 +1292,154 @@ describe('anthropic-parser.ts — Claude Code /v1/messages analysis & in-place m
     expect(
       analyzeAnthropicRequest({ path: '/v1/messages', headers: baseHeaders, body: steeredToolBody }).kind
     ).toBe('prompt')
+  })
+
+  it('classifies Claude Code suggestion mode and away-recap side-turns as replay-only skipObserve and inline compaction prompts as compaction', () => {
+    const suggestionText =
+      '[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]\n\nFIRST: Look at the user\'s recent messages and original request.'
+    const awayRecapText =
+      'The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, no markdown. Lead with the overall goal and current task, then the one next action.'
+    const inlineCompactionText = [
+      'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.',
+      '',
+      '- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.',
+      '- You already have all the context you need in the conversation above.',
+      '- Tool calls will be REJECTED and will waste your only turn — you will fail the task.',
+      '- Your entire response must be plain text: a <summary> block.',
+      '',
+      'Your task is to create a detailed summary of the conversation so far, paying close attention to the user\'s explicit requests and your previous actions.'
+    ].join('\n')
+    const directCompactionText =
+      'Your task is to create a detailed summary of the conversation so far, paying close attention to the user\'s explicit requests and your previous actions.'
+
+    const historyPrefix = [
+      { role: 'user', content: 'Audit Tekton deploy pipeline' },
+      { role: 'assistant', content: 'Inspecting Tekton pipeline now.' }
+    ]
+
+    // 1. [SUGGESTION MODE] side-turn: ineligible noop + skipObserve, preserves historical anchors for cache replay
+    const suggestionMsgs = [...historyPrefix, { role: 'user', content: suggestionText }]
+    const suggestionRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: baseHeaders,
+      body: makeAnthropicBody(suggestionMsgs)
+    })
+    expect(suggestionRes.eligible).toBe(false)
+    expect(suggestionRes.kind).toBe('noop')
+    expect(suggestionRes.isCompactionRequest).toBe(false)
+    expect(suggestionRes.skipObserve).toBe(true)
+    expect(suggestionRes.anchorsInRequest).toHaveLength(2)
+    expect(suggestionRes.anchorTargets?.size).toBe(2)
+    expect(isAnthropicNonConversationObserveTurn(suggestionMsgs)).toBe(true)
+    expect(isAnthropicCompactionPromptTurn(suggestionMsgs)).toBe(false)
+
+    // 2. Away-recap side-turn: ineligible noop + skipObserve, preserves historical anchors
+    const recapMsgs = [...historyPrefix, { role: 'user', content: awayRecapText }]
+    const recapRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: baseHeaders,
+      body: makeAnthropicBody(recapMsgs)
+    })
+    expect(recapRes.eligible).toBe(false)
+    expect(recapRes.kind).toBe('noop')
+    expect(recapRes.skipObserve).toBe(true)
+    expect(recapRes.anchorsInRequest).toHaveLength(2)
+    expect(isAnthropicNonConversationObserveTurn(recapMsgs)).toBe(true)
+    expect(
+      isAnthropicNonConversationObserveTurn([
+        { role: 'user', content: 'Perform a web search for the query: Tekton Pipeline' }
+      ])
+    ).toBe(true)
+
+    // 3. Inline compaction summarization prompt (TEXT ONLY wrapper and direct variant) without headers
+    for (const compactPrompt of [inlineCompactionText, directCompactionText]) {
+      const compactMsgs = [...historyPrefix, { role: 'user', content: compactPrompt }]
+      const compactBody = makeAnthropicBody(compactMsgs)
+      const compactRes = analyzeAnthropicRequest({
+        path: '/v1/messages',
+        headers: baseHeaders,
+        body: compactBody
+      })
+      expect(compactRes.eligible).toBe(true)
+      expect(compactRes.kind).toBe('compaction')
+      expect(compactRes.isCompactionRequest).toBe(true)
+      expect(compactRes.anchorsInRequest).toHaveLength(2)
+      expect(compactRes.anchorTargets?.size).toBe(2)
+      expect(isAnthropicCompactionPromptTurn(compactMsgs)).toBe(true)
+      expect(isAnthropicNonConversationObserveTurn(compactMsgs)).toBe(false)
+      expect(
+        isCompactionPayload({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          headers: baseHeaders,
+          sessionId: 'sess-cc-1',
+          namespace: 'ns-test',
+          requestBody: compactBody
+        })
+      ).toBe(true)
+    }
+
+    // 4. Guards: subagent, single-turn compaction, tool_result mixed turn, and normal user prompts
+    const subagentCompactBody = makeAnthropicBody([
+      ...historyPrefix,
+      { role: 'user', content: inlineCompactionText }
+    ])
+    const subagentCompactRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: { ...baseHeaders, 'x-claude-code-agent-id': 'sub-compact' },
+      body: subagentCompactBody
+    })
+    expect(subagentCompactRes.eligible).toBe(false)
+    expect(subagentCompactRes.isCompactionRequest).toBe(false)
+    expect(
+      isCompactionPayload({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        headers: { ...baseHeaders, 'x-claude-code-agent-id': 'sub-compact' },
+        sessionId: 'sess-cc-1',
+        namespace: 'ns-test',
+        requestBody: subagentCompactBody
+      })
+    ).toBe(false)
+
+    // Single-turn message matching compaction text does NOT trigger compaction
+    const singleTurnCompactRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: baseHeaders,
+      body: makeAnthropicBody([{ role: 'user', content: inlineCompactionText }])
+    })
+    expect(singleTurnCompactRes.kind).toBe('prompt')
+    expect(singleTurnCompactRes.isCompactionRequest).toBe(false)
+
+    // Tool result accompanied by synthetic-looking text is NOT treated as pure user synthetic side-turn
+    const toolResultMixedMsgs = [
+      { role: 'user', content: 'Check logs' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_mix', name: 'Read', input: { path: 'a.txt' } }] },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_mix', content: 'ok' },
+          { type: 'text', text: suggestionText }
+        ]
+      }
+    ]
+    expect(isAnthropicNonConversationObserveTurn(toolResultMixedMsgs)).toBe(false)
+
+    // Normal user prompts mentioning similar phrases still classify as prompt
+    for (const normalPrompt of [
+      'Can you disable suggestion mode in Claude Code?',
+      'I stepped away for 10 minutes, where were we?',
+      'Please create a detailed summary of the conversation so far for my colleague.'
+    ]) {
+      const normalRes = analyzeAnthropicRequest({
+        path: '/v1/messages',
+        headers: baseHeaders,
+        body: makeAnthropicBody([...historyPrefix, { role: 'user', content: normalPrompt }])
+      })
+      expect(normalRes.eligible).toBe(true)
+      expect(normalRes.kind).toBe('prompt')
+      expect(normalRes.isCompactionRequest).toBe(false)
+      expect(normalRes.skipObserve).toBeUndefined()
+    }
   })
 })

@@ -4425,4 +4425,290 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
     expect(postCompactRes.headers.get('X-Memory-Modified')).toBe('1')
     expect(JSON.parse(postCompactRes.headers.get('X-Memory-Injected-Ids') || '[]')).toEqual(['mem-same-sess-only'])
   })
+
+  it('replays historical anchors without retrieval or observe pollution on Claude Code suggestion mode, away-recap, and inline compaction turns', async () => {
+    const tmpDir = makeTempDir()
+    const dbDir = path.join(tmpDir, 'data')
+    fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 })
+
+    let embedCalls = 0
+    let rerankCalls = 0
+    const server = createSidecarServer(
+      loadProxyServerConfig({
+        MEMORY_DATA_DIR: dbDir,
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        EMBEDDING_BASE_URL: 'https://api.deepinfra.com/v1/openai',
+        EMBEDDING_MODEL: 'Qwen/Qwen3-Embedding-8B',
+        EMBEDDING_API_KEY: 'sk-di-server-only'
+      }),
+      {
+        llm: {
+          async complete(req) {
+            const toolName = req.tools?.[0]?.name
+            if (toolName === 'emit_reranked_memories') {
+              rerankCalls += 1
+              return {
+                toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+                usage: { inputTokens: 40, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+                stopReason: 'tool_use'
+              }
+            }
+            return {
+              toolUse: { name: toolName ?? 'emit_memories', input: { memories: [] } },
+              usage: { inputTokens: 40, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+              stopReason: 'tool_use'
+            }
+          }
+        },
+        fetchFn: async () => {
+          embedCalls += 1
+          return Response.json({ data: [{ index: 0, embedding: unitBasis(0) }] })
+        }
+      }
+    )
+    runningServers.push(server)
+
+    const ns = 'ns_cc_synthetic'
+    const sid = 'sess-cc-synth-1'
+    const adapters = createNamespaceAdapters({
+      namespace: ns,
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embeddingDim: DEFAULT_SERVER_EMBEDDING_DIM
+    })
+    await adapters.store.insert({
+      id: 'mem-synth-1',
+      type: 'discovery',
+      what: 'Deploy service uses Tekton Pipeline 2.0 on namespace prod-ai',
+      where: 'deploy.yaml',
+      evidence: 'probe',
+      confidence: 'verified',
+      scope: 'global',
+      project: '',
+      sourceSessionId: 'sess-prior',
+      timestamp: 1000,
+      embedding: unitBasis(0)
+    })
+
+    const sendPrepare = (
+      messages: unknown[],
+      options: { mode?: 'full' | 'replay_only' | 'compaction'; stream?: boolean; tools?: unknown[] } = {}
+    ) =>
+      server.handleRequest(new Request('http://localhost/v1/memory/prepare', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+          'X-Memory-Namespace': ns,
+          'X-Memory-Wire-Format': 'raw',
+          'X-Memory-Provider': 'anthropic',
+          'X-Memory-Path': '/v1/messages',
+          'X-Memory-Session-Id': sid,
+          ...(options.mode ? { 'X-Memory-Mode': options.mode } : {}),
+          'X-Memory-Headers': JSON.stringify({ 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.335' })
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          stream: options.stream ?? true,
+          tools: options.tools ?? [{ name: 'Bash', input_schema: { type: 'object' } }],
+          system: [{ type: 'text', text: '<env>\nPrimary working directory: /mnt/Programming/app\n</env>' }],
+          messages
+        })
+      }))
+
+    const sendObserve = (payload: Record<string, unknown>) =>
+      server.handleRequest(new Request('http://localhost/v1/memory/observe', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+          'X-Memory-Namespace': ns
+        },
+        body: JSON.stringify({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          sessionId: sid,
+          ...payload
+        })
+      }))
+
+    const waitObserver = async () => {
+      for (let i = 0; i < 40 && server.observer.pendingCount() > 0; i += 1) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    }
+
+    const db = server.dbPool.getDb(ns)
+    const readSession = () =>
+      db
+        .query<{ compaction_epoch: number; last_ingested_msg_count: number; events_json: string }, [string, string]>(
+          'SELECT compaction_epoch, last_ingested_msg_count, events_json FROM active_sessions WHERE session_id = ? AND provider = ?'
+        )
+        .get(sid, 'anthropic')
+    const countInjectionEvents = () =>
+      db.query<{ cnt: number }, [string]>('SELECT COUNT(*) as cnt FROM session_injection_events WHERE session_id = ?').get(sid)?.cnt ?? 0
+
+    // Turn 1: Normal prompt -> fresh injection + observe snapshot
+    const turn1Messages = [{ role: 'user', content: [{ type: 'text', text: 'Check Tekton deploy pipeline in prod-ai' }] }]
+    const turn1Res = await sendPrepare(turn1Messages)
+    expect(turn1Res.status).toBe(200)
+    expect(turn1Res.headers.get('X-Memory-Modified')).toBe('1')
+    expect(JSON.parse(turn1Res.headers.get('X-Memory-Injected-Ids') || '[]')).toEqual(['mem-synth-1'])
+    const turn1Snap = turn1Res.headers.get('X-Memory-Snapshot-Id')
+    expect(turn1Snap).toBeTruthy()
+    const turn1Body = JSON.parse(await turn1Res.text()) as { messages: Array<{ content: Array<{ text: string }> }> }
+    const injectedTurn1Text = turn1Body.messages[0]!.content[0]!.text
+    expect(injectedTurn1Text).toContain('<prior-knowledge>')
+    expect(embedCalls).toBe(1)
+    expect(rerankCalls).toBe(1)
+    expect(countInjectionEvents()).toBe(1)
+
+    expect((await sendObserve({ snapshotId: turn1Snap, assistantText: 'Checking Tekton deploy.' })).status).toBe(202)
+    await waitObserver()
+    const afterTurn1 = readSession()
+    expect(afterTurn1?.last_ingested_msg_count).toBe(1)
+    const turn1Events = JSON.parse(afterTurn1?.events_json ?? '[]') as Array<{ type: string; text?: string }>
+    expect(turn1Events.map(e => e.type)).toEqual(['user', 'assistant'])
+
+    // Turn 2: Forked [SUGGESTION MODE] side-turn -> byte-exact replay of Turn 1 anchor, 0 embed/rerank, 0 injection events, ignored by /observe even without requestBody (>512KB path)
+    const suggestionMessages = [
+      ...turn1Messages,
+      { role: 'assistant', content: [{ type: 'text', text: 'Checking Tekton deploy.' }] },
+      {
+        role: 'user',
+        content: [{
+          type: 'text',
+          text: '[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]\n\nFIRST: Look at the user\'s recent messages and original request.'
+        }]
+      }
+    ]
+    const suggRes = await sendPrepare(suggestionMessages)
+    expect(suggRes.status).toBe(200)
+    expect(suggRes.headers.get('X-Memory-Modified')).toBe('1')
+    expect(suggRes.headers.get('X-Memory-Kind')).toBe('replay')
+    const suggSnap = suggRes.headers.get('X-Memory-Snapshot-Id')
+    expect(suggSnap).toBeTruthy()
+    const suggBody = JSON.parse(await suggRes.text()) as { messages: Array<{ content: Array<{ text: string }> }> }
+    expect(suggBody.messages[0]!.content[0]!.text).toBe(injectedTurn1Text)
+    expect(suggBody.messages[2]!.content[0]!.text).not.toContain('<prior-knowledge>')
+    expect(embedCalls).toBe(1)
+    expect(rerankCalls).toBe(1)
+    expect(countInjectionEvents()).toBe(1)
+
+    // Snapshot-only observe (omitting requestBody, as ai-proxy does for >512KB bodies) must drop the side-turn
+    expect((await sendObserve({ snapshotId: suggSnap, assistantText: 'run the tests' })).status).toBe(202)
+    await waitObserver()
+    expect(readSession()?.last_ingested_msg_count).toBe(1)
+    expect(JSON.parse(readSession()?.events_json ?? '[]')).toHaveLength(turn1Events.length)
+
+    // Raw requestBody observe fallback (e.g. if /prepare failed open) must also drop [SUGGESTION MODE]
+    expect((await sendObserve({ requestBody: JSON.stringify({ messages: suggestionMessages }), assistantText: 'run the tests' })).status).toBe(202)
+    await waitObserver()
+    expect(readSession()?.last_ingested_msg_count).toBe(1)
+    expect(JSON.parse(readSession()?.events_json ?? '[]')).toHaveLength(turn1Events.length)
+
+    // Turn 3: Forked away-recap side-turn -> exact replay, 0 embed/rerank, dropped by /observe
+    const recapMessages = [
+      ...turn1Messages,
+      { role: 'assistant', content: [{ type: 'text', text: 'Checking Tekton deploy.' }] },
+      {
+        role: 'user',
+        content: [{
+          type: 'text',
+          text: 'The user stepped away and is coming back. Recap in under 40 words, 1-2 plain sentences, no markdown.'
+        }]
+      }
+    ]
+    const recapRes = await sendPrepare(recapMessages)
+    expect(recapRes.status).toBe(200)
+    expect(recapRes.headers.get('X-Memory-Kind')).toBe('replay')
+    const recapSnap = recapRes.headers.get('X-Memory-Snapshot-Id')
+    expect(recapSnap).toBeTruthy()
+    const recapBody = JSON.parse(await recapRes.text()) as { messages: Array<{ content: Array<{ text: string }> }> }
+    expect(recapBody.messages[0]!.content[0]!.text).toBe(injectedTurn1Text)
+    expect(embedCalls).toBe(1)
+    expect(rerankCalls).toBe(1)
+    expect(countInjectionEvents()).toBe(1)
+
+    expect((await sendObserve({ snapshotId: recapSnap, assistantText: 'Checking Tekton deploy in prod-ai.' })).status).toBe(202)
+    await waitObserver()
+    expect(readSession()?.last_ingested_msg_count).toBe(1)
+    expect(JSON.parse(readSession()?.events_json ?? '[]')).toHaveLength(turn1Events.length)
+
+    // Turn 4: Inline compaction prompt without compaction headers -> replays Turn 1 anchor, 0 retrieval,
+    // empty observe does NOT advance epoch, and non-empty observe advances epoch 0 -> 1 without appending <summary>
+    const compactMessages = [
+      ...turn1Messages,
+      { role: 'assistant', content: [{ type: 'text', text: 'Checking Tekton deploy.' }] },
+      {
+        role: 'user',
+        content: [{
+          type: 'text',
+          text: [
+            'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.',
+            '- Your entire response must be plain text: a <summary> block.',
+            'Your task is to create a detailed summary of the conversation so far, paying close attention to the user\'s explicit requests and your previous actions.'
+          ].join('\n\n')
+        }]
+      }
+    ]
+    const compactRes1 = await sendPrepare(compactMessages)
+    expect(compactRes1.status).toBe(200)
+    expect(compactRes1.headers.get('X-Memory-Kind')).toBe('compaction')
+    const compactSnap1 = compactRes1.headers.get('X-Memory-Snapshot-Id')
+    expect(compactSnap1).toBeTruthy()
+    const compactBody1 = JSON.parse(await compactRes1.text()) as { messages: Array<{ content: Array<{ text: string }> }> }
+    expect(compactBody1.messages[0]!.content[0]!.text).toBe(injectedTurn1Text)
+    expect(embedCalls).toBe(1)
+    expect(rerankCalls).toBe(1)
+    expect(countInjectionEvents()).toBe(1)
+    expect(readSession()?.compaction_epoch).toBe(0)
+
+    // Aborted/partial compaction stream (missing closing </summary>) must NOT advance epoch or pollute events_json
+    expect((await sendObserve({ snapshotId: compactSnap1, assistantText: '<summary>Incomplete stream...' })).status).toBe(202)
+    await waitObserver()
+    expect(readSession()?.compaction_epoch).toBe(0)
+    expect(JSON.parse(readSession()?.events_json ?? '[]')).toHaveLength(turn1Events.length)
+
+    // Tool-less / non-streaming inline compaction routed as replay_only still returns kind: compaction
+    // (triggering pre-compaction flush) and replays Turn 1 anchor without leaking an unused snapshot
+    const replayOnlyCompactRes = await sendPrepare(compactMessages, {
+      mode: 'replay_only',
+      stream: false,
+      tools: []
+    })
+    expect(replayOnlyCompactRes.status).toBe(200)
+    expect(replayOnlyCompactRes.headers.get('X-Memory-Kind')).toBe('compaction')
+    expect(replayOnlyCompactRes.headers.get('X-Memory-Snapshot-Id')).toBeNull()
+    const replayOnlyCompactBody = JSON.parse(await replayOnlyCompactRes.text()) as {
+      messages: Array<{ content: Array<{ text: string }> }>
+    }
+    expect(replayOnlyCompactBody.messages[0]!.content[0]!.text).toBe(injectedTurn1Text)
+    expect(readSession()?.compaction_epoch).toBe(0)
+
+    // Retried inline compaction still replays epoch-0 anchor; completed </summary> ACK bumps epoch 0 -> 1 cleanly
+    const compactRes2 = await sendPrepare(compactMessages)
+    expect(compactRes2.status).toBe(200)
+    expect(compactRes2.headers.get('X-Memory-Kind')).toBe('compaction')
+    const compactSnap2 = compactRes2.headers.get('X-Memory-Snapshot-Id')
+    expect(compactSnap2).toBeTruthy()
+    const compactBody2 = JSON.parse(await compactRes2.text()) as { messages: Array<{ content: Array<{ text: string }> }> }
+    expect(compactBody2.messages[0]!.content[0]!.text).toBe(injectedTurn1Text)
+
+    expect((await sendObserve({ snapshotId: compactSnap2, assistantText: '<summary>Checked Tekton deploy.</summary>' })).status).toBe(202)
+    await waitObserver()
+    expect(readSession()?.compaction_epoch).toBe(1)
+    expect(JSON.parse(readSession()?.events_json ?? '[]')).toHaveLength(turn1Events.length)
+
+    // Delayed raw compaction fallback (no snapshotId) arriving after epoch 1 must NOT double-bump 1 -> 2 or append <summary>
+    expect(
+      (await sendObserve({
+        requestBody: JSON.stringify({ messages: compactMessages }),
+        assistantText: '<summary>Delayed fallback summary.</summary>'
+      })).status
+    ).toBe(202)
+    await waitObserver()
+    expect(readSession()?.compaction_epoch).toBe(1)
+    expect(JSON.parse(readSession()?.events_json ?? '[]')).toHaveLength(turn1Events.length)
+  })
 })

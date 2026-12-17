@@ -19,7 +19,9 @@ import {
   extractAnthropicEnvBlock,
   extractAnthropicMessageText,
   extractAnthropicSystemText,
-  extractAnthropicToolResultText
+  extractAnthropicToolResultText,
+  isAnthropicCompactionPromptTurn,
+  isAnthropicSubagent
 } from './anthropic-parser.js'
 import {
   buildCodexCallMap,
@@ -48,6 +50,7 @@ import {
   geminiParts,
   isGeminiFunction,
   isGeminiTextPart,
+  normalizeHeaders,
   sanitizeCompactText,
   type CompactObserveSnapshot
 } from './wire-utils.js'
@@ -98,9 +101,18 @@ export interface ExtractedObserveDelta {
 
 export function isCompactionPayload(payload: ObservePayload): boolean {
   if (payload.isCompaction === true || detectCompactionFromWire(payload.path, payload.headers)) return true
-  if (payload.provider !== 'google') return false
-  const contents = safeParseRequestBody(payload.requestBody)?.contents
-  return Array.isArray(contents) && isGeminiCompactionRequest(contents)
+  if (payload.provider === 'google') {
+    const contents = safeParseRequestBody(payload.requestBody)?.contents
+    return Array.isArray(contents) && isGeminiCompactionRequest(contents)
+  }
+  if (payload.provider === 'anthropic') {
+    const body = safeParseRequestBody(payload.requestBody)
+    if (!body || !Array.isArray(body.messages)) return false
+    const normalizedHeaders = payload.headers ? normalizeHeaders(payload.headers) : {}
+    if (isAnthropicSubagent(normalizedHeaders, body.system)) return false
+    return isAnthropicCompactionPromptTurn(body.messages)
+  }
+  return false
 }
 
 export function safeParseRequestBody(

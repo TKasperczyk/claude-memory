@@ -361,9 +361,7 @@ export class SessionInjectionStore {
     }
 
     const sessionId = wire.sessionId
-    const isCompaction =
-      requestedMode === 'compaction'
-      || (requestedMode !== 'replay_only' && wire.isCompactionRequest)
+    const isCompaction = requestedMode === 'compaction' || wire.isCompactionRequest
     const isReplayOnly =
       !isCompaction
       && (requestedMode === 'replay_only' || !wire.eligible || wire.kind === 'noop')

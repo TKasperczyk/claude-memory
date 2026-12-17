@@ -47,17 +47,73 @@ const ANTHROPIC_SYSTEM_MEMORY_SLUG_RE =
   /persistent (?:file-based|auto) memory(?: directory)? at `?[^\r\n`]*\/\.claude\/projects\/([A-Za-z0-9._-]+)\/memory\/?`?/i
 const ANTHROPIC_TOOL_LOADED_ONLY_RE = /^(?:Tool loaded\.?(?:\s+|$))+$/i
 const ANTHROPIC_WEB_SEARCH_SUBREQUEST_RE = /^Perform a web search for the query:/i
+const ANTHROPIC_SUGGESTION_MODE_RE =
+  /^\[SUGGESTION MODE:\s*Suggest what the user might naturally type next\b/i
+const ANTHROPIC_AWAY_RECAP_RE = /^The user stepped away and is coming back\.\s+Recap\b/i
+const ANTHROPIC_COMPACTION_TEXT_ONLY_RE =
+  /^CRITICAL:\s*Respond with TEXT ONLY\.\s*Do NOT call any tools\.[\s\S]{0,800}\bYour task is to create a detailed summary of the conversation so far\b/i
+const ANTHROPIC_COMPACTION_DIRECT_RE =
+  /^Your task is to create a detailed summary of the conversation so far,\s+paying close attention to the user's explicit requests\b/i
 
-/** True iff an Anthropic `messages` list is a single-turn Claude Code internal WebSearch sub-request. */
-export function isAnthropicWebSearchSubrequest(messages: unknown[]): boolean {
-  const nonSystem = messages.filter(m => !(isPlainObject(m) && m.role === 'system'))
-  if (nonSystem.length !== 1) return false
-  const only = nonSystem[0]
-  if (!isPlainObject(only) || only.role !== 'user') return false
-  const { cleanParts } = extractAnthropicMessageText(only.content)
-  if (cleanParts.length === 0) return false
-  const { viewText } = deriveUserPartsView(cleanParts)
-  return ANTHROPIC_WEB_SEARCH_SUBREQUEST_RE.test(viewText.trim())
+function hasAnthropicToolResult(content: unknown): boolean {
+  return Array.isArray(content) && content.some(block => isPlainObject(block) && block.type === 'tool_result')
+}
+
+function isAnthropicSyntheticSideTurnText(trimmedViewText: string): boolean {
+  return (
+    ANTHROPIC_SUGGESTION_MODE_RE.test(trimmedViewText)
+    || ANTHROPIC_AWAY_RECAP_RE.test(trimmedViewText)
+  )
+}
+
+function isAnthropicCompactionPromptText(trimmedViewText: string): boolean {
+  return (
+    ANTHROPIC_COMPACTION_TEXT_ONLY_RE.test(trimmedViewText)
+    || ANTHROPIC_COMPACTION_DIRECT_RE.test(trimmedViewText)
+  )
+}
+
+function extractTrailingPureUserTurn(
+  messages: unknown[]
+): { nonSystemCount: number; viewText: string } | null {
+  let nonSystemCount = 0
+  let lastNonSystem: unknown = null
+  for (const msg of messages) {
+    if (isPlainObject(msg) && msg.role === 'system') continue
+    nonSystemCount += 1
+    lastNonSystem = msg
+  }
+  if (nonSystemCount === 0 || !isPlainObject(lastNonSystem) || lastNonSystem.role !== 'user') {
+    return null
+  }
+  if (hasAnthropicToolResult(lastNonSystem.content)) {
+    return null
+  }
+  const { cleanParts } = extractAnthropicMessageText(lastNonSystem.content)
+  if (cleanParts.length === 0) return null
+  const viewText = deriveUserPartsView(cleanParts).viewText.trim()
+  if (viewText.length === 0) return null
+  return { nonSystemCount, viewText }
+}
+
+/** True iff the trailing Anthropic user turn is a Claude Code inline compaction summarization prompt. */
+export function isAnthropicCompactionPromptTurn(messages: unknown[]): boolean {
+  const trailing = extractTrailingPureUserTurn(messages)
+  return (
+    trailing !== null
+    && trailing.nonSystemCount >= 2
+    && isAnthropicCompactionPromptText(trailing.viewText)
+  )
+}
+
+/** True iff `/v1/memory/observe` should ignore this Anthropic turn (WebSearch, suggestion mode, away recap). */
+export function isAnthropicNonConversationObserveTurn(messages: unknown[]): boolean {
+  const trailing = extractTrailingPureUserTurn(messages)
+  if (!trailing) return false
+  if (trailing.nonSystemCount === 1 && ANTHROPIC_WEB_SEARCH_SUBREQUEST_RE.test(trailing.viewText)) {
+    return true
+  }
+  return isAnthropicSyntheticSideTurnText(trailing.viewText)
 }
 const PLAUSIBLE_CWD_PATH_RE = /^(?:\/|~(?:\/|$)|[A-Za-z]:[\\/])/
 const ANTHROPIC_TEXT_BLOCK_TYPES: ReadonlySet<string> = new Set(['text'])
@@ -170,6 +226,13 @@ function systemMarksSubagent(system: unknown): boolean {
   return texts.some(
     text => /^[ \t]*x-anthropic-billing-header:[^\r\n]*\bcc_is_subagent[ \t]*=[ \t]*true\b/im.test(text)
   )
+}
+
+export function isAnthropicSubagent(
+  normalizedHeaders: Record<string, string>,
+  system: unknown
+): boolean {
+  return SUBAGENT_HEADER_NAMES.some(name => name in normalizedHeaders) || systemMarksSubagent(system)
 }
 
 function metadataSessionId(body: Record<string, unknown>): string | null {
@@ -407,11 +470,18 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     }
   }
 
-  const isSubagent =
-    SUBAGENT_HEADER_NAMES.some(name => name in h)
-    || systemMarksSubagent(body.system)
+  const isSubagent = isAnthropicSubagent(h, body.system)
   const rawReqClass = h['x-claude-code-request-class']
-  const isCompactionRequest = !isSubagent && isAnthropicCompactionHeaders(h)
+  const last = lastNonSystemIdx >= 0 ? messages[lastNonSystemIdx] : null
+  const lastHasToolResult =
+    isPlainObject(last) && last.role === 'user' && hasAnthropicToolResult(last.content)
+  const trimmedTrailingUserView =
+    !lastHasToolResult && lastPromptInfo ? lastPromptInfo.viewText.trim() : ''
+  const isInlineCompactionPrompt =
+    itemCount >= 2
+    && trimmedTrailingUserView.length > 0
+    && isAnthropicCompactionPromptText(trimmedTrailingUserView)
+  const isCompactionRequest = !isSubagent && (isAnthropicCompactionHeaders(h) || isInlineCompactionPrompt)
   const isPostCompaction =
     !isSubagent && !isCompactionRequest && isAnthropicPostCompactionHeaders(h)
 
@@ -432,12 +502,19 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     }
   }
 
-  const isWebSearchSubrequest = isAnthropicWebSearchSubrequest(messages)
+  const isWebSearchSubrequest =
+    itemCount === 1
+    && trimmedTrailingUserView.length > 0
+    && ANTHROPIC_WEB_SEARCH_SUBREQUEST_RE.test(trimmedTrailingUserView)
+  const isSyntheticSideTurn =
+    trimmedTrailingUserView.length > 0
+    && isAnthropicSyntheticSideTurnText(trimmedTrailingUserView)
+  const isSkippedHelperTurn = isWebSearchSubrequest || isSyntheticSideTurn
 
   const outputConfig = isPlainObject(body.output_config) ? body.output_config : null
   const eligibleForFresh =
     !isSubagent
-    && !isWebSearchSubrequest
+    && !isSkippedHelperTurn
     && (rawReqClass === undefined || rawReqClass === 'main')
     && body.stream === true
     && Array.isArray(body.tools)
@@ -453,7 +530,8 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
       anchorsInRequest: collector.anchorsInRequest,
       anchorTargets: collector.anchorTargets,
       itemCount,
-      progressBytes
+      progressBytes,
+      ...(isSkippedHelperTurn ? { skipObserve: true } : {})
     })
   }
 
@@ -473,7 +551,6 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     progressBytes
   }
 
-  const last = lastNonSystemIdx >= 0 ? messages[lastNonSystemIdx] : null
   if (!isPlainObject(last) || last.role !== 'user') {
     return { ...baseEligible, kind: 'replay' }
   }

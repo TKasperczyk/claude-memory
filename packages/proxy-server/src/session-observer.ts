@@ -10,7 +10,7 @@ import {
   type LlmCompletionResponse,
   type LlmTransport
 } from '@claude-memory/core'
-import { isAnthropicWebSearchSubrequest } from './anthropic-parser.js'
+import { isAnthropicNonConversationObserveTurn } from './anthropic-parser.js'
 import {
   DatabasePoolClosedError,
   validateNamespace,
@@ -42,6 +42,7 @@ import { advanceCompactionEpochForSession } from './turn-injector.js'
 import type { VectorIndexCache } from './vector-index.js'
 import type { WireProvider } from './wire-types.js'
 import {
+  detectCompactionFromWire,
   detectPostCompactionFromWire,
   validSessionId,
   type CompactObserveSnapshot
@@ -456,10 +457,37 @@ export class SessionObserver {
     return entry.snapshot
   }
 
+  private peekPayloadSnapshot(namespace: string, payload: ObservePayload): CompactObserveSnapshot | null {
+    if (!payload.snapshotId) return null
+    let validNs: string
+    try {
+      validNs = validateNamespace(namespace)
+    } catch {
+      return null
+    }
+    const entry = this.preparedSnapshots.get(payload.snapshotId)
+    if (!entry) return null
+    if (this.clock.now() - entry.createdAt > this.preparedSnapshotTtlMs) {
+      this.deletePreparedSnapshotEntry(payload.snapshotId)
+      return null
+    }
+    if (entry.namespace !== validNs) return null
+    return entry.snapshot.provider === payload.provider && entry.snapshot.sessionId === payload.sessionId
+      ? entry.snapshot
+      : null
+  }
+
   private takePayloadSnapshot(namespace: string, payload: ObservePayload): CompactObserveSnapshot | null {
     if (!payload.snapshotId) return null
     const snapshot = this.takePreparedSnapshot(namespace, payload.snapshotId)
     return snapshot?.provider === payload.provider && snapshot.sessionId === payload.sessionId ? snapshot : null
+  }
+
+  private isCompactionPayloadWithSnapshot(
+    payload: ObservePayload,
+    snapshot: CompactObserveSnapshot | null
+  ): boolean {
+    return snapshot?.compactionEpoch !== undefined || isCompactionPayload(payload)
   }
 
   private pruneExpiredSnapshots(now: number): void {
@@ -1011,16 +1039,18 @@ export class SessionObserver {
   private appendObservedPayloadToSession(
     observerStore: SqliteSessionObserverStore,
     payload: ObservePayload,
-    now: number
+    now: number,
+    snapshot: CompactObserveSnapshot | null
   ) {
-    // Always consume any cached snapshot even if autoExtract is disabled so it does not leak.
-    const snapshot = this.takePayloadSnapshot(observerStore.namespace, payload)
+    if (snapshot?.skipObserve) {
+      return null
+    }
 
-    // Skip single-turn Claude Code internal WebSearch sub-requests so they never append
-    // synthetic turns or reset the parent session's multi-turn ingest cursor.
+    // Skip Claude Code internal helper turns (WebSearch, suggestion mode, away recap) so
+    // they never append synthetic turns or disturb the parent session's ingest cursor.
     if (payload.provider === 'anthropic') {
       const body = snapshot ? snapshot.requestBody : safeParseRequestBody(payload.requestBody)
-      if (body && Array.isArray(body.messages) && isAnthropicWebSearchSubrequest(body.messages)) {
+      if (body && Array.isArray(body.messages) && isAnthropicNonConversationObserveTurn(body.messages)) {
         return null
       }
     }
@@ -1076,7 +1106,8 @@ export class SessionObserver {
     sessionId: string,
     payload: ObservePayload,
     observerStore: SqliteSessionObserverStore,
-    shouldExtract: boolean
+    shouldExtract: boolean,
+    snapshot: CompactObserveSnapshot | null
   ): Promise<void> {
     if (this.dbPool.isClosed()) return
     const targetProvider = this.resolveCompactionTargetProvider(
@@ -1085,14 +1116,26 @@ export class SessionObserver {
       payload.provider,
       true
     )!
-    const snapshot = this.takePayloadSnapshot(namespace, payload)
     const meta = extractProjectMetaFromPayload(payload, snapshot)
 
     let compactionSourceEpoch: number | undefined
-    // Google may finish a blocked stream without a summary or acknowledge a
-    // fallback request without a snapshot. Let the next summary prefix establish the epoch.
-    if (payload.provider !== 'google'
-      || (payload.assistantText?.trim() && snapshot?.compactionEpoch !== undefined)) {
+    // Prompt-detected compactions (Google and headerless inline Anthropic) require a correlated
+    // prepared snapshot (for CAS expectedEpoch) and completed summary text so partial streams or
+    // delayed raw fallbacks cannot prematurely break retry cache hits or double-bump the epoch.
+    const isHeaderlessAnthropicCompaction =
+      payload.provider === 'anthropic'
+      && payload.isCompaction !== true
+      && !detectCompactionFromWire(payload.path, payload.headers)
+    const canAdvanceEpoch =
+      payload.provider === 'google'
+        ? Boolean(payload.assistantText?.trim() && snapshot?.compactionEpoch !== undefined)
+        : isHeaderlessAnthropicCompaction
+          ? Boolean(
+              snapshot?.compactionEpoch !== undefined
+              && /<\/summary>/i.test(payload.assistantText ?? '')
+            )
+          : true
+    if (canAdvanceEpoch) {
       const advanced = advanceCompactionEpochForSession(this.dbPool.getDb(namespace), {
         sessionId,
         provider: targetProvider,
@@ -1129,16 +1172,23 @@ export class SessionObserver {
       if (this.dbPool.isClosed()) return
       const item = queued[i]!
       const headers = item.headers ?? {}
-      if (isCompactionPayload(item)) {
-        const hasMoreNonCompaction = queued
-          .slice(i + 1)
-          .some(later => !isCompactionPayload(later))
+      const snapshot = this.takePayloadSnapshot(namespace, item)
+      if (snapshot?.skipObserve) {
+        continue
+      }
+      if (this.isCompactionPayloadWithSnapshot(item, snapshot)) {
+        const hasMoreNonCompaction = queued.slice(i + 1).some(later => {
+          const laterSnapshot = this.peekPayloadSnapshot(namespace, later)
+          if (laterSnapshot?.skipObserve) return false
+          return !this.isCompactionPayloadWithSnapshot(later, laterSnapshot)
+        })
         await this.handleCompactionPayloadUnlocked(
           namespace,
           sessionId,
           item,
           observerStore,
-          hasMoreNonCompaction
+          hasMoreNonCompaction,
+          snapshot
         )
         continue
       }
@@ -1153,7 +1203,7 @@ export class SessionObserver {
         )
       }
 
-      this.appendObservedPayloadToSession(observerStore, item, this.clock.now())
+      this.appendObservedPayloadToSession(observerStore, item, this.clock.now(), snapshot)
     }
   }
 
@@ -1168,13 +1218,18 @@ export class SessionObserver {
         dbPool: this.dbPool,
         clock: this.clock
       })
-      if (isCompactionPayload(payload)) {
+      const snapshot = this.takePayloadSnapshot(namespace, payload)
+      if (snapshot?.skipObserve) {
+        return
+      }
+      if (this.isCompactionPayloadWithSnapshot(payload, snapshot)) {
         await this.handleCompactionPayloadUnlocked(
           namespace,
           payload.sessionId,
           payload,
           observerStore,
-          !this.stopped
+          !this.stopped,
+          snapshot
         )
         return
       }
@@ -1190,7 +1245,7 @@ export class SessionObserver {
       }
 
       const now = this.clock.now()
-      const updated = this.appendObservedPayloadToSession(observerStore, payload, now)
+      const updated = this.appendObservedPayloadToSession(observerStore, payload, now, snapshot)
       if (!updated || this.stopped || this.shutdownController.signal.aborted) return
 
       // Respect persisted failure backoff cooldown before triggering marathon extraction.

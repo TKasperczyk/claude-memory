@@ -467,11 +467,25 @@ export async function handlePrepareRoute(
   }
 
   let snapshotId: string | undefined
-  const googleCompaction = provider === 'google' && ctx.mode === 'compaction'
-  if (((mode === 'full' && ctx.mode === 'full') || googleCompaction) && !ctx.invalidJson && ctx.wire) {
-    const snapshot = extractCompactObserveSnapshot(ctx.wire, googleCompaction ? null : ctx.parsedBody, reqPath)
+  const compactionAckSnapshot =
+    ctx.mode === 'compaction'
+    && (provider === 'google' || (provider === 'anthropic' && mode === 'full'))
+  const skipObserveSnapshot =
+    mode === 'full' && ctx.mode === 'replay_only' && ctx.wire?.skipObserve === true
+  if (
+    ((mode === 'full' && ctx.mode === 'full') || compactionAckSnapshot || skipObserveSnapshot)
+    && !ctx.invalidJson
+    && ctx.wire
+  ) {
+    const metadataOnly = compactionAckSnapshot || skipObserveSnapshot
+    const snapshot = extractCompactObserveSnapshot(
+      ctx.wire,
+      metadataOnly ? null : ctx.parsedBody,
+      reqPath
+    )
     if (snapshot) {
-      if (googleCompaction) snapshot.compactionEpoch = ctx.compactionEpoch
+      if (compactionAckSnapshot) snapshot.compactionEpoch = ctx.compactionEpoch
+      if (skipObserveSnapshot) snapshot.skipObserve = true
       const cachedId = observer.putPreparedSnapshot(namespace, snapshot)
       if (cachedId) {
         snapshotId = cachedId

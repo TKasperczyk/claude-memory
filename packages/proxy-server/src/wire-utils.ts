@@ -104,8 +104,10 @@ export interface CompactObserveSnapshot {
   cwd?: string
   portableProject: PortableProject
   isDeltaMode: boolean
-  /** Epoch of a prepared Google compaction, used to correlate its acknowledgement. */
+  /** Epoch of a prepared compaction, used to correlate its acknowledgement. */
   compactionEpoch?: number
+  /** When true, `/observe` drops this turn without appending events or updating the cursor. */
+  skipObserve?: boolean
   /** Compact, sanitized provider payload with text and tool events. */
   requestBody: Record<string, unknown>
   approxChars: number
@@ -293,6 +295,7 @@ export function makeNoopWireResult(
   options: {
     sessionId?: string | null
     isCompactionRequest?: boolean
+    skipObserve?: boolean
     isDeltaMode?: boolean
     previousResponseId?: string
     cwd?: string
@@ -310,6 +313,7 @@ export function makeNoopWireResult(
     provider,
     kind: 'noop',
     isCompactionRequest: options.isCompactionRequest ?? false,
+    ...(options.skipObserve ? { skipObserve: true } : {}),
     isDeltaMode: options.isDeltaMode ?? false,
     ...(options.previousResponseId ? { previousResponseId: options.previousResponseId } : {}),
     sessionId: options.sessionId ?? null,

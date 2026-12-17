@@ -47,6 +47,8 @@ export interface ParsedWireRequest {
   kind: ParsedTurnKind
   isCompactionRequest: boolean
   isPostCompaction?: boolean
+  /** True iff this wire turn is an internal helper/side-turn that `/observe` should ignore. */
+  skipObserve?: boolean
   isDeltaMode: boolean
   previousResponseId?: string
   sessionId: string | null
