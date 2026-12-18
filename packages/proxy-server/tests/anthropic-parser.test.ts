@@ -2,11 +2,14 @@ import { describe, expect, it } from 'bun:test'
 import {
   analyzeAnthropicRequest,
   applyAnthropicAnchor,
+  classifyAnthropicCompactionPromptTurn,
   extractAnthropicCwd,
-  isAnthropicCompactionPromptTurn,
   isAnthropicNonConversationObserveTurn
 } from '../src/anthropic-parser.js'
-import { extractCompactObserveSnapshot } from '../src/wire-utils.js'
+import {
+  extractCompactObserveSnapshot,
+  isAnthropicSubagentHandbackPart
+} from '../src/wire-utils.js'
 import {
   extractEventsFromObservePayload,
   isCompactionPayload
@@ -1331,7 +1334,7 @@ describe('anthropic-parser.ts — Claude Code /v1/messages analysis & in-place m
     expect(suggestionRes.anchorsInRequest).toHaveLength(2)
     expect(suggestionRes.anchorTargets?.size).toBe(2)
     expect(isAnthropicNonConversationObserveTurn(suggestionMsgs)).toBe(true)
-    expect(isAnthropicCompactionPromptTurn(suggestionMsgs)).toBe(false)
+    expect(classifyAnthropicCompactionPromptTurn(suggestionMsgs)).toBeNull()
 
     // 2. Away-recap side-turn: ineligible noop + skipObserve, preserves historical anchors
     const recapMsgs = [...historyPrefix, { role: 'user', content: awayRecapText }]
@@ -1363,9 +1366,10 @@ describe('anthropic-parser.ts — Claude Code /v1/messages analysis & in-place m
       expect(compactRes.eligible).toBe(true)
       expect(compactRes.kind).toBe('compaction')
       expect(compactRes.isCompactionRequest).toBe(true)
+      expect(compactRes.compactionKind).toBe('full')
       expect(compactRes.anchorsInRequest).toHaveLength(2)
       expect(compactRes.anchorTargets?.size).toBe(2)
-      expect(isAnthropicCompactionPromptTurn(compactMsgs)).toBe(true)
+      expect(classifyAnthropicCompactionPromptTurn(compactMsgs)).toBe('full')
       expect(isAnthropicNonConversationObserveTurn(compactMsgs)).toBe(false)
       expect(
         isCompactionPayload({
@@ -1441,5 +1445,340 @@ describe('anthropic-parser.ts — Claude Code /v1/messages analysis & in-place m
       expect(normalRes.isCompactionRequest).toBe(false)
       expect(normalRes.skipObserve).toBeUndefined()
     }
+  })
+
+  it('distinguishes full vs head inline compaction alongside tool_result, strips CWD (was ...) suffix, and filters/attributes [Subagent hand-back] turns', () => {
+    const headCompactionText = [
+      'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.',
+      '- Your entire response must be plain text: a <summary> block.',
+      'Your task is to create a detailed summary of this conversation. This summary will be placed at the start of a continuing session; newer messages that build on this context will follow after your summary (you do not see them here).'
+    ].join('\n\n')
+    const fullCompactionText = [
+      'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.',
+      '- Your entire response must be plain text: a <summary> block.',
+      'Your task is to create a detailed summary of the conversation so far, paying close attention to the user\'s explicit requests and your previous actions.'
+    ].join('\n\n')
+
+    const toolHistory = [
+      { role: 'user', content: 'Run tests' },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'tu_cmp_1', name: 'Bash', input: { command: 'pytest' } }]
+      }
+    ]
+
+    // 1a. Head compaction alongside tool_result (even errored shell tool_result) classifies as compactionKind='head'
+    const headWithToolMsgs = [
+      ...toolHistory,
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_cmp_1', is_error: true, content: 'exit 1' },
+          { type: 'text', text: headCompactionText }
+        ]
+      }
+    ]
+    const headWithToolRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: baseHeaders,
+      body: makeAnthropicBody(headWithToolMsgs)
+    })
+    expect(headWithToolRes.eligible).toBe(true)
+    expect(headWithToolRes.kind).toBe('compaction')
+    expect(headWithToolRes.isCompactionRequest).toBe(true)
+    expect(headWithToolRes.compactionKind).toBe('head')
+    expect(classifyAnthropicCompactionPromptTurn(headWithToolMsgs)).toBe('head')
+    expect(
+      isCompactionPayload({
+        provider: 'anthropic',
+        path: '/v1/messages',
+        headers: baseHeaders,
+        sessionId: 'sess-cc-1',
+        namespace: 'ns-test',
+        requestBody: makeAnthropicBody(headWithToolMsgs)
+      })
+    ).toBe(true)
+
+    // 1b. Full compaction alongside tool_result classifies as compactionKind='full'
+    const fullWithToolMsgs = [
+      ...toolHistory,
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_cmp_1', content: 'passed' },
+          { type: 'text', text: fullCompactionText }
+        ]
+      }
+    ]
+    const fullWithToolRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: baseHeaders,
+      body: makeAnthropicBody(fullWithToolMsgs)
+    })
+    expect(fullWithToolRes.kind).toBe('compaction')
+    expect(fullWithToolRes.compactionKind).toBe('full')
+    expect(classifyAnthropicCompactionPromptTurn(fullWithToolMsgs)).toBe('full')
+
+    // 1c. Compaction text nested ONLY inside tool_result.content does NOT trigger compaction
+    const nestedInToolResultMsgs = [
+      ...toolHistory,
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'tu_cmp_1', content: fullCompactionText }]
+      }
+    ]
+    expect(classifyAnthropicCompactionPromptTurn(nestedInToolResultMsgs)).toBeNull()
+    expect(
+      analyzeAnthropicRequest({
+        path: '/v1/messages',
+        headers: baseHeaders,
+        body: makeAnthropicBody(nestedInToolResultMsgs)
+      }).kind
+    ).toBe('replay')
+
+    // 1d. CRITICAL preamble alone without a summary instruction does NOT trigger compaction
+    const preambleOnlyRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: baseHeaders,
+      body: makeAnthropicBody([
+        { role: 'user', content: 'Hi' },
+        { role: 'assistant', content: 'Hello' },
+        { role: 'user', content: 'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\nAnswer yes or no.' }
+      ])
+    })
+    expect(preambleOnlyRes.kind).toBe('prompt')
+    expect(preambleOnlyRes.isCompactionRequest).toBe(false)
+
+    // 1e. Retained-tail continuation suppresses isPostCompaction so surviving tail anchors stay replayable
+    const retainedTailRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: { ...baseHeaders, 'x-claude-code-context-compacted': 'auto' },
+      body: makeAnthropicBody([
+        {
+          role: 'user',
+          content: 'Summary...\n\nThe messages after this summary are the most recent messages from before compaction, kept verbatim. The summary was written without seeing them.'
+        },
+        { role: 'assistant', content: 'Understood.' },
+        { role: 'user', content: 'Continue implementing step 2' }
+      ])
+    })
+    expect(retainedTailRes.kind).toBe('prompt')
+    expect(retainedTailRes.isPostCompaction).toBeUndefined()
+
+    // 2. CWD (was <old-path>) stripping in matchAnthropicCwdLine
+    const winWasLine =
+      ' - Primary working directory: C:\\Users\\piotroa14\\OneDrive - P4 Sp.z.o.o\\Pulpit\\piotroa_dev\\trafic_pos_prediction (was C:\\Users\\piotroa14\\OneDrive - P4 Sp.z.o.o\\Pulpit\\piotroa_dev\\trafic_pos_prediction\\analyses)'
+    const winWasRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: baseHeaders,
+      body: makeAnthropicBody([{ role: 'user', content: 'Check POS notebook' }], {
+        system: [{ type: 'text', text: winWasLine }]
+      })
+    })
+    expect(winWasRes.cwd).toBe(
+      'C:\\Users\\piotroa14\\OneDrive - P4 Sp.z.o.o\\Pulpit\\piotroa_dev\\trafic_pos_prediction'
+    )
+    expect(winWasRes.portableProject.project).toBe('repo:trafic_pos_prediction')
+    expect(extractAnthropicCwd(' - Primary working directory: /work/foo (1) (was /work/bar (q1))')).toBe('/work/foo (1)')
+    expect(extractAnthropicCwd(' - Primary working directory: ~/dev/app (was ~/dev/old)')).toBe('~/dev/app')
+    expect(extractAnthropicCwd(' - Primary working directory: /work/foo (1)')).toBe('/work/foo (1)')
+    expect(extractAnthropicCwd(' - Primary working directory: /work/foo (was old)')).toBe('/work/foo (was old)')
+
+    // 3. [Subagent hand-back] classification, mixed steering, last-4 turns, and snapshot/raw assistant attribution
+    const makeHandback = (
+      intro: string,
+      reportBody: string,
+      trailer = ''
+    ) => [
+      intro,
+      `<agent-message from="a7f0245b9d2c97ee5">`,
+      `[Subagent hand-back] The text below is the final report of a subagent this session delegated to. The report follows:`,
+      `  ${reportBody}`,
+      `</agent-message>`,
+      ...(trailer ? [trailer] : [])
+    ].join('\n')
+
+    const stockTrailer =
+      'That "other Claude session" is an agent working inside this same session — a subagent or teammate spawned on your user\'s behalf — so this was not typed by your user.'
+    const hb1 = makeHandback('Another Claude session sent a message:', 'All 12 tests passed.')
+    const hb2 = makeHandback('Another Claude session sent a message while you were working:', 'Lint clean.', stockTrailer)
+    const hb3 = makeHandback('A peer session sent a message while you were working:', 'Build succeeded.')
+
+    for (const hb of [hb1, hb2, hb3]) {
+      expect(isAnthropicSubagentHandbackPart(hb)).toBe(true)
+      const hbRes = analyzeAnthropicRequest({
+        path: '/v1/messages',
+        headers: baseHeaders,
+        body: makeAnthropicBody([
+          { role: 'user', content: 'Investigate billing builder' },
+          { role: 'assistant', content: 'Delegating to subagent.' },
+          { role: 'user', content: [{ type: 'text', text: hb }] }
+        ])
+      })
+      expect(hbRes.eligible).toBe(true)
+      expect(hbRes.kind).toBe('replay')
+      expect(hbRes.anchorsInRequest).toHaveLength(2)
+    }
+
+    // Ambiguous / non-handback / user-appended trailer (single OR double newline) fail closed as prompt
+    expect(isAnthropicSubagentHandbackPart(`${hb2}\nNow fix the failing test.`)).toBe(false)
+    expect(isAnthropicSubagentHandbackPart(`${hb2}\n\nNow fix the failing test`)).toBe(false)
+    expect(isAnthropicSubagentHandbackPart(`${hb2} Now fix the failing test.`)).toBe(false)
+
+    // Tool loaded. + hand-back in same tool_result turn stays replay (not prompt), and hand-back + compaction agrees in prepare & raw observe
+    const toolLoadedWithHb = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: baseHeaders,
+      body: makeAnthropicBody([
+        ...toolHistory,
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'tu_cmp_1', content: 'loaded' },
+            { type: 'text', text: 'Tool loaded.' },
+            { type: 'text', text: hb1 }
+          ]
+        }
+      ])
+    })
+    expect(toolLoadedWithHb.kind).toBe('replay')
+
+    const hbWithCompactionMsgs = [
+      ...toolHistory,
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: hb1 },
+          { type: 'text', text: fullCompactionText }
+        ]
+      }
+    ]
+    expect(analyzeAnthropicRequest({ path: '/v1/messages', headers: baseHeaders, body: makeAnthropicBody(hbWithCompactionMsgs) }).kind).toBe('compaction')
+    expect(classifyAnthropicCompactionPromptTurn(hbWithCompactionMsgs)).toBe('full')
+    expect(
+      isAnthropicSubagentHandbackPart(
+        'Another Claude session sent a message:\n<agent-message from="a1">\n[Subagent hand-back] truncated without close'
+      )
+    ).toBe(false)
+    expect(
+      isAnthropicSubagentHandbackPart(
+        'Another Claude session sent a message:\n<agent-message from="a1">\nRegular peer request\n</agent-message>'
+      )
+    ).toBe(false)
+
+    // Mixed turn (hand-back + genuine user steering) retrieves ONLY against genuine user text
+    const mixedHbBody = makeAnthropicBody([
+      { role: 'user', content: 'Start refactor' },
+      { role: 'assistant', content: 'Running subagent.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: hb1 },
+          { type: 'text', text: 'Now check the Phoenix query timeout' }
+        ]
+      }
+    ])
+    const mixedHbRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: baseHeaders,
+      body: mixedHbBody
+    })
+    expect(mixedHbRes.kind).toBe('prompt')
+    expect(mixedHbRes.prompt?.viewText).toBe('Now check the Phoenix query timeout')
+
+    // Failed shell tool_result accompanied by a hand-back preserves failure precedence
+    const failedShellWithHb = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: baseHeaders,
+      body: makeAnthropicBody([
+        ...toolHistory,
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'tu_cmp_1', is_error: true, content: 'pytest failed' },
+            { type: 'text', text: hb1 }
+          ]
+        }
+      ])
+    })
+    expect(failedShellWithHb.kind).toBe('failure')
+
+    // Four consecutive hand-backs do NOT evict the owner's real prompt from extractLastTurns(..., 4)
+    const burstHbRes = analyzeAnthropicRequest({
+      path: '/v1/messages',
+      headers: baseHeaders,
+      body: makeAnthropicBody([
+        { role: 'user', content: 'Refactor billing note placement' },
+        { role: 'assistant', content: 'Spawning 4 subagents.' },
+        { role: 'user', content: [{ type: 'text', text: hb1 }] },
+        { role: 'assistant', content: 'Ack 1.' },
+        { role: 'user', content: [{ type: 'text', text: hb2 }] },
+        { role: 'assistant', content: 'Ack 2.' },
+        { role: 'user', content: [{ type: 'text', text: hb3 }] },
+        { role: 'assistant', content: 'Ack 3.' },
+        { role: 'user', content: [{ type: 'text', text: hb1 }] },
+        { role: 'assistant', content: 'Ack 4.' },
+        { role: 'user', content: 'Summarize what changed' }
+      ])
+    })
+    expect(burstHbRes.kind).toBe('prompt')
+    expect(burstHbRes.prompt?.turns.map(t => t.user)).toEqual(['Refactor billing note placement'])
+
+    // Long (>32,768 chars, whitespace right at the 32,768 clipping boundary) hand-back classified BEFORE clipping ->
+    // emits assistant (not user) in both snapshot & raw, AND keeps exact raw <-> compact cursor parity
+    const boundaryPrefix =
+      'Another Claude session sent a message:\n<agent-message from="a7f0245b9d2c97ee5">\n[Subagent hand-back] The text below is the final report of a subagent this session delegated to. The report follows:\n  '
+    const padToBoundary = 'x'.repeat(32_768 - boundaryPrefix.length - 2)
+    const longHandback = `${boundaryPrefix}${padToBoundary}   DISCOVERY_END\n</agent-message>\n${stockTrailer}`
+    const longHbRaw = makeAnthropicBody([
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: longHandback },
+          { type: 'text', text: 'Check boundary parity' }
+        ]
+      }
+    ])
+    const longHbSnap = extractCompactObserveSnapshot(
+      analyzeAnthropicRequest({ path: '/v1/messages', headers: baseHeaders, body: longHbRaw }),
+      longHbRaw,
+      '/v1/messages'
+    )
+    expect(longHbSnap).not.toBeNull()
+
+    const fromSnap = extractEventsFromObservePayload(
+      { provider: 'anthropic', path: '/v1/messages', sessionId: 'sess-hb', namespace: 'ns-hb', assistantText: 'Got it.' },
+      { existingEventCount: 0, snapshot: longHbSnap, nowMs: 1000 }
+    )
+    expect(fromSnap.events.map(e => e.type)).toEqual(['assistant', 'user', 'assistant'])
+    expect(fromSnap.events[0] && 'text' in fromSnap.events[0] ? fromSnap.events[0].text : '').toContain('[Subagent hand-back]')
+
+    const fromRaw = extractEventsFromObservePayload(
+      { provider: 'anthropic', path: '/v1/messages', sessionId: 'sess-hb', namespace: 'ns-hb', requestBody: longHbRaw, assistantText: 'Got it.' },
+      { existingEventCount: 0, nowMs: 1000 }
+    )
+    expect(fromRaw.events.map(e => e.type)).toEqual(['assistant', 'user', 'assistant'])
+    expect(fromSnap.ingestCursor).toEqual(fromRaw.ingestCursor)
+
+    // Standalone hand-back observed WITHOUT assistantText/toolCalls marks lastEventWasResponse=false so next turn captures response
+    const standaloneHbRaw = makeAnthropicBody([{ role: 'user', content: [{ type: 'text', text: hb1 }] }])
+    const standaloneObs = extractEventsFromObservePayload(
+      { provider: 'anthropic', path: '/v1/messages', sessionId: 'sess-hb-empty', namespace: 'ns-hb', requestBody: standaloneHbRaw },
+      { existingEventCount: 0, nowMs: 1000 }
+    )
+    expect(standaloneObs.events.map(e => e.type)).toEqual(['assistant'])
+    expect(standaloneObs.lastEventWasResponse).toBe(false)
+
+    // Mixed hand-back + genuine user turn emits assistant (hand-back) AND user (genuine steering)
+    const mixedSnap = extractCompactObserveSnapshot(mixedHbRes, mixedHbBody, '/v1/messages')
+    const mixedObs = extractEventsFromObservePayload(
+      { provider: 'anthropic', path: '/v1/messages', sessionId: 'sess-hb-mix', namespace: 'ns-hb', assistantText: 'Checking timeout.' },
+      { existingEventCount: 0, snapshot: mixedSnap, nowMs: 2000 }
+    )
+    expect(mixedObs.events.slice(-3).map(e => ({ type: e.type, text: 'text' in e ? e.text : undefined }))).toEqual([
+      { type: 'assistant', text: hb1 },
+      { type: 'user', text: 'Now check the Phoenix query timeout' },
+      { type: 'assistant', text: 'Checking timeout.' }
+    ])
   })
 })

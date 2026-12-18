@@ -1,5 +1,6 @@
 import { deriveUserPartsView, isPlainObject, normalizePortableProject } from '@claude-memory/core'
 import type {
+  CompactionKind,
   ParsedAnchor,
   ParsedFailureInfo,
   ParsedPromptInfo,
@@ -20,6 +21,7 @@ import {
   makeNoopWireResult,
   normalizeHeaders,
   normalizeWirePath,
+  partitionAnthropicUserParts,
   resolveWireSessionId,
   validSessionId,
   type AnchorTargetIndex,
@@ -50,10 +52,17 @@ const ANTHROPIC_WEB_SEARCH_SUBREQUEST_RE = /^Perform a web search for the query:
 const ANTHROPIC_SUGGESTION_MODE_RE =
   /^\[SUGGESTION MODE:\s*Suggest what the user might naturally type next\b/i
 const ANTHROPIC_AWAY_RECAP_RE = /^The user stepped away and is coming back\.\s+Recap\b/i
-const ANTHROPIC_COMPACTION_TEXT_ONLY_RE =
+const ANTHROPIC_COMPACTION_FULL_TEXT_ONLY_RE =
   /^CRITICAL:\s*Respond with TEXT ONLY\.\s*Do NOT call any tools\.[\s\S]{0,800}\bYour task is to create a detailed summary of the conversation so far\b/i
-const ANTHROPIC_COMPACTION_DIRECT_RE =
+const ANTHROPIC_COMPACTION_FULL_DIRECT_RE =
   /^Your task is to create a detailed summary of the conversation so far,\s+paying close attention to the user's explicit requests\b/i
+const ANTHROPIC_COMPACTION_HEAD_TEXT_ONLY_RE =
+  /^CRITICAL:\s*Respond with TEXT ONLY\.\s*Do NOT call any tools\.[\s\S]{0,800}\bYour task is to create a detailed summary of this conversation\.\s+This summary will be placed at the start of a continuing session\b/i
+const ANTHROPIC_COMPACTION_HEAD_DIRECT_RE =
+  /^Your task is to create a detailed summary of this conversation\.\s+This summary will be placed at the start of a continuing session\b/i
+const ANTHROPIC_RETAINED_TAIL_CONTINUATION_RE =
+  /The messages after this summary are the most recent messages from before compaction,\s+kept verbatim\./i
+const ANTHROPIC_CWD_WAS_MARKER = ' (was '
 
 function hasAnthropicToolResult(content: unknown): boolean {
   return Array.isArray(content) && content.some(block => isPlainObject(block) && block.type === 'tool_result')
@@ -66,15 +75,32 @@ function isAnthropicSyntheticSideTurnText(trimmedViewText: string): boolean {
   )
 }
 
-function isAnthropicCompactionPromptText(trimmedViewText: string): boolean {
-  return (
-    ANTHROPIC_COMPACTION_TEXT_ONLY_RE.test(trimmedViewText)
-    || ANTHROPIC_COMPACTION_DIRECT_RE.test(trimmedViewText)
-  )
+function classifyAnthropicCompactionPromptText(trimmedViewText: string): CompactionKind | null {
+  if (
+    ANTHROPIC_COMPACTION_FULL_TEXT_ONLY_RE.test(trimmedViewText)
+    || ANTHROPIC_COMPACTION_FULL_DIRECT_RE.test(trimmedViewText)
+  ) {
+    return 'full'
+  }
+  if (
+    ANTHROPIC_COMPACTION_HEAD_TEXT_ONLY_RE.test(trimmedViewText)
+    || ANTHROPIC_COMPACTION_HEAD_DIRECT_RE.test(trimmedViewText)
+  ) {
+    return 'head'
+  }
+  return null
 }
 
-function extractTrailingPureUserTurn(
-  messages: unknown[]
+function isAnthropicRetainedTailContinuation(nonSystemMessages: unknown[]): boolean {
+  const first = nonSystemMessages[0]
+  if (!isPlainObject(first) || first.role !== 'user') return false
+  const { cleanText } = extractAnthropicMessageText(first.content)
+  return ANTHROPIC_RETAINED_TAIL_CONTINUATION_RE.test(cleanText)
+}
+
+function extractTrailingUserTurn(
+  messages: unknown[],
+  options: { allowToolResult: boolean }
 ): { nonSystemCount: number; viewText: string } | null {
   let nonSystemCount = 0
   let lastNonSystem: unknown = null
@@ -86,29 +112,28 @@ function extractTrailingPureUserTurn(
   if (nonSystemCount === 0 || !isPlainObject(lastNonSystem) || lastNonSystem.role !== 'user') {
     return null
   }
-  if (hasAnthropicToolResult(lastNonSystem.content)) {
+  if (!options.allowToolResult && hasAnthropicToolResult(lastNonSystem.content)) {
     return null
   }
   const { cleanParts } = extractAnthropicMessageText(lastNonSystem.content)
   if (cleanParts.length === 0) return null
-  const viewText = deriveUserPartsView(cleanParts).viewText.trim()
+  const { humanParts } = partitionAnthropicUserParts(cleanParts)
+  if (humanParts.length === 0) return null
+  const viewText = deriveUserPartsView(humanParts).viewText.trim()
   if (viewText.length === 0) return null
   return { nonSystemCount, viewText }
 }
 
-/** True iff the trailing Anthropic user turn is a Claude Code inline compaction summarization prompt. */
-export function isAnthropicCompactionPromptTurn(messages: unknown[]): boolean {
-  const trailing = extractTrailingPureUserTurn(messages)
-  return (
-    trailing !== null
-    && trailing.nonSystemCount >= 2
-    && isAnthropicCompactionPromptText(trailing.viewText)
-  )
+/** Classifies a Claude Code inline compaction summarization turn as `'full'` or `'head'` (partial). */
+export function classifyAnthropicCompactionPromptTurn(messages: unknown[]): CompactionKind | null {
+  const trailing = extractTrailingUserTurn(messages, { allowToolResult: true })
+  if (!trailing || trailing.nonSystemCount < 2) return null
+  return classifyAnthropicCompactionPromptText(trailing.viewText)
 }
 
 /** True iff `/v1/memory/observe` should ignore this Anthropic turn (WebSearch, suggestion mode, away recap). */
 export function isAnthropicNonConversationObserveTurn(messages: unknown[]): boolean {
-  const trailing = extractTrailingPureUserTurn(messages)
+  const trailing = extractTrailingUserTurn(messages, { allowToolResult: false })
   if (!trailing) return false
   if (trailing.nonSystemCount === 1 && ANTHROPIC_WEB_SEARCH_SUBREQUEST_RE.test(trailing.viewText)) {
     return true
@@ -177,6 +202,19 @@ function extractTaggedBlocksLinear(text: string, tagName: string): string[] {
   return blocks
 }
 
+function stripAnthropicCwdWasSuffix(candidate: string): string {
+  const trimmed = candidate.trim()
+  if (!trimmed.endsWith(')')) return trimmed
+  const markerIdx = trimmed.lastIndexOf(ANTHROPIC_CWD_WAS_MARKER)
+  if (markerIdx <= 0) return trimmed
+  const currentPath = trimmed.slice(0, markerIdx).trim()
+  const previousPath = trimmed.slice(markerIdx + ANTHROPIC_CWD_WAS_MARKER.length, -1).trim()
+  if (!PLAUSIBLE_CWD_PATH_RE.test(currentPath) || !PLAUSIBLE_CWD_PATH_RE.test(previousPath)) {
+    return trimmed
+  }
+  return currentPath
+}
+
 function matchAnthropicCwdLine(
   text: string,
   options: { requirePrimaryLabel: boolean; requirePlausiblePath: boolean }
@@ -187,8 +225,9 @@ function matchAnthropicCwdLine(
     : [ANTHROPIC_PRIMARY_CWD_LINE_RE, ANTHROPIC_FALLBACK_CWD_LINE_RE]
   for (const re of patterns) {
     const match = re.exec(text)
-    const candidate = match?.[1]?.trim()
-    if (!candidate) continue
+    const rawCandidate = match?.[1]?.trim()
+    if (!rawCandidate) continue
+    const candidate = stripAnthropicCwdWasSuffix(rawCandidate)
     if (options.requirePlausiblePath && !PLAUSIBLE_CWD_PATH_RE.test(candidate)) continue
     return candidate
   }
@@ -432,6 +471,7 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     cleanText: string
     viewText: string
     isPeerMessage: boolean
+    onlySubagentHandback: boolean
     anchorKey: string
     occurrenceIdx: number
   } | null = null
@@ -444,12 +484,18 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     if (cleanText.length > 0) {
       const anchor = collector.addPromptAnchor(cleanText, msg)
       if (i === lastNonSystemIdx) {
-        const { viewText, isPeerMessage } = deriveUserPartsView(cleanParts)
+        const { humanParts, handbackParts } = partitionAnthropicUserParts(cleanParts)
+        const { viewText, isPeerMessage } =
+          humanParts.length > 0
+            ? deriveUserPartsView(humanParts)
+            : { viewText: '', isPeerMessage: false }
+        const onlySubagentHandback = handbackParts.length > 0 && viewText.trim().length === 0
         lastPromptInfo = {
           rawText,
           cleanText,
           viewText,
           isPeerMessage,
+          onlySubagentHandback,
           anchorKey: anchor.anchorKey,
           occurrenceIdx: anchor.occurrenceIdx
         }
@@ -475,15 +521,21 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
   const last = lastNonSystemIdx >= 0 ? messages[lastNonSystemIdx] : null
   const lastHasToolResult =
     isPlainObject(last) && last.role === 'user' && hasAnthropicToolResult(last.content)
-  const trimmedTrailingUserView =
-    !lastHasToolResult && lastPromptInfo ? lastPromptInfo.viewText.trim() : ''
-  const isInlineCompactionPrompt =
-    itemCount >= 2
-    && trimmedTrailingUserView.length > 0
-    && isAnthropicCompactionPromptText(trimmedTrailingUserView)
-  const isCompactionRequest = !isSubagent && (isAnthropicCompactionHeaders(h) || isInlineCompactionPrompt)
+  const trimmedLastUserView = lastPromptInfo ? lastPromptInfo.viewText.trim() : ''
+  const trimmedTrailingPureUserView = !lastHasToolResult ? trimmedLastUserView : ''
+  const inlineCompactionKind =
+    itemCount >= 2 && trimmedLastUserView.length > 0
+      ? classifyAnthropicCompactionPromptText(trimmedLastUserView)
+      : null
+  const isCompactionRequest =
+    !isSubagent && (isAnthropicCompactionHeaders(h) || inlineCompactionKind !== null)
+  const retainedTailContinuation =
+    !isSubagent && !isCompactionRequest && isAnthropicRetainedTailContinuation(nonSystemMessages)
   const isPostCompaction =
-    !isSubagent && !isCompactionRequest && isAnthropicPostCompactionHeaders(h)
+    !isSubagent
+    && !isCompactionRequest
+    && !retainedTailContinuation
+    && isAnthropicPostCompactionHeaders(h)
 
   if (isCompactionRequest) {
     return {
@@ -491,6 +543,7 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
       provider: 'anthropic',
       kind: 'compaction',
       isCompactionRequest: true,
+      ...(inlineCompactionKind ? { compactionKind: inlineCompactionKind } : {}),
       isDeltaMode: false,
       sessionId: resolvedSessionId,
       ...(cwd ? { cwd } : {}),
@@ -504,11 +557,11 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
 
   const isWebSearchSubrequest =
     itemCount === 1
-    && trimmedTrailingUserView.length > 0
-    && ANTHROPIC_WEB_SEARCH_SUBREQUEST_RE.test(trimmedTrailingUserView)
+    && trimmedTrailingPureUserView.length > 0
+    && ANTHROPIC_WEB_SEARCH_SUBREQUEST_RE.test(trimmedTrailingPureUserView)
   const isSyntheticSideTurn =
-    trimmedTrailingUserView.length > 0
-    && isAnthropicSyntheticSideTurnText(trimmedTrailingUserView)
+    trimmedTrailingPureUserView.length > 0
+    && isAnthropicSyntheticSideTurnText(trimmedTrailingPureUserView)
   const isSkippedHelperTurn = isWebSearchSubrequest || isSyntheticSideTurn
 
   const outputConfig = isPlainObject(body.output_config) ? body.output_config : null
@@ -540,6 +593,7 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
     provider: 'anthropic' as const,
     isCompactionRequest: false as const,
     ...(isPostCompaction ? { isPostCompaction: true } : {}),
+    ...(retainedTailContinuation ? { isRetainedTailContinuation: true } : {}),
     isDeltaMode: false as const,
     sessionId: resolvedSessionId,
     ...(cwd ? { cwd } : {}),
@@ -588,7 +642,7 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
       // real accompanying user steering text and all collected anchors.
       if (
         !lastPromptInfo
-        || ANTHROPIC_TOOL_LOADED_ONLY_RE.test(lastPromptInfo.cleanText.trim())
+        || ANTHROPIC_TOOL_LOADED_ONLY_RE.test(lastPromptInfo.viewText.trim())
         || lastPromptInfo.viewText.trim().length === 0
       ) {
         return { ...baseEligible, kind: 'replay' }
@@ -597,6 +651,9 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
   }
 
   if (lastPromptInfo) {
+    if (lastPromptInfo.onlySubagentHandback) {
+      return { ...baseEligible, kind: 'replay' }
+    }
     const prompt: ParsedPromptInfo = {
       cleanText: lastPromptInfo.cleanText,
       rawText: lastPromptInfo.rawText,
@@ -608,7 +665,8 @@ export function analyzeAnthropicRequest(params: WireAnalyzeParams): AnalyzedWire
         isUser: msg => msg.role === 'user',
         isAssistant: msg => msg.role === 'assistant',
         extractCleanText: msg => extractAnthropicMessageText(msg.content).cleanText,
-        extractUserParts: msg => extractAnthropicMessageText(msg.content).cleanParts
+        extractUserParts: msg =>
+          partitionAnthropicUserParts(extractAnthropicMessageText(msg.content).cleanParts).humanParts
       })
     }
     return { ...baseEligible, kind: 'prompt', prompt }

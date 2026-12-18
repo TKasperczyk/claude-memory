@@ -4711,4 +4711,315 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
     expect(readSession()?.compaction_epoch).toBe(1)
     expect(JSON.parse(readSession()?.events_json ?? '[]')).toHaveLength(turn1Events.length)
   })
+
+  it('preserves surviving anchors across head/partial compaction and replays + assistant-attributes standalone [Subagent hand-back] turns', async () => {
+    const tmpDir = makeTempDir()
+    const dbDir = path.join(tmpDir, 'data')
+    fs.mkdirSync(dbDir, { recursive: true, mode: 0o700 })
+
+    let embedCalls = 0
+    let rerankCalls = 0
+    const server = createSidecarServer(
+      loadProxyServerConfig({
+        MEMORY_DATA_DIR: dbDir,
+        MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+        EMBEDDING_BASE_URL: 'https://api.deepinfra.com/v1/openai',
+        EMBEDDING_MODEL: 'Qwen/Qwen3-Embedding-8B',
+        EMBEDDING_API_KEY: 'sk-di-server-only'
+      }),
+      {
+        llm: {
+          async complete(req) {
+            const toolName = req.tools?.[0]?.name
+            if (toolName === 'emit_reranked_memories') {
+              rerankCalls += 1
+              return {
+                toolUse: { name: 'emit_reranked_memories', input: { selectedIndices: [0] } },
+                usage: { inputTokens: 40, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+                stopReason: 'tool_use'
+              }
+            }
+            return {
+              toolUse: { name: toolName ?? 'emit_memories', input: { memories: [] } },
+              usage: { inputTokens: 40, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+              stopReason: 'tool_use'
+            }
+          }
+        },
+        fetchFn: async (_input, init) => {
+          embedCalls += 1
+          const text = JSON.parse(String(init?.body ?? '{}')).input?.[0] ?? ''
+          const basisIdx = String(text).includes('Greenplum') ? 1 : 0
+          return Response.json({ data: [{ index: 0, embedding: unitBasis(basisIdx) }] })
+        }
+      }
+    )
+    runningServers.push(server)
+
+    const ns = 'ns_head_hb'
+    const sid = 'sess-head-hb-1'
+    const adapters = createNamespaceAdapters({
+      namespace: ns,
+      dbPool: server.dbPool,
+      vectorCache: server.vectorCache,
+      embeddingDim: DEFAULT_SERVER_EMBEDDING_DIM
+    })
+    await adapters.store.insert({
+      id: 'mem-anchor-a',
+      type: 'discovery',
+      what: 'Tekton pipeline deploys to prod-ai via ArgoCD sync',
+      where: 'deploy.yaml',
+      evidence: 'probe',
+      confidence: 'verified',
+      scope: 'global',
+      project: '',
+      sourceSessionId: 'sess-prior',
+      timestamp: 1000,
+      embedding: unitBasis(0)
+    })
+    await adapters.store.insert({
+      id: 'mem-anchor-b',
+      type: 'discovery',
+      what: 'Greenplum least() ignores NULL arguments when bucketing scores',
+      where: 'scores.sql',
+      evidence: 'probe',
+      confidence: 'verified',
+      scope: 'global',
+      project: '',
+      sourceSessionId: 'sess-prior',
+      timestamp: 2000,
+      embedding: unitBasis(1)
+    })
+
+    const sendPrepare = (messages: unknown[], extraWireHeaders: Record<string, string> = {}) =>
+      server.handleRequest(new Request('http://localhost/v1/memory/prepare', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+          'X-Memory-Namespace': ns,
+          'X-Memory-Wire-Format': 'raw',
+          'X-Memory-Provider': 'anthropic',
+          'X-Memory-Path': '/v1/messages',
+          'X-Memory-Session-Id': sid,
+          'X-Memory-Headers': JSON.stringify({ 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.352', ...extraWireHeaders })
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          stream: true,
+          tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+          system: [{
+            type: 'text',
+            text: ' - Primary working directory: C:\\Users\\dev\\trafic_pos_prediction (was C:\\Users\\dev\\trafic_pos_prediction\\analyses)'
+          }],
+          messages
+        })
+      }))
+
+    const sendObserve = (payload: Record<string, unknown>) =>
+      server.handleRequest(new Request('http://localhost/v1/memory/observe', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+          'X-Memory-Namespace': ns
+        },
+        body: JSON.stringify({
+          provider: 'anthropic',
+          path: '/v1/messages',
+          sessionId: sid,
+          ...payload
+        })
+      }))
+
+    const waitObserver = async () => {
+      for (let i = 0; i < 40 && server.observer.pendingCount() > 0; i += 1) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+    }
+
+    const db = server.dbPool.getDb(ns)
+    const readSession = () =>
+      db
+        .query<{ compaction_epoch: number; project: string | null; events_json: string }, [string, string]>(
+          'SELECT compaction_epoch, project, events_json FROM active_sessions WHERE session_id = ? AND provider = ?'
+        )
+        .get(sid, 'anthropic')
+
+    // Turn 1: Inject anchor A + verify (was ...) stripped to repo:trafic_pos_prediction
+    const msgA = { role: 'user', content: [{ type: 'text', text: 'Check Tekton deploy pipeline' }] }
+    const res1 = await sendPrepare([msgA])
+    expect(res1.status).toBe(200)
+    expect(JSON.parse(res1.headers.get('X-Memory-Injected-Ids') || '[]')).toEqual(['mem-anchor-a'])
+    const snap1 = res1.headers.get('X-Memory-Snapshot-Id')!
+    expect((await sendObserve({ snapshotId: snap1, assistantText: 'Checked Tekton.' })).status).toBe(202)
+    await waitObserver()
+    expect(readSession()?.project).toBe('repo:trafic_pos_prediction')
+
+    // Turn 2: Inject anchor B
+    const msgB = { role: 'user', content: [{ type: 'text', text: 'Fix Greenplum least() NULL bucket bug' }] }
+    const res2 = await sendPrepare([
+      msgA,
+      { role: 'assistant', content: [{ type: 'text', text: 'Checked Tekton.' }] },
+      msgB
+    ])
+    expect(res2.status).toBe(200)
+    expect(JSON.parse(res2.headers.get('X-Memory-Injected-Ids') || '[]')).toEqual(['mem-anchor-b'])
+    const body2 = JSON.parse(await res2.text()) as { messages: Array<{ content: Array<{ text: string }> }> }
+    const injectedBText = body2.messages[2]!.content[0]!.text
+    expect(injectedBText).toContain('<prior-knowledge>')
+    expect((await sendObserve({ snapshotId: res2.headers.get('X-Memory-Snapshot-Id'), assistantText: 'Fixed Greenplum.' })).status).toBe(202)
+    await waitObserver()
+
+    const embedsBeforeHead = embedCalls
+    const reranksBeforeHead = rerankCalls
+    const eventsBeforeHead = JSON.parse(readSession()?.events_json ?? '[]') as Array<{ type: string; text?: string }>
+
+    // Turn 3: Head/partial compaction alongside a tool_result -> replays A & B, 0 retrieval,
+    // and completed </summary> observe MUST NOT bump compaction_epoch or pollute events_json
+    const headCompactRes = await sendPrepare([
+      msgA,
+      { role: 'assistant', content: [{ type: 'text', text: 'Checked Tekton.' }] },
+      msgB,
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_h1', name: 'Read', input: { path: 'scores.sql' } }] },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_h1', content: 'SELECT least(a, 19)' },
+          {
+            type: 'text',
+            text: [
+              'CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.',
+              '- Your entire response must be plain text: a <summary> block.',
+              'Your task is to create a detailed summary of this conversation. This summary will be placed at the start of a continuing session; newer messages that build on this context will follow after your summary (you do not see them here).'
+            ].join('\n\n')
+          }
+        ]
+      }
+    ])
+    expect(headCompactRes.status).toBe(200)
+    expect(headCompactRes.headers.get('X-Memory-Kind')).toBe('compaction')
+    const headSnap = headCompactRes.headers.get('X-Memory-Snapshot-Id')
+    expect(headSnap).toBeTruthy()
+    expect(embedCalls).toBe(embedsBeforeHead)
+    expect(rerankCalls).toBe(reranksBeforeHead)
+
+    expect((await sendObserve({ snapshotId: headSnap, assistantText: '<summary>Summarized Turn 1.</summary>' })).status).toBe(202)
+    await waitObserver()
+    expect(readSession()?.compaction_epoch).toBe(0)
+    expect(JSON.parse(readSession()?.events_json ?? '[]')).toHaveLength(eventsBeforeHead.length)
+
+    // Turn 4: Retained-tail continuation keeping msgB verbatim (+ post-compaction header) ->
+    // partial-prunes A while keeping epoch 0 and replaying surviving anchor B byte-for-byte,
+    // AND standalone [Subagent hand-back] skips retrieval while attributing as assistant in /observe
+    const handbackText = [
+      'Another Claude session sent a message:',
+      '<agent-message from="a90ae0445a849887f">',
+      '[Subagent hand-back] The text below is the final report of a subagent this session delegated to. The report follows:',
+      '  Verified scores.sql NULL bucketing fix on staging.',
+      '</agent-message>'
+    ].join('\n')
+    const contHandbackRes = await sendPrepare(
+      [
+        {
+          role: 'user',
+          content: [{
+            type: 'text',
+            text: 'Summary of Turn 1.\n\nThe messages after this summary are the most recent messages from before compaction, kept verbatim. The summary was written without seeing them.'
+          }]
+        },
+        { role: 'assistant', content: [{ type: 'text', text: 'Continuing.' }] },
+        msgB,
+        { role: 'assistant', content: [{ type: 'text', text: 'Fixed Greenplum.' }] },
+        { role: 'user', content: [{ type: 'text', text: handbackText }] }
+      ],
+      { 'x-claude-code-context-compacted': 'auto' }
+    )
+    expect(contHandbackRes.status).toBe(200)
+    expect(contHandbackRes.headers.get('X-Memory-Kind')).toBe('replay')
+    expect(embedCalls).toBe(embedsBeforeHead)
+    expect(rerankCalls).toBe(reranksBeforeHead)
+    const contBody = JSON.parse(await contHandbackRes.text()) as { messages: Array<{ content: Array<{ text: string }> }> }
+    expect(contBody.messages[2]!.content[0]!.text).toBe(injectedBText)
+    expect(contBody.messages[4]!.content[0]!.text).not.toContain('<prior-knowledge>')
+    expect(readSession()?.compaction_epoch).toBe(0)
+
+    const contSnap = contHandbackRes.headers.get('X-Memory-Snapshot-Id')
+    expect(contSnap).toBeTruthy()
+    expect((await sendObserve({ snapshotId: contSnap, assistantText: 'Subagent verification noted.' })).status).toBe(202)
+    await waitObserver()
+    const finalEvents = JSON.parse(readSession()?.events_json ?? '[]') as Array<{ type: string; text?: string }>
+    const handbackEvent = finalEvents.find(e => e.text?.includes('[Subagent hand-back]'))
+    expect(handbackEvent?.type).toBe('assistant')
+
+    // Turn 5: Duplicate-prompt ambiguous anchors after head compaction are dropped rather than replaying the wrong memory
+    const dupSid = 'sess-head-dup-1'
+    const sendDupPrepare = (messages: unknown[], extraWireHeaders: Record<string, string> = {}) =>
+      server.handleRequest(new Request('http://localhost/v1/memory/prepare', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+          'X-Memory-Namespace': ns,
+          'X-Memory-Wire-Format': 'raw',
+          'X-Memory-Provider': 'anthropic',
+          'X-Memory-Path': '/v1/messages',
+          'X-Memory-Session-Id': dupSid,
+          'X-Memory-Headers': JSON.stringify({ 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.352', ...extraWireHeaders })
+        },
+        body: JSON.stringify({
+          model: 'claude-sonnet-5-5',
+          stream: true,
+          tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+          system: [{ type: 'text', text: '<env>\nPrimary working directory: /mnt/Programming/app\n</env>' }],
+          messages
+        })
+      }))
+
+    const dupPrompt = { role: 'user', content: [{ type: 'text', text: 'Check Tekton pipeline status' }] }
+    const dup1 = await sendDupPrepare([dupPrompt])
+    expect(dup1.status).toBe(200)
+    expect(JSON.parse(dup1.headers.get('X-Memory-Injected-Ids') || '[]')).toEqual(['mem-anchor-a'])
+
+    // Deprecate mem-anchor-a and insert mem-anchor-c on the same basis so the second identical prompt gets mem-anchor-c (occ=1)
+    await adapters.store.update('mem-anchor-a', { deprecated: true })
+    await adapters.store.insert({
+      id: 'mem-anchor-c',
+      type: 'discovery',
+      what: 'Tekton pipeline retries require manual ArgoCD refresh',
+      where: 'deploy.yaml',
+      evidence: 'probe',
+      confidence: 'verified',
+      scope: 'global',
+      project: '',
+      sourceSessionId: 'sess-prior',
+      timestamp: 3000,
+      embedding: unitBasis(0)
+    })
+    const dup2 = await sendDupPrepare([
+      dupPrompt,
+      { role: 'assistant', content: [{ type: 'text', text: 'Done 1.' }] },
+      dupPrompt
+    ])
+    expect(dup2.status).toBe(200)
+    expect(JSON.parse(dup2.headers.get('X-Memory-Injected-Ids') || '[]')).toEqual(['mem-anchor-c'])
+
+    // Retained-tail continuation dropped the first dupPrompt (occ=0) and kept the second (now renumbered occ=0):
+    // must NOT replay mem-anchor-a onto the surviving second prompt!
+    const dupCont = await sendDupPrepare([
+      {
+        role: 'user',
+        content: [{
+          type: 'text',
+          text: 'Summary of earlier turn.\n\nThe messages after this summary are the most recent messages from before compaction, kept verbatim. The summary was written without seeing them.'
+        }]
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'Continuing.' }] },
+      dupPrompt,
+      { role: 'assistant', content: [{ type: 'text', text: 'Done 2.' }] },
+      { role: 'user', content: [{ type: 'text', text: handbackText }] }
+    ])
+    expect(dupCont.status).toBe(204)
+    expect(dupCont.headers.get('X-Memory-Modified')).toBe('0')
+  })
 })

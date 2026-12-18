@@ -1076,6 +1076,7 @@ export class SqliteSessionObserverStore {
     cwd?: string | null
     events: CoreTranscriptEvent[]
     ingestCursor?: { msgCount: number; tailHash: string }
+    lastEventWasResponse?: boolean
     nowMs?: number
   }): ObservedSessionState {
     if (!params.sessionId) {
@@ -1109,9 +1110,12 @@ export class SqliteSessionObserverStore {
         ? (typeof params.ingestCursor.tailHash === 'string' ? params.ingestCursor.tailHash : '')
         : (existing && typeof existing.last_ingested_tail_hash === 'string' ? existing.last_ingested_tail_hash : '')
       const lastAddedEvent = params.events.length > 0 ? params.events[params.events.length - 1] : undefined
-      const nextLastEventWasResponse = lastAddedEvent
-        ? (lastAddedEvent.type === 'assistant' || lastAddedEvent.type === 'tool_call' ? 1 : 0)
-        : (existing?.last_event_was_response ? 1 : 0)
+      const nextLastEventWasResponse =
+        params.lastEventWasResponse !== undefined
+          ? (params.lastEventWasResponse ? 1 : 0)
+          : lastAddedEvent
+            ? (lastAddedEvent.type === 'assistant' || lastAddedEvent.type === 'tool_call' ? 1 : 0)
+            : (existing?.last_event_was_response ? 1 : 0)
       const nextProject = clearStaleProject ? null : (cleanProject ?? existing?.project ?? null)
 
       // Never reset extraction failure backoff columns (next_retry_at, retry_count, first_failure_at)

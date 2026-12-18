@@ -41,11 +41,17 @@ export interface ParsedFailureInfo {
   anchorKey: string
 }
 
+export type CompactionKind = 'full' | 'head'
+
 export interface ParsedWireRequest {
   eligible: boolean
   provider: WireProvider
   kind: ParsedTurnKind
   isCompactionRequest: boolean
+  /** Distinguishes full-history compaction from head/partial compaction that retains recent turns verbatim. */
+  compactionKind?: CompactionKind
+  /** True iff the request starts with a retained-tail head-compaction continuation summary. */
+  isRetainedTailContinuation?: boolean
   isPostCompaction?: boolean
   /** True iff this wire turn is an internal helper/side-turn that `/observe` should ignore. */
   skipObserve?: boolean

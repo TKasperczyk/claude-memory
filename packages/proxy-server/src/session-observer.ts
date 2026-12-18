@@ -1067,10 +1067,7 @@ export class SessionObserver {
 
     const existing = observerStore.loadSession(payload.sessionId, payload.provider)
     const existingCount = existing?.events.length ?? 0
-    const lastEvent = existingCount > 0 ? existing!.events[existingCount - 1] : undefined
-    const lastEventWasAssistantOrToolCall = existingCount > 0
-      ? (lastEvent?.type === 'assistant' || lastEvent?.type === 'tool_call')
-      : existing?.lastEventWasResponse === true
+    const lastEventWasAssistantOrToolCall = existing?.lastEventWasResponse === true
 
     // Bug #3a: Check persisted watermark when events are empty (after idle prune)
     // so resuming after a 15-minute pause never re-ingests/re-extracts full history.
@@ -1097,6 +1094,9 @@ export class SessionObserver {
       cwd: delta.cwd,
       events: delta.events,
       ...(delta.ingestCursor ? { ingestCursor: delta.ingestCursor } : {}),
+      ...(delta.lastEventWasResponse !== undefined
+        ? { lastEventWasResponse: delta.lastEventWasResponse }
+        : {}),
       nowMs: now
     })
   }

@@ -572,6 +572,56 @@ export function extractLastTurns(
   return turns.slice(-count)
 }
 
+const ANTHROPIC_AGENT_MESSAGE_INTRO_RE =
+  /^(?:Another Claude session sent a message(?: while you were working)?|A peer session sent a message while you were working):\s*/i
+const ANTHROPIC_AGENT_MESSAGE_OPEN_RE = /^<agent-message\b[^>]*>\s*/i
+const ANTHROPIC_AGENT_MESSAGE_CLOSE = '</agent-message>'
+const ANTHROPIC_SUBAGENT_HANDBACK_MARKER = '[Subagent hand-back]'
+const ANTHROPIC_AGENT_MESSAGE_TRAILER_RE =
+  /^(?:That "other Claude session" is an agent working inside this same session\b[^\r\n]*(?:permission laundering\.|permission settings\.|user\.)|This is from another Claude session, not your user\. After completing your current task, decide whether\/how to respond(?:\s*\([^)\r\n]*\))?\.)$/i
+const MAX_AGENT_MESSAGE_TRAILER_CHARS = 1000
+
+/**
+ * True iff a complete native Anthropic user text part is a Claude Code `[Subagent hand-back]`
+ * envelope (with optional single-line stock trailer after `</agent-message>`).
+ * Must be evaluated before snapshot clipping so truncated frames fail closed.
+ */
+export function isAnthropicSubagentHandbackPart(rawPart: string): boolean {
+  const trimmed = rawPart.trim()
+  const introMatch = ANTHROPIC_AGENT_MESSAGE_INTRO_RE.exec(trimmed)
+  if (!introMatch) return false
+  const afterIntro = trimmed.slice(introMatch[0].length)
+  const openMatch = ANTHROPIC_AGENT_MESSAGE_OPEN_RE.exec(afterIntro)
+  if (!openMatch) return false
+  const bodyAndRest = afterIntro.slice(openMatch[0].length)
+  if (!bodyAndRest.startsWith(ANTHROPIC_SUBAGENT_HANDBACK_MARKER)) return false
+  const closeIdx = bodyAndRest.toLowerCase().lastIndexOf(ANTHROPIC_AGENT_MESSAGE_CLOSE)
+  if (closeIdx === -1) return false
+  const afterClose = bodyAndRest.slice(closeIdx + ANTHROPIC_AGENT_MESSAGE_CLOSE.length).trim()
+  if (afterClose.length === 0) return true
+  return (
+    afterClose.length <= MAX_AGENT_MESSAGE_TRAILER_CHARS
+    && !/[\r\n]/.test(afterClose)
+    && ANTHROPIC_AGENT_MESSAGE_TRAILER_RE.test(afterClose)
+  )
+}
+
+export function partitionAnthropicUserParts(parts: readonly string[]): {
+  humanParts: string[]
+  handbackParts: string[]
+} {
+  const humanParts: string[] = []
+  const handbackParts: string[] = []
+  for (const part of parts) {
+    if (isAnthropicSubagentHandbackPart(part)) {
+      handbackParts.push(part)
+    } else {
+      humanParts.push(part)
+    }
+  }
+  return { humanParts, handbackParts }
+}
+
 function buildSnapshotUserViewFields(
   rawParts: readonly string[],
   clippedParts: readonly string[]
@@ -591,10 +641,55 @@ function buildSnapshotUserViewFields(
   return {}
 }
 
+function buildAnthropicSnapshotUserViewFields(
+  rawParts: readonly string[],
+  clippedParts: readonly string[]
+): Record<string, unknown> {
+  if (rawParts.length === 0) return {}
+  const humanRaw: string[] = []
+  const handbackClipped: string[] = []
+  for (let i = 0; i < rawParts.length; i += 1) {
+    const raw = rawParts[i]!
+    const clipped = clippedParts[i] ?? raw
+    if (isAnthropicSubagentHandbackPart(raw)) {
+      if (clipped) handbackClipped.push(clipped)
+    } else {
+      humanRaw.push(raw)
+    }
+  }
+  if (handbackClipped.length === 0) {
+    return buildSnapshotUserViewFields(rawParts, clippedParts)
+  }
+  const joinedHandback = handbackClipped.join('\n')
+  const handbackText = joinedHandback.length > COMPACT_MAX_TEXT_CHARS
+    ? joinedHandback.slice(0, COMPACT_MAX_TEXT_CHARS)
+    : joinedHandback
+  if (humanRaw.length === 0) {
+    return {
+      snapshot_view_text: '',
+      snapshot_handback_text: handbackText
+    }
+  }
+  const derived = deriveUserPartsView(humanRaw)
+  if (derived.isPeerMessage) {
+    return {
+      snapshot_is_peer_message: true,
+      snapshot_handback_text: handbackText
+    }
+  }
+  const expectedView = derived.viewText.length > COMPACT_MAX_TEXT_CHARS
+    ? derived.viewText.slice(0, COMPACT_MAX_TEXT_CHARS)
+    : derived.viewText
+  return {
+    snapshot_view_text: expectedView,
+    snapshot_handback_text: handbackText
+  }
+}
+
 export function sanitizeCompactText(raw: string, maxChars: number): string {
   if (!raw) return ''
   const cleaned = stripInjectedAndMachineText(raw).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
-  return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned
+  return cleaned.length > maxChars ? cleaned.slice(0, maxChars).trim() : cleaned
 }
 
 function sanitizeCompactToolResultText(raw: string, isError: boolean): string {
@@ -650,10 +745,10 @@ function compactAnthropicMessages(messages: unknown): Array<Record<string, unkno
     if (typeof msg.content === 'string') {
       const unclipped = stripInjectedAndMachineText(msg.content).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
       const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
-        ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS)
+        ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS).trim()
         : unclipped
       if (text) {
-        const viewFields = msg.role === 'user' ? buildSnapshotUserViewFields([unclipped], [text]) : {}
+        const viewFields = msg.role === 'user' ? buildAnthropicSnapshotUserViewFields([unclipped], [text]) : {}
         out.push({ role: msg.role, content: text, ...viewFields })
       }
       continue
@@ -667,7 +762,7 @@ function compactAnthropicMessages(messages: unknown): Array<Record<string, unkno
       if (block.type === 'text' && typeof block.text === 'string') {
         const unclipped = stripInjectedAndMachineText(block.text).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
         const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
-          ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS)
+          ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS).trim()
           : unclipped
         if (text) {
           blocks.push({ type: 'text', text })
@@ -720,7 +815,7 @@ function compactAnthropicMessages(messages: unknown): Array<Record<string, unkno
       }
     }
     if (blocks.length > 0) {
-      const viewFields = msg.role === 'user' ? buildSnapshotUserViewFields(rawUserParts, clippedUserParts) : {}
+      const viewFields = msg.role === 'user' ? buildAnthropicSnapshotUserViewFields(rawUserParts, clippedUserParts) : {}
       out.push({ role: msg.role, content: blocks, ...viewFields })
     }
   }

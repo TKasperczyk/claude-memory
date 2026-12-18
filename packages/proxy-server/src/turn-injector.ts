@@ -496,6 +496,20 @@ export class SessionInjectionStore {
           missingRows.push(row)
         }
       }
+      if (wire.isRetainedTailContinuation && presentRows.length > 0 && missingRows.length > 0) {
+        // Head compaction renumbers surviving duplicate-prompt occurrenceIdx from 0;
+        // drop ambiguous duplicate keys rather than replaying an earlier occurrence's memory.
+        const missingKeys = new Set(missingRows.map(r => r.anchorKey))
+        const safePresent: StoredInjectionRow[] = []
+        for (const row of presentRows) {
+          if (missingKeys.has(row.anchorKey)) {
+            missingRows.push(row)
+          } else {
+            safePresent.push(row)
+          }
+        }
+        presentRows = safePresent
+      }
     }
 
     const hasMissingStoredAnchors = missingRows.length > 0

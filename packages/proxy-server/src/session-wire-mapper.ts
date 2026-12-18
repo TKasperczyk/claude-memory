@@ -15,12 +15,12 @@ import {
 } from '@claude-memory/core'
 import {
   buildAnthropicToolUseMap,
+  classifyAnthropicCompactionPromptTurn,
   extractAnthropicCwd,
   extractAnthropicEnvBlock,
   extractAnthropicMessageText,
   extractAnthropicSystemText,
   extractAnthropicToolResultText,
-  isAnthropicCompactionPromptTurn,
   isAnthropicSubagent
 } from './anthropic-parser.js'
 import {
@@ -51,6 +51,7 @@ import {
   isGeminiFunction,
   isGeminiTextPart,
   normalizeHeaders,
+  partitionAnthropicUserParts,
   sanitizeCompactText,
   type CompactObserveSnapshot
 } from './wire-utils.js'
@@ -97,6 +98,7 @@ export interface ExtractedObserveDelta {
   cwd?: string
   project?: string
   ingestCursor?: IngestCursor
+  lastEventWasResponse?: boolean
 }
 
 export function isCompactionPayload(payload: ObservePayload): boolean {
@@ -110,7 +112,7 @@ export function isCompactionPayload(payload: ObservePayload): boolean {
     if (!body || !Array.isArray(body.messages)) return false
     const normalizedHeaders = payload.headers ? normalizeHeaders(payload.headers) : {}
     if (isAnthropicSubagent(normalizedHeaders, body.system)) return false
-    return isAnthropicCompactionPromptTurn(body.messages)
+    return classifyAnthropicCompactionPromptTurn(body.messages) !== null
   }
   return false
 }
@@ -523,11 +525,35 @@ export function extractEventsFromObservePayload(
             }
           }
           const { cleanText, cleanParts } = extractAnthropicMessageText(msg.content)
-          const text = resolveObservedUserText(msg, cleanParts, cleanText, Boolean(snapshot))
-          if (text.length > 0) {
+          const isSnapshot = Boolean(snapshot)
+          let handbackText = ''
+          let userText = ''
+          if (isSnapshot) {
+            if (typeof msg.snapshot_handback_text === 'string' && msg.snapshot_handback_text.length > 0) {
+              handbackText = msg.snapshot_handback_text
+            }
+            userText = resolveObservedUserText(msg, cleanParts, cleanText, true)
+          } else {
+            const { humanParts, handbackParts } = partitionAnthropicUserParts(cleanParts)
+            if (handbackParts.length > 0) {
+              handbackText = handbackParts.join('\n')
+            }
+            if (humanParts.length > 0) {
+              userText = resolveObservedUserText(msg, humanParts, humanParts.join('\n'), false)
+            }
+          }
+          if (handbackText.length > 0) {
+            events.push({
+              type: 'assistant',
+              text: handbackText,
+              timestampMs: nowMs,
+              ...(cwd ? { cwd } : {})
+            })
+          }
+          if (userText.length > 0) {
             events.push({
               type: 'user',
-              text,
+              text: userText,
               timestampMs: nowMs,
               ...(cwd ? { cwd } : {})
             })
@@ -702,8 +728,10 @@ export function extractEventsFromObservePayload(
     }
   }
 
+  let capturedResponse = false
   for (const tc of payload.toolCalls ?? []) {
     if (!tc || typeof tc.name !== 'string' || !tc.name.trim()) continue
+    capturedResponse = true
     events.push({
       type: 'tool_call',
       name: tc.name.trim(),
@@ -717,6 +745,7 @@ export function extractEventsFromObservePayload(
   if (typeof payload.assistantText === 'string' && payload.assistantText.trim().length > 0) {
     const cleanAssistant = stripInjectedAndMachineText(payload.assistantText)
     if (cleanAssistant.length > 0) {
+      capturedResponse = true
       events.push({
         type: 'assistant',
         text: cleanAssistant,
@@ -726,7 +755,13 @@ export function extractEventsFromObservePayload(
     }
   }
 
-  return { events, cwd, project, ...(ingestCursor ? { ingestCursor } : {}) }
+  return {
+    events,
+    cwd,
+    project,
+    ...(ingestCursor ? { ingestCursor } : {}),
+    ...(events.length > 0 ? { lastEventWasResponse: capturedResponse } : {})
+  }
 }
 
 export function measureEventsChars(events: CoreTranscriptEvent[]): number {

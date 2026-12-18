@@ -467,11 +467,18 @@ export async function handlePrepareRoute(
   }
 
   let snapshotId: string | undefined
+  const isHeadCompaction =
+    provider === 'anthropic'
+    && mode === 'full'
+    && ctx.mode === 'compaction'
+    && ctx.wire?.compactionKind === 'head'
   const compactionAckSnapshot =
     ctx.mode === 'compaction'
+    && !isHeadCompaction
     && (provider === 'google' || (provider === 'anthropic' && mode === 'full'))
   const skipObserveSnapshot =
-    mode === 'full' && ctx.mode === 'replay_only' && ctx.wire?.skipObserve === true
+    isHeadCompaction
+    || (mode === 'full' && ctx.mode === 'replay_only' && ctx.wire?.skipObserve === true)
   if (
     ((mode === 'full' && ctx.mode === 'full') || compactionAckSnapshot || skipObserveSnapshot)
     && !ctx.invalidJson
