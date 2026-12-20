@@ -556,4 +556,198 @@ describe('codex-parser.ts — Codex /codex/responses & /compact analysis & in-pl
       expect(toolRes.outputText).toContain('"exit_code":1')
     }
   })
+
+  it('classifies Codex JS exec Script failed and structured exec_command nonzero envelopes accurately', () => {
+    // 1. Script failed (full history & delta mode, array input_text output) -> failure with body stripped of runner header, and snapshot isError=true
+    const scriptFailedOutput = [
+      { type: 'input_text', text: 'Script failed\nWall time 0.1 seconds\nOutput:\n' },
+      { type: 'input_text', text: "Script error:\nSyntaxError: Unexpected token 'return'\n    at exec_main.mjs:12:12" }
+    ]
+    const scriptFailedBody = makeCodexBody([
+      {
+        type: 'custom_tool_call',
+        call_id: 'call_js_failed',
+        name: 'exec',
+        input: 'return 1'
+      },
+      {
+        type: 'custom_tool_call_output',
+        call_id: 'call_js_failed',
+        output: scriptFailedOutput
+      }
+    ])
+    const analyzedScriptFail = analyzeCodexRequest({
+      path: '/codex/responses',
+      headers: baseHeaders,
+      body: scriptFailedBody
+    })
+    expect(analyzedScriptFail.kind).toBe('failure')
+    expect(analyzedScriptFail.failure?.toolName).toBe('exec')
+    expect(analyzedScriptFail.failure?.errorText).toContain("SyntaxError: Unexpected token 'return'")
+    expect(analyzedScriptFail.failure?.errorText).not.toContain('Wall time 0.1 seconds')
+
+    const failedSnap = extractCompactObserveSnapshot(analyzedScriptFail, scriptFailedBody, '/codex/responses')
+    const failedObserved = extractEventsFromObservePayload(
+      { provider: 'openai', path: '/codex/responses', sessionId: 'sess-cx-1', namespace: 'ns' },
+      { existingEventCount: 0, nowMs: 1000, snapshot: failedSnap }
+    )
+    const failedToolRes = failedObserved.events.find(e => e.type === 'tool_result')
+    expect(failedToolRes?.type === 'tool_result' && failedToolRes.isError).toBe(true)
+
+    // Delta mode Script failed (originating call absent from input)
+    const deltaScriptFail = {
+      model: 'gpt-6.3-astra',
+      previous_response_id: 'resp_prev_1',
+      input: [{ type: 'custom_tool_call_output', call_id: 'call_js_delta_fail', output: scriptFailedOutput }]
+    }
+    expect(
+      analyzeCodexRequest({ path: '/codex/responses', headers: baseHeaders, body: deltaScriptFail }).kind
+    ).toBe('failure')
+
+    // Non-shell custom_tool_call with Script failed stays replay
+    const nonShellFail = makeCodexBody([
+      { type: 'custom_tool_call', call_id: 'call_patch', name: 'apply_patch', input: '*** Begin Patch' },
+      { type: 'custom_tool_call_output', call_id: 'call_patch', output: 'Script failed\nWall time 0.1 seconds\nOutput:\napply_patch failed' }
+    ])
+    expect(analyzeCodexRequest({ path: '/codex/responses', headers: baseHeaders, body: nonShellFail }).kind).toBe('replay')
+
+    // 2. Script completed with concatenated + allSettled exec_command envelopes -> failure with unescaped inner output,
+    //    while keeping observation snapshot isError=false
+    const okChunk = JSON.stringify({
+      chunk_id: 'aaa111',
+      wall_time_seconds: 0.01,
+      exit_code: 0,
+      original_token_count: 10,
+      output: 'ok\n'
+    })
+    const errChunk = JSON.stringify({
+      status: 'fulfilled',
+      value: {
+        chunk_id: 'bbb222',
+        wall_time_seconds: 0.04,
+        exit_code: 127,
+        original_token_count: 25,
+        output: 'bash: line 1: sqlite3: command not found\n'
+      }
+    })
+    const innerFailBody = makeCodexBody([
+      {
+        type: 'custom_tool_call',
+        call_id: 'call_js_inner_fail',
+        name: 'exec',
+        input: 'await tools.exec_command({ cmd: "sqlite3 data.db" })'
+      },
+      {
+        type: 'custom_tool_call_output',
+        call_id: 'call_js_inner_fail',
+        output: [
+          { type: 'input_text', text: 'Script completed\nWall time 0.2 seconds\nOutput:\n' },
+          { type: 'input_text', text: `${okChunk}${errChunk}\n\n<known-failure-matches>\nold\n</known-failure-matches>` }
+        ]
+      }
+    ])
+    const analyzedInner = analyzeCodexRequest({
+      path: '/codex/responses',
+      headers: baseHeaders,
+      body: innerFailBody
+    })
+    expect(analyzedInner.kind).toBe('failure')
+    expect(analyzedInner.failure?.errorText).toBe('bash: line 1: sqlite3: command not found\n')
+
+    const innerSnap = extractCompactObserveSnapshot(analyzedInner, innerFailBody, '/codex/responses')
+    const innerObserved = extractEventsFromObservePayload(
+      { provider: 'openai', path: '/codex/responses', sessionId: 'sess-cx-1', namespace: 'ns' },
+      { existingEventCount: 0, nowMs: 1000, snapshot: innerSnap }
+    )
+    const innerToolRes = innerObserved.events.find(e => e.type === 'tool_result')
+    expect(innerToolRes?.type === 'tool_result' && innerToolRes.isError).toBe(false)
+
+    // 3. Script completed quoting prose/source containing an exec_command JSON substring stays replay
+    const quotedProseBody = makeCodexBody([
+      {
+        type: 'custom_tool_call',
+        call_id: 'call_js_prose',
+        name: 'exec',
+        input: 'await tools.exec_command({ cmd: "rg exit_code src/" })'
+      },
+      {
+        type: 'custom_tool_call_output',
+        call_id: 'call_js_prose',
+        output: `Script completed\nWall time 0.1 seconds\nOutput:\nsrc/foo.ts:1: ${errChunk}`
+      }
+    ])
+    expect(analyzeCodexRequest({ path: '/codex/responses', headers: baseHeaders, body: quotedProseBody }).kind).toBe('replay')
+
+    // 4. Mixed input_text blocks (plain label + structured failure envelope) & Promise.allSettled array value
+    const arrayWrappedErr = JSON.stringify([
+      {
+        status: 'fulfilled',
+        value: [
+          {
+            chunk_id: 'ccc333',
+            wall_time_seconds: 0.05,
+            exit_code: 1,
+            output: 'SQLiteError: no such column: ts\n'
+          }
+        ]
+      }
+    ])
+    const mixedBlocksBody = makeCodexBody([
+      {
+        type: 'custom_tool_call',
+        call_id: 'call_js_mixed',
+        name: 'exec',
+        input: 'text("checking"); text(await Promise.allSettled([batch]))'
+      },
+      {
+        type: 'custom_tool_call_output',
+        call_id: 'call_js_mixed',
+        output: [
+          { type: 'input_text', text: 'Script completed\nWall time 0.2 seconds\nOutput:\n' },
+          { type: 'input_text', text: 'checking' },
+          { type: 'input_text', text: arrayWrappedErr }
+        ]
+      }
+    ])
+    const analyzedMixed = analyzeCodexRequest({ path: '/codex/responses', headers: baseHeaders, body: mixedBlocksBody })
+    expect(analyzedMixed.kind).toBe('failure')
+    expect(analyzedMixed.failure?.errorText).toBe('SQLiteError: no such column: ts\n')
+
+    // 5. Yielded JS exec resumed via `wait` recognizes JS runner failures while non-JS `wait` stays replay
+    const waitJsFailBody = makeCodexBody([
+      {
+        type: 'function_call',
+        call_id: 'call_wait_js',
+        name: 'wait',
+        arguments: JSON.stringify({ cell_id: 'g14:104' })
+      },
+      {
+        type: 'function_call_output',
+        call_id: 'call_wait_js',
+        output: [
+          { type: 'input_text', text: 'Script completed\nWall time 1.2 seconds\nOutput:\n' },
+          { type: 'input_text', text: errChunk }
+        ]
+      }
+    ])
+    const analyzedWaitJs = analyzeCodexRequest({ path: '/codex/responses', headers: baseHeaders, body: waitJsFailBody })
+    expect(analyzedWaitJs.kind).toBe('failure')
+    expect(analyzedWaitJs.failure?.toolName).toBe('wait')
+    expect(analyzedWaitJs.failure?.errorText).toBe('bash: line 1: sqlite3: command not found\n')
+
+    const waitNonJsBody = makeCodexBody([
+      {
+        type: 'function_call',
+        call_id: 'call_wait_agent',
+        name: 'wait',
+        arguments: JSON.stringify({ ids: ['agent-1'] })
+      },
+      {
+        type: 'function_call_output',
+        call_id: 'call_wait_agent',
+        output: JSON.stringify({ exit_code: 1, output: 'subagent done' })
+      }
+    ])
+    expect(analyzeCodexRequest({ path: '/codex/responses', headers: baseHeaders, body: waitNonJsBody }).kind).toBe('replay')
+  })
 })

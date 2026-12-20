@@ -287,4 +287,55 @@ describe('Gemini Developer API wire adapter', () => {
     expect(snapUserEvent?.type === 'user' ? snapUserEvent.text : '').toBe(longPrefix)
     expect(snapUserEvent?.type === 'user' ? snapUserEvent.text : '').not.toContain('BEGIN VARDE PEER CONTEXT')
   })
+
+  it('preserves human prompts across trailing machine-only SYSTEM_MESSAGE contents without false triggers', () => {
+    const sysMsgText =
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n'
+      + '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-20T12:25:48Z sender=sess/task-53 priority=MESSAGE_PRIORITY_HIGH content=Task finished\n</SYSTEM_MESSAGE>'
+    const sysContent = { role: 'user', parts: [{ text: sysMsgText }] }
+    const metaContent = {
+      role: 'user',
+      parts: [{ text: '<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-20T13:25:48+01:00.\n</ADDITIONAL_METADATA>' }]
+    }
+
+    // 1. Mid-turn steer followed by trailing SYSTEM_MESSAGE + ADDITIONAL_METADATA keeps prompt & excludes it from turns
+    const initial = geminiUser('Benchmark fast audio models')
+    const toolTurn = { role: 'model', parts: [{ text: 'Probing models' }, geminiCall('node probe.mjs', 'probe-1')] }
+    const toolOk = { role: 'user', parts: [geminiResult('Command exited with code 0.', 'probe-1')] }
+    const steer = geminiUser('for accessing gemini models, just use my ai proxy like agy')
+    const steerBody = geminiBody([initial, toolTurn, toolOk, steer, sysContent, metaContent])
+    const steerAnalyzed = analyze(steerBody)
+    expect(steerAnalyzed.kind).toBe('prompt')
+    expect(steerAnalyzed.prompt?.cleanText).toBe('for accessing gemini models, just use my ai proxy like agy')
+    expect(steerAnalyzed.prompt?.turns).toEqual([
+      { user: 'Benchmark fast audio models', assistant: 'Probing models' }
+    ])
+    // Anchor targets the genuine human part (not the trailing SYSTEM_MESSAGE), and replays identically later
+    const laterBody = geminiBody([
+      initial,
+      toolTurn,
+      toolOk,
+      steer,
+      sysContent,
+      metaContent,
+      { role: 'model', parts: [geminiCall('echo ok', 'echo-2')] },
+      { role: 'user', parts: [geminiResult('Command exited with code 0.', 'echo-2')] }
+    ])
+    const laterAnalyzed = analyze(laterBody)
+    expect(laterAnalyzed.kind).toBe('replay')
+    expect(laterAnalyzed.anchorsInRequest.some(a => a.anchorKey === steerAnalyzed.prompt!.anchorKey)).toBe(true)
+
+    // 2. Standalone SYSTEM_MESSAGE after a model reply (no new user prompt) stays replay
+    const afterModel = geminiBody([initial, { role: 'model', parts: [{ text: 'Done.' }] }, sysContent])
+    expect(analyze(afterModel).kind).toBe('replay')
+
+    // 3. Standalone SYSTEM_MESSAGE after a tool output stays replay
+    const afterTool = geminiBody([initial, toolTurn, toolOk, sysContent])
+    expect(analyze(afterTool).kind).toBe('replay')
+
+    // 4. Trailing non-machine text, empty <USER_REQUEST>, or image-only user content clears the prior prompt
+    expect(analyze(geminiBody([steer, { role: 'user', parts: [{ text: 'Plain unlabelled note' }] }])).kind).toBe('replay')
+    expect(analyze(geminiBody([steer, { role: 'user', parts: [{ text: '<USER_REQUEST>   </USER_REQUEST>' }] }])).kind).toBe('replay')
+    expect(analyze(geminiBody([steer, { role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: 'abc' } }] }])).kind).toBe('replay')
+  })
 })

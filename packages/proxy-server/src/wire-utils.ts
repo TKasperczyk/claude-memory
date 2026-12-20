@@ -401,20 +401,118 @@ export function detectPostCompactionFromWire(
 }
 
 const CODEX_JS_EXEC_COMPLETED_RE = /^\s*Script completed\b/i
+const CODEX_JS_EXEC_FAILED_RE = /^\s*Script failed\b/i
+const CODEX_OUTPUT_MARKER_RE = /(?:^|\n)Output:\s*(?:\n|$)/i
 const CODEX_HEADER_ZERO_EXIT_RE =
   /(?:^|\n)\s*(?:Exit code:|Process exited with code|Command exited with code)\s*0(?:\s|$)/i
 const CODEX_HEADER_NONZERO_EXIT_RE =
   /(?:^|\n)\s*(?:Exit code:|Process exited with code|Command exited with code)\s*-?[1-9]\d*(?:\s|$)/i
 const MAX_CODEX_JSON_ENVELOPE_CHARS = 262_144
+const MAX_CODEX_CONCAT_JSON_VALUES = 32
+const MAX_CODEX_INNER_FAILURES = 4
+
+function extractCodexRunnerOutputBody(text: string): string | null {
+  const match = CODEX_OUTPUT_MARKER_RE.exec(text)
+  if (!match) return null
+  return text.slice(match.index + match[0].length)
+}
+
+function parseConcatenatedJsonValues(text: string): unknown[] | null {
+  const values: unknown[] = []
+  let pos = 0
+  const len = text.length
+
+  while (pos < len) {
+    while (pos < len && /\s/.test(text[pos]!)) pos += 1
+    if (pos >= len) break
+    if (values.length >= MAX_CODEX_CONCAT_JSON_VALUES) return null
+
+    const opener = text[pos]
+    if (opener !== '{' && opener !== '[') return null
+
+    let depth = 0
+    let inString = false
+    let escaped = false
+    let end = -1
+    for (let i = pos; i < len; i += 1) {
+      const ch = text[i]!
+      if (inString) {
+        if (escaped) {
+          escaped = false
+        } else if (ch === '\\') {
+          escaped = true
+        } else if (ch === '"') {
+          inString = false
+        }
+        continue
+      }
+      if (ch === '"') {
+        inString = true
+      } else if (ch === '{' || ch === '[') {
+        depth += 1
+      } else if (ch === '}' || ch === ']') {
+        depth -= 1
+        if (depth === 0) {
+          end = i + 1
+          break
+        }
+      }
+    }
+    if (end === -1) return null
+
+    try {
+      values.push(JSON.parse(text.slice(pos, end)) as unknown)
+    } catch {
+      return null
+    }
+    pos = end
+  }
+
+  return values.length > 0 ? values : null
+}
+
+function collectCodexFailedExecOutputs(value: unknown, out: string[], depth = 0): void {
+  if (depth > 4) return
+  if (Array.isArray(value)) {
+    for (const item of value) collectCodexFailedExecOutputs(item, out, depth + 1)
+    return
+  }
+  if (!isPlainObject(value)) return
+  if (value.status === 'fulfilled' && value.value !== undefined) {
+    collectCodexFailedExecOutputs(value.value, out, depth + 1)
+    return
+  }
+  if (
+    typeof value.chunk_id === 'string'
+    && value.chunk_id.length > 0
+    && typeof value.wall_time_seconds === 'number'
+    && Number.isFinite(value.wall_time_seconds)
+    && typeof value.exit_code === 'number'
+    && Number.isFinite(value.exit_code)
+    && value.exit_code !== 0
+    && typeof value.output === 'string'
+    && value.output.trim().length > 0
+  ) {
+    out.push(value.output)
+  }
+}
+
+export function isCodexJsExecOutputText(outText: string): boolean {
+  const trimmed = outText.trim()
+  return CODEX_JS_EXEC_COMPLETED_RE.test(trimmed) || CODEX_JS_EXEC_FAILED_RE.test(trimmed)
+}
 
 export function isCodexErrorOutputText(outText: string): boolean {
   if (!outText) return false
   const trimmed = outText.trim()
   if (!trimmed) return false
 
-  // Codex's JS `exec` wrapper reports `Script completed ...` when the outer invocation
-  // succeeded; nested JSON/log output inside stdout (e.g. write_stdin polling or test output)
-  // must not trigger a shell failure classification.
+  // Codex's JS `exec` wrapper reports `Script failed ...` when the script itself errored,
+  // and `Script completed ...` when the outer invocation succeeded (nested stdout/logs must
+  // not mark the entire tool invocation as an error for observation/extraction).
+  if (CODEX_JS_EXEC_FAILED_RE.test(trimmed)) {
+    return true
+  }
   if (CODEX_JS_EXEC_COMPLETED_RE.test(trimmed)) {
     return false
   }
@@ -437,7 +535,7 @@ export function isCodexErrorOutputText(outText: string): boolean {
 
   // Inspect only the runner metadata header before `Output:` (capped to first 6 lines)
   // so arbitrary stdout lines mentioning "Exit code: 1" cannot cause false positives.
-  const outputMarkerIdx = trimmed.search(/(?:^|\n)Output:\s*(?:\n|$)/i)
+  const outputMarkerIdx = trimmed.search(CODEX_OUTPUT_MARKER_RE)
   const headerSlice = outputMarkerIdx >= 0
     ? trimmed.slice(0, outputMarkerIdx)
     : trimmed.split(/\r?\n/, 6).join('\n')
@@ -451,6 +549,66 @@ export function isCodexErrorOutputText(outText: string): boolean {
 export function codexOutputFailed(item: Record<string, unknown>, outText: string): boolean {
   if (item.is_error === true) return true
   return isCodexErrorOutputText(outText)
+}
+
+function collectCodexJsonBlockFailures(rawBlock: string, out: string[]): void {
+  const block = stripTrailingInjectedSuffix(rawBlock).trim()
+  if (!block || block.length > MAX_CODEX_JSON_ENVELOPE_CHARS) return
+  if (block[0] !== '{' && block[0] !== '[') return
+  const values = parseConcatenatedJsonValues(block)
+  if (values) collectCodexFailedExecOutputs(values, out)
+}
+
+/**
+ * Extract failure diagnostic text for Codex `ch=failure` lookup.
+ * Covers direct shell failures, `Script failed` JS exec runs (stripping the runner header),
+ * and trustworthy structured `exec_command` nonzero-exit envelopes inside `Script completed`
+ * (per output block when array-formatted) without altering `codexOutputFailed` for observation.
+ */
+export function extractCodexShellFailureText(
+  item: Record<string, unknown>,
+  outText: string
+): string | null {
+  const cleaned = stripTrailingInjectedSuffix(outText)
+  const trimmed = cleaned.trim()
+
+  if (codexOutputFailed(item, cleaned)) {
+    if (CODEX_JS_EXEC_FAILED_RE.test(trimmed)) {
+      const body = extractCodexRunnerOutputBody(trimmed)?.trim()
+      return body || cleaned
+    }
+    return cleaned
+  }
+
+  if (!CODEX_JS_EXEC_COMPLETED_RE.test(trimmed)) return null
+
+  const failedOutputs: string[] = []
+  if (Array.isArray(item.output)) {
+    let seenOutputMarker = false
+    for (const part of item.output) {
+      if (
+        !isPlainObject(part)
+        || (part.type !== 'input_text' && part.type !== 'output_text' && part.type !== 'text')
+        || typeof part.text !== 'string'
+      ) {
+        continue
+      }
+      if (!seenOutputMarker) {
+        const tail = extractCodexRunnerOutputBody(part.text)
+        if (tail === null) continue
+        seenOutputMarker = true
+        collectCodexJsonBlockFailures(tail, failedOutputs)
+      } else {
+        collectCodexJsonBlockFailures(part.text, failedOutputs)
+      }
+    }
+  } else {
+    const body = extractCodexRunnerOutputBody(trimmed)
+    if (body !== null) collectCodexJsonBlockFailures(body, failedOutputs)
+  }
+
+  if (failedOutputs.length === 0) return null
+  return failedOutputs.slice(-MAX_CODEX_INNER_FAILURES).join('\n')
 }
 
 /**

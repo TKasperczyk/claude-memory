@@ -9,11 +9,12 @@ import type {
 import {
   stageAppendTextToField,
   stageAnchorFromTargetIndex,
-  codexOutputFailed,
   createAnchorCollector,
   estimateProgressBytes,
+  extractCodexShellFailureText,
   extractLastTurns,
   extractTextContent,
+  isCodexJsExecOutputText,
   isShellToolName,
   makeNoopWireResult,
   normalizeHeaders,
@@ -349,12 +350,19 @@ export function analyzeCodexRequest(params: WireAnalyzeParams): AnalyzedWireRequ
       if (!callId) continue
       const outputText = extractCodexOutputText(outputItem.output)
       const mapped = callMap.get(callId)
-      if (codexOutputFailed(outputItem, outputText) && (mapped === undefined || isShellToolName(mapped.name))) {
+      const isEligibleShellOutput =
+        mapped === undefined
+        || isShellToolName(mapped.name)
+        || (mapped.name === 'wait' && isCodexJsExecOutputText(outputText))
+      const failureText = isEligibleShellOutput
+        ? extractCodexShellFailureText(outputItem, outputText)
+        : null
+      if (failureText !== null) {
         const failure: ParsedFailureInfo = {
           toolUseId: callId,
           toolName: mapped?.name ?? 'shell',
           command: mapped?.command ?? '',
-          errorText: outputText,
+          errorText: failureText,
           anchorKey: `tool:${callId}`
         }
         return { ...baseEligible, kind: 'failure', failure }

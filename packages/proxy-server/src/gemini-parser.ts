@@ -3,6 +3,7 @@ import {
   extractGeminiHumanText,
   isGeminiCompactionPrompt,
   isInjectedMemoryBlock,
+  stripGeminiPromptBoilerplate,
   stripInjectedAndMachineText,
   stripTrailingInjectedSuffix
 } from './text-sanitize.js'
@@ -31,6 +32,20 @@ import {
 const GEMINI_GENERATE_PATH_RE = /^\/v1beta\/models\/[^/:]+:(?:streamGenerateContent|generateContent)$/
 const USER_INFORMATION_RE = /<user_information>([\s\S]*?)<\/user_information>/i
 const CONTEXT_SUMMARY_RE = /^\s*<CONTEXT_SUMMARY>[\s\S]*?(?:<\/CONTEXT_SUMMARY>|$)/i
+const USER_REQUEST_START_RE = /^\s*<USER_REQUEST>/i
+
+function isGeminiMachineOnlyUserContent(
+  content: Record<string, unknown>,
+  parts: Record<string, unknown>[]
+): boolean {
+  if (content.role !== 'user' || parts.length === 0) return false
+  return parts.every(part =>
+    isGeminiTextPart(part)
+    && !USER_REQUEST_START_RE.test(part.text)
+    && !isGeminiCompactionPrompt(part.text)
+    && !stripInjectedAndMachineText(stripGeminiPromptBoilerplate(part.text))
+  )
+}
 
 export function extractGeminiSessionMeta(systemInstruction: unknown): {
   sessionId?: string
@@ -149,14 +164,19 @@ export function analyzeGeminiRequest(params: WireAnalyzeParams): AnalyzedWireReq
   const collector = createAnchorCollector(summary ? sha256Hex(summary) : '')
   const toolMatches = matchGeminiFunctionResponses(contents)
   let prompt: Omit<ParsedPromptInfo, 'turns'> | undefined
+  let promptContentIdx = -1
   let failure: ParsedFailureInfo | undefined
-  for (const content of contents) {
-    prompt = undefined
+  for (let i = 0; i < contents.length; i += 1) {
+    const content = contents[i]
     if (!isPlainObject(content)) {
+      prompt = undefined
+      promptContentIdx = -1
       failure = undefined
       continue
     }
     const parts = geminiParts(content)
+    const hasToolResponse = parts.some(part => isGeminiFunction(part.functionResponse))
+    let updatedPrompt = false
     if (content.role === 'user') {
       const humanParts = parts.filter(isGeminiTextPart)
         .map(part => ({ part, clean: extractGeminiHumanText(part.text) }))
@@ -168,11 +188,21 @@ export function analyzeGeminiRequest(params: WireAnalyzeParams): AnalyzedWireReq
         const rawText = humanParts.map(({ part }) => part.text).join('\n')
         const { viewText, isPeerMessage } = deriveUserPartsView(cleanParts)
         prompt = { cleanText, rawText, viewText, isPeerMessage, ...collector.addPromptAnchor(cleanText, last.part) }
+        promptContentIdx = i
+        updatedPrompt = true
       }
     }
 
+    // Preserve the latest genuine human prompt across trailing machine-only user contents
+    // (e.g. <SYSTEM_MESSAGE> task completions, restart/cancel notices, metadata) while
+    // clearing on model turns, tool outputs, or non-machine user content.
+    if (!updatedPrompt && (hasToolResponse || !isGeminiMachineOnlyUserContent(content, parts))) {
+      prompt = undefined
+      promptContentIdx = -1
+    }
+
     // agy can split one batch of tool results across several consecutive contents.
-    if (prompt || !parts.some(part => isGeminiFunction(part.functionResponse))) failure = undefined
+    if (updatedPrompt || !hasToolResponse) failure = undefined
     for (const part of parts) {
       const call = toolMatches.get(part)
       if (!call || !isShellToolName(call.name) || !isGeminiFunction(part.functionResponse)) continue
@@ -214,7 +244,7 @@ export function analyzeGeminiRequest(params: WireAnalyzeParams): AnalyzedWireReq
   const eligible = { ...base, eligible: true, isCompactionRequest: false, isPostCompaction: Boolean(summary) }
   if (failure) return { ...eligible, kind: 'failure', failure }
   if (!prompt) return { ...eligible, kind: 'replay' }
-  const turns = extractLastTurns(contents.slice(0, -1), 4, {
+  const turns = extractLastTurns(contents.slice(0, promptContentIdx), 4, {
     isUser: content => content.role === 'user',
     isAssistant: content => content.role === 'model',
     extractCleanText: content => geminiContentText(content),
