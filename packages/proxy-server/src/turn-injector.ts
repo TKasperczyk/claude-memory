@@ -128,6 +128,7 @@ export interface CommitSuppressionOptions {
 export interface CommitInjectionParams {
   db: Database
   ctx: PrepareContext
+  userId?: string
   injectedText: string
   memoryIds: string[]
   kind: 'prompt' | 'failure'
@@ -768,6 +769,7 @@ export class SessionInjectionStore {
     const commit = this.repo.commitInjectionTx(db, {
       sessionId: ctx.sessionId,
       provider: ctx.provider,
+      ...(params.userId ? { userId: params.userId } : {}),
       epoch: ctx.compactionEpoch,
       anchorKey: anchorForDb.anchorKey,
       anchorKind: kind,

@@ -36,10 +36,16 @@ import {
   applyAutoSessionVerdicts,
   extractHumanPromptPreview,
   recordExtractionInSessionHistory,
-  upsertDailyStatsSnapshot
+  upsertDailyStatsSnapshot,
+  type ApplyAutoSessionVerdictsParams
 } from './sqlite-analytics.js'
-import { CONFLICTED_NOTICE_USER_ID, enqueueHelpfulNotice, normalizeNoticeUserId } from './sqlite-helpful-notices.js'
+import {
+  enqueueHelpfulNotice,
+  normalizeNoticeUserId,
+  readSessionNoticeUserId
+} from './sqlite-helpful-notices.js'
 import type {
+  ObservedSessionState,
   RecordExtractionFailureOptions,
   RecordExtractionFailureResult
 } from './sqlite-sessions.js'
@@ -97,6 +103,52 @@ export interface ExtractSessionDeltaParams {
   isAborted: () => boolean
   onNamespaceDirty?: (namespace: string) => void
   logger: SessionExtractorLogger
+}
+
+export function writeSessionUsefulness(params: Pick<
+  ApplyAutoSessionVerdictsParams, 'db' | 'store' | 'helpfulIds' | 'ratedAt'
+> & {
+  observerStore: SqliteSessionObserverStore
+  session: Pick<ObservedSessionState, 'sessionId' | 'provider' | 'userId' | 'project' | 'cwd'>
+  candidates: ApplyAutoSessionVerdictsParams['memories']
+  helpfulSummary?: string
+  allowNegatives?: boolean
+  snapshotMemoryCount?: number
+  logger: SessionExtractorLogger
+}): void {
+  const { db, store, observerStore, session, candidates, helpfulIds, helpfulSummary, ratedAt } = params
+  const { sessionId, provider, project, cwd } = session
+  const memories = params.allowNegatives ? candidates : candidates.filter(m => helpfulIds.has(m.id))
+  if (memories.length === 0) return
+
+  applyAutoSessionVerdicts({ db, store, sessionId, provider, project, cwd, memories, helpfulIds, ratedAt })
+  const userId = normalizeNoticeUserId(session.userId)
+  if (helpfulIds.size > 0 && helpfulSummary && userId) {
+    try {
+      const idList = [...helpfulIds]
+      const placeholders = idList.map(() => '?').join(', ')
+      const effectiveRows = db.query<{ memory_id: string }, (string | number)[]>(
+        `SELECT memory_id FROM session_memory_verdicts
+         WHERE session_id = ? AND provider = ? AND memory_id IN (${placeholders})
+           AND COALESCE(user_verdict, auto_verdict) = 'helpful'`
+      ).all(sessionId, provider, ...idList)
+      if (effectiveRows.length === idList.length
+        && normalizeNoticeUserId(readSessionNoticeUserId(db, sessionId, provider)) === userId) {
+        enqueueHelpfulNotice(db, { userId, sessionId, provider, summary: helpfulSummary, helpfulIds, nowMs: ratedAt })
+      }
+    } catch (error) {
+      params.logger.warn(`Failed to enqueue helpful memory notice: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  // Retrieval counts are reconciled by extraction. Mid-session ratings only merge positive IDs.
+  const ratedMemoryCount = memories.length === candidates.length ? params.snapshotMemoryCount : undefined
+  observerStore.markMemoriesRated(
+    sessionId,
+    memories.map(m => m.id),
+    ratedMemoryCount === undefined ? undefined : { ratedMemoryCount },
+    provider
+  )
 }
 
 function selectChunkEndIndex(
@@ -589,7 +641,7 @@ export async function extractSessionDelta(
           runId
         })
         totalTokenUsage = addTokenUsage(totalTokenUsage, rating.tokenUsage)
-        if (rating.rated) {
+        if (rating.rated && !rating.truncated) {
           rawHelpfulIds = rating.helpfulIds
           helpfulSummary = rating.helpfulSummary
           ratedSucceeded = true
@@ -597,57 +649,23 @@ export async function extractSessionDelta(
         }
       }
 
-      if (ratedSucceeded && !dbPool.isClosed()) {
-        const ratedAt = clock.now()
+      if (ratedSucceeded && !isAborted() && !dbPool.isClosed()) {
         const helpfulIds = new Set(
           rawHelpfulIds.filter(id => typeof id === 'string' && allowedIds.has(id))
         )
-        const allowNegatives = canRecordNegatives && !hadUnknownIds
-        const memoriesToRate = allowNegatives
-          ? unratedMemories
-          : unratedMemories.filter(m => helpfulIds.has(m.id))
-
-        if (memoriesToRate.length > 0) {
-          const db = dbPool.getDb(namespace)
-          applyAutoSessionVerdicts({
-            db,
-            store: adapters.store,
-            sessionId,
-            provider: effectiveProvider,
-            project: session.project,
-            cwd: session.cwd,
-            memories: memoriesToRate,
-            helpfulIds,
-            ratedAt
-          })
-          if (helpfulIds.size > 0 && helpfulSummary && session.userId !== CONFLICTED_NOTICE_USER_ID) {
-            const userId = normalizeNoticeUserId(session.userId) ?? /^user_(\d+)$/.exec(namespace)?.[1]
-            if (userId) {
-              try {
-                enqueueHelpfulNotice(db, {
-                  userId,
-                  sessionId,
-                  provider: effectiveProvider,
-                  summary: helpfulSummary,
-                  helpfulIds,
-                  nowMs: ratedAt
-                })
-              } catch (error) {
-                logger.warn(`Failed to enqueue helpful memory notice: ${error instanceof Error ? error.message : String(error)}`)
-              }
-            }
-          }
-          const nextRatedCount =
-            allowNegatives || memoriesToRate.length === unratedMemories.length
-              ? snapshotMemoryCount
-              : ratedMemoryCount
-          observerStore.markMemoriesRated(
-            sessionId,
-            memoriesToRate.map(m => m.id),
-            { countedMemoryCount: snapshotMemoryCount, ratedMemoryCount: nextRatedCount },
-            effectiveProvider
-          )
-        }
+        writeSessionUsefulness({
+          db: dbPool.getDb(namespace),
+          store: adapters.store,
+          observerStore,
+          session,
+          candidates: unratedMemories,
+          helpfulIds,
+          ...(helpfulSummary ? { helpfulSummary } : {}),
+          ratedAt: clock.now(),
+          allowNegatives: canRecordNegatives && !hadUnknownIds,
+          snapshotMemoryCount,
+          logger
+        })
       }
     } catch (error) {
       if (!isAborted()) {

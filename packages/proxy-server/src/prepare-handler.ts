@@ -225,6 +225,7 @@ function commitFreshInjection(params: {
   telemetry?: RetrievalTelemetry
   durationMs?: number
   namespace: string
+  userId?: string
   dbPool: NamespaceDbPool
   vectorCache: VectorIndexCache
   injectionStore: SessionInjectionStore
@@ -248,6 +249,7 @@ function commitFreshInjection(params: {
     telemetry,
     durationMs,
     namespace,
+    userId,
     dbPool,
     vectorCache,
     injectionStore,
@@ -308,6 +310,7 @@ function commitFreshInjection(params: {
   const commitRes = injectionStore.commitInjection({
     db,
     ctx,
+    ...(userId ? { userId } : {}),
     injectedText,
     memoryIds,
     kind,
@@ -396,6 +399,7 @@ export async function handlePrepareRoute(
   if (req.method !== 'POST') {
     return errorJson(405, 'Method not allowed', { Allow: 'POST' })
   }
+  const promptArrivalMs = clock.now()
 
   if (req.headers.get('x-memory-wire-format')?.trim().toLowerCase() !== 'raw') {
     return errorJson(400, 'X-Memory-Wire-Format: raw is required')
@@ -446,23 +450,8 @@ export async function handlePrepareRoute(
     return errorJson(400, 'Failed to read request body')
   }
 
-  let snapshotId: string | undefined
-  let canPeekNotice = false
-  const noticeUserId = mode === 'full' ? normalizeNoticeUserId(userId) : undefined
-  const respond = (result: PrepareResult): Response => {
-    let pendingNotice: PendingHelpfulNotice | null = null
-    if (noticeUserId && canPeekNotice && !req.signal.aborted) {
-      try {
-        pendingNotice = peekPendingHelpfulNotice(dbPool.getDb(namespace), noticeUserId, clock.now())
-      } catch {
-        // Notice lookup is best-effort.
-      }
-    }
-    return formatRawPrepareResponse(result, snapshotId, pendingNotice)
-  }
-
   if (req.signal.aborted) {
-    return respond(NOOP_PREPARE_RESULT)
+    return formatRawPrepareResponse(NOOP_PREPARE_RESULT)
   }
 
   const ctx = await injectionStore.prepareTurn({
@@ -504,6 +493,7 @@ export async function handlePrepareRoute(
   const skipObserveSnapshot =
     isHeadCompaction
     || (mode === 'full' && ctx.mode === 'replay_only' && ctx.wire?.skipObserve === true)
+  let snapshotId: string | undefined
   if (
     ((mode === 'full' && ctx.mode === 'full') || compactionAckSnapshot || skipObserveSnapshot)
     && !ctx.invalidJson
@@ -526,15 +516,34 @@ export async function handlePrepareRoute(
   }
 
   if (ctx.invalidJson || req.signal.aborted) {
-    return respond(NOOP_PREPARE_RESULT)
+    return formatRawPrepareResponse(NOOP_PREPARE_RESULT, snapshotId)
   }
 
-  canPeekNotice =
+  const canPeekNotice =
     mode === 'full'
     && ctx.mode === 'full'
     && ctx.eligible
     && ctx.kind !== 'compaction'
     && ctx.wire?.skipObserve !== true
+  const noticeUserId = normalizeNoticeUserId(userId)
+  const respond = (result: PrepareResult): Response => {
+    let pendingNotice: PendingHelpfulNotice | null = null
+    if (canPeekNotice && noticeUserId && !req.signal.aborted) {
+      const noticeScope = { userId: noticeUserId, sessionId: ctx.sessionId, provider: ctx.provider }
+      try {
+        pendingNotice = peekPendingHelpfulNotice(dbPool.getDb(namespace), noticeScope, clock.now())
+      } catch {
+        // Notice lookup is best-effort.
+      }
+
+      const incomingPromptText = ctx.prompt?.viewText?.trim()
+      if (ctx.kind === 'prompt' && ctx.prompt && incomingPromptText
+        && !(ctx.prompt.isPeerMessage ?? isStandaloneVardePeerMessage(ctx.prompt.cleanText))) {
+        void observer.scheduleHelpfulRating({ ...noticeScope, namespace, incomingPromptText, promptArrivalMs })
+      }
+    }
+    return formatRawPrepareResponse(result, snapshotId, pendingNotice)
+  }
 
   const respondNoopOrReplay = (): Response =>
     respond(
@@ -616,6 +625,7 @@ export async function handlePrepareRoute(
         triggerPreview: failureTriggerPreview,
         durationMs: failRes.durationMs,
         namespace,
+        ...(userId ? { userId } : {}),
         dbPool,
         vectorCache,
         injectionStore,
@@ -719,6 +729,7 @@ export async function handlePrepareRoute(
         telemetry: ret.telemetry,
         durationMs: ret.durationMs,
         namespace,
+        ...(userId ? { userId } : {}),
         dbPool,
         vectorCache,
         injectionStore,

@@ -9,10 +9,13 @@ import {
   MAX_TOOL_INPUT_CHARS,
   MAX_TOOL_RESULT_CHARS,
   NEW_EVENTS_BOUNDARY_MARKER,
+  emptyTokenUsage,
+  type CoreTranscriptEvent,
   type DiscoveryRecord,
   type EmbeddingClient,
   type ExtractionRun,
   type LlmCompletionRequest,
+  type LlmCompletionResponse,
   type LlmTransport
 } from '@claude-memory/core'
 import { listExtractionRuns } from '../src/analytics/queries.js'
@@ -54,6 +57,7 @@ import {
 } from './gemini-fixture.js'
 
 const DIM = DEFAULT_SERVER_EMBEDDING_DIM
+const HELPFUL_RATING_SUMMARY = 'Recalled WAL settings and verified the journal mode.'
 const tempDirs: string[] = []
 
 function makeTempDir(): string {
@@ -82,6 +86,51 @@ function makeEmbedder(onCall?: (texts: string[], apiKey?: string) => void): Embe
   }
 }
 
+function setupHelpfulRating(llm: LlmTransport) {
+  const namespace = 'obs_helpful_rating'
+  const userId = 'rating-user'
+  const memoryId = 'rating-memory'
+  const injectedAt = 1_000
+  const promptArrivalMs = injectedAt + 100
+  const clock = { now: () => promptArrivalMs }
+  const pool = new NamespaceDbPool({ dataDir: makeTempDir(), clock })
+  const vectorCache = new VectorIndexCache({ dim: DIM })
+  const embedder = makeEmbedder()
+  const observer = new SessionObserver({ dbPool: pool, clock, vectorCache, baseEmbedder: embedder, llm })
+  const observerStore = new SqliteSessionObserverStore({ namespace, dbPool: pool, clock })
+  const db = pool.getDb(namespace)
+  const repo = createSqliteSessionInjectionRepo()
+  const adapters = createNamespaceAdapters({ namespace, dbPool: pool, clock, vectorCache, embedder })
+  const initialPrompt = 'Run the SQLite migration and verify the journal mode'
+  const resultText = 'The migration completed and SQLite reported WAL mode.'
+  const followUpPrompt = 'That succeeded. Proceed to the next task.'
+  adapters.settingsStore.saveSettings({ extractionMinTokens: 0 })
+  const seed = (
+    sessionId: string,
+    provider: 'anthropic' | 'openai' = 'anthropic',
+    events: CoreTranscriptEvent[] = [
+      { type: 'user', text: initialPrompt, timestampMs: injectedAt - 1 },
+      { type: 'assistant', text: resultText, timestampMs: injectedAt + 1 }
+    ]
+  ) => {
+    repo.commitInjectionTx(db, {
+      sessionId, provider, userId, epoch: 0, anchorKey: 'initial', anchorKind: 'prompt',
+      occurrenceIdx: 0, injectedText: 'Use PRAGMA journal_mode = WAL',
+      memoryIds: [memoryId], nowMs: injectedAt
+    })
+    observerStore.appendEvents({ sessionId, provider, events })
+    return { namespace, sessionId, provider, userId, promptArrivalMs, incomingPromptText: followUpPrompt }
+  }
+  return {
+    initialPrompt, resultText, followUpPrompt, memoryId, injectedAt, db, observer, observerStore,
+    seed,
+    async close() {
+      await observer.stop()
+      pool.closeAll()
+    }
+  }
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
@@ -89,6 +138,305 @@ afterEach(() => {
 })
 
 describe('session-observer.ts — async observer, triggers, reconciliation & rating', () => {
+  it('advances the helpfulness cursor for empty, unknown-ID and truncated ratings without writing verdicts', async () => {
+    const calls: LlmCompletionRequest[] = []
+    let response: LlmCompletionResponse
+    const fixture = setupHelpfulRating({
+      async complete(req) {
+        calls.push(req)
+        return response
+      }
+    })
+    const { memoryId, observer, observerStore, db, seed, injectedAt } = fixture
+    try {
+      for (const [label, helpfulIds, stopReason] of [
+        ['empty', [], 'tool_use'],
+        ['unknown-id', [memoryId, 'unknown'], 'tool_use'],
+        ['truncated', [memoryId], 'max_tokens']
+      ] as const) {
+        response = {
+          toolUse: { name: 'emit_usefulness', input: { helpfulIds, helpfulSummary: HELPFUL_RATING_SUMMARY } },
+          usage: emptyTokenUsage(),
+          stopReason
+        }
+        const prompt = seed(label)
+        await observer.scheduleHelpfulRating(prompt)
+        expect(observerStore.loadSession(prompt.sessionId, prompt.provider)).toMatchObject({
+          helpfulRatedThrough: injectedAt, ratedMemoryIds: [], countedMemoryCount: 0, ratedMemoryCount: 0
+        })
+        await observer.scheduleHelpfulRating({ ...prompt, promptArrivalMs: prompt.promptArrivalMs + 1 })
+      }
+      expect(calls).toHaveLength(3)
+
+      const noEvidence = seed('no-evidence', 'anthropic', [
+        { type: 'user', text: fixture.initialPrompt, timestampMs: injectedAt }
+      ])
+      await observer.scheduleHelpfulRating(noEvidence)
+      expect(observerStore.loadSession(noEvidence.sessionId, noEvidence.provider)?.helpfulRatedThrough).toBe(injectedAt)
+      const staleEvidence = seed('stale-evidence', 'anthropic', [
+        { type: 'user', text: fixture.initialPrompt, timestampMs: injectedAt - 1 },
+        { type: 'assistant', text: fixture.resultText, timestampMs: injectedAt - 1 }
+      ])
+      await observer.scheduleHelpfulRating(staleEvidence)
+      expect(observerStore.loadSession(staleEvidence.sessionId, staleEvidence.provider)?.helpfulRatedThrough).toBe(injectedAt)
+      expect(calls).toHaveLength(3)
+      expect(db.query('SELECT memory_id FROM session_memory_verdicts').all()).toEqual([])
+      expect(db.query('SELECT id FROM pending_helpful_notices').all()).toEqual([])
+    } finally {
+      await fixture.close()
+    }
+  })
+
+  it('keeps bounded hindsight and skips duplicate ratings when a terminal flush wins the race', async () => {
+    const started = Promise.withResolvers<LlmCompletionRequest>()
+    const release = Promise.withResolvers<void>()
+    const fixture = setupHelpfulRating({
+      async complete(req) {
+        const name = req.tools![0]!.name
+        const usage = emptyTokenUsage()
+        if (name === 'emit_usefulness') {
+          started.resolve(req)
+          await release.promise
+          return {
+            toolUse: { name, input: { helpfulIds: [fixture.memoryId], helpfulSummary: HELPFUL_RATING_SUMMARY } },
+            usage
+          }
+        }
+        return {
+          toolUse: {
+            name, input: { records: [], helpfulMemoryIds: [fixture.memoryId], helpfulSummary: HELPFUL_RATING_SUMMARY }
+          },
+          usage
+        }
+      }
+    })
+    const { observer, observerStore, db, seed, injectedAt, initialPrompt, resultText, followUpPrompt } = fixture
+    const events: CoreTranscriptEvent[] = [
+      { type: 'user', text: 'Older unrelated turn', timestampMs: injectedAt },
+      { type: 'assistant', text: 'Older unrelated response', timestampMs: injectedAt },
+      { type: 'user', text: initialPrompt, timestampMs: injectedAt },
+      ...Array.from({ length: 5 }, (_, i): CoreTranscriptEvent => ({
+        type: 'assistant', text: `Log ${i} ${'x'.repeat(16_000)}`, timestampMs: injectedAt
+      })),
+      { type: 'assistant', text: resultText, timestampMs: injectedAt }
+    ]
+    try {
+      const prompt = seed('flush-race', 'anthropic', events)
+      const rating = observer.scheduleHelpfulRating(prompt)
+      const request = await started.promise
+      const transcript = request.messages[0]!.content.split('\n\nTranscript:\n')[1]!
+      expect(transcript.length).toBeLessThanOrEqual(48_000)
+      expect(transcript).toContain(initialPrompt)
+      expect(transcript).toContain(resultText)
+      expect(transcript).not.toContain('Older unrelated turn')
+      expect(transcript.trimEnd().endsWith(followUpPrompt)).toBe(true)
+
+      await observer.flushSession(prompt.namespace, prompt.sessionId, 'idle', { provider: prompt.provider })
+      const notices = () => db.query('SELECT helpful_memory_ids_json, delivered_at FROM pending_helpful_notices').all()
+      const expected = [{ helpful_memory_ids_json: JSON.stringify([fixture.memoryId]), delivered_at: null }]
+      expect(notices()).toEqual(expected)
+
+      release.resolve()
+      await rating
+      expect(notices()).toEqual(expected)
+      expect(observerStore.loadSession(prompt.sessionId, prompt.provider)).toMatchObject({
+        helpfulRatedThrough: injectedAt, ratedMemoryIds: [fixture.memoryId]
+      })
+    } finally {
+      release.resolve()
+      await fixture.close()
+    }
+  })
+
+  it('limits mid-session ratings to two in flight and aborts both when the observer stops', async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const calls: LlmCompletionRequest[] = []
+    const fixture = setupHelpfulRating({
+      async complete(req) {
+        calls.push(req)
+        if (calls.length === 2) started.resolve()
+        await release.promise
+        return { usage: emptyTokenUsage() }
+      }
+    })
+    const { observer, observerStore, seed } = fixture
+    try {
+      const first = seed('shared-id')
+      const second = seed(first.sessionId, 'openai')
+      const skipped = seed('over-capacity')
+      const firstRating = observer.scheduleHelpfulRating(first)
+      await observer.scheduleHelpfulRating(first)
+      const secondRating = observer.scheduleHelpfulRating(second)
+      await started.promise
+      await observer.scheduleHelpfulRating(skipped)
+      expect(calls).toHaveLength(2)
+      await observer.stop()
+      await Promise.all([firstRating, secondRating])
+      expect(calls.every(call => call.signal?.aborted)).toBe(true)
+      for (const prompt of [first, second, skipped]) {
+        expect(observerStore.loadSession(prompt.sessionId, prompt.provider)?.helpfulRatedThrough).toBe(0)
+      }
+    } finally {
+      release.resolve()
+      await fixture.close()
+    }
+  })
+
+  it('keeps the initiating prompt after imported history, preserves marathon triggers on drain, and suppresses mixed or manually-rejected notices', async () => {
+    const importedTranscript = Promise.withResolvers<string>()
+    const partialStarted = Promise.withResolvers<void>()
+    const partialRelease = Promise.withResolvers<void>()
+    let marathonExtractions = 0
+    const memoryA = 'mem-race-a'
+    const memoryB = 'mem-race-b'
+    const namespace = 'obs_helpful_edge_fixes'
+    const userId = 'rating-user'
+    const injectedAt = 1_000
+    const promptArrivalMs = injectedAt + 100
+    const clock = { now: () => promptArrivalMs }
+    const pool = new NamespaceDbPool({ dataDir: makeTempDir(), clock })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    const embedder = makeEmbedder()
+    const observer = new SessionObserver({
+      dbPool: pool,
+      clock,
+      vectorCache,
+      baseEmbedder: embedder,
+      marathonCharThreshold: 200,
+      marathonCooldownMs: 0,
+      llm: {
+        async complete(req) {
+          const toolName = req.tools![0]!.name
+          const content = req.messages[0]!.content
+          if (toolName === 'emit_records') {
+            marathonExtractions += 1
+            return { toolUse: { name: toolName, input: { records: [], helpfulMemoryIds: [] } }, usage: emptyTokenUsage() }
+          }
+          if (content.includes('imported-match-prompt')) {
+            importedTranscript.resolve(content.split('\n\nTranscript:\n')[1]!)
+            return { toolUse: { name: toolName, input: { helpfulIds: [] } }, usage: emptyTokenUsage() }
+          }
+          if (content.includes(memoryB)) {
+            partialStarted.resolve()
+            await partialRelease.promise
+            return {
+              toolUse: { name: toolName, input: { helpfulIds: [memoryA, memoryB], helpfulSummary: 'Used A and B.' } },
+              usage: emptyTokenUsage()
+            }
+          }
+          return {
+            toolUse: { name: toolName, input: { helpfulIds: [memoryA], helpfulSummary: 'Used A.' } },
+            usage: emptyTokenUsage()
+          }
+        }
+      }
+    })
+    const observerStore = new SqliteSessionObserverStore({ namespace, dbPool: pool, clock })
+    const db = pool.getDb(namespace)
+    const repo = createSqliteSessionInjectionRepo()
+    const adapters = createNamespaceAdapters({ namespace, dbPool: pool, clock, vectorCache, embedder })
+    adapters.settingsStore.saveSettings({ extractionMinTokens: 0 })
+
+    try {
+      // 1. Imported history batch + later newer tool timestamp still retains actual initiating prompt
+      const importedSid = 'sess-imported-history'
+      repo.commitInjectionTx(db, {
+        sessionId: importedSid, provider: 'anthropic', userId, epoch: 0, anchorKey: 'imp', anchorKind: 'prompt',
+        occurrenceIdx: 0, injectedText: 'WAL note', memoryIds: [memoryA],
+        injectedMemories: [{ id: memoryA, type: 'discovery', snippet: 'WAL note', injectedAt, prompt: 'imported-match-prompt' }],
+        nowMs: injectedAt
+      })
+      observerStore.appendEvents({
+        sessionId: importedSid, provider: 'anthropic', userId,
+        events: [
+          { type: 'user', text: 'Earlier unrelated imported prompt', timestampMs: injectedAt },
+          { type: 'assistant', text: 'Earlier unrelated reply', timestampMs: injectedAt },
+          { type: 'user', text: 'imported-match-prompt', timestampMs: injectedAt },
+          { type: 'assistant', text: 'Used WAL note to run migration.', timestampMs: injectedAt + 20 }
+        ]
+      })
+      await observer.scheduleHelpfulRating({
+        namespace, sessionId: importedSid, provider: 'anthropic', userId,
+        promptArrivalMs, incomingPromptText: 'Great, continue.'
+      })
+      const slice = await importedTranscript.promise
+      expect(slice).toContain('imported-match-prompt')
+      expect(slice).not.toContain('Earlier unrelated imported prompt')
+
+      // 2. Partial flush race suppresses mixed summary while still recording remaining verdict
+      const partialSid = 'sess-partial-race'
+      repo.commitInjectionTx(db, {
+        sessionId: partialSid, provider: 'anthropic', userId, epoch: 0, anchorKey: 'ab', anchorKind: 'prompt',
+        occurrenceIdx: 0, injectedText: 'Notes A and B', memoryIds: [memoryA, memoryB], nowMs: injectedAt
+      })
+      observerStore.appendEvents({
+        sessionId: partialSid, provider: 'anthropic', userId,
+        events: [
+          { type: 'user', text: 'Apply A and B', timestampMs: injectedAt - 1 },
+          { type: 'assistant', text: 'Applied both.', timestampMs: injectedAt + 1 }
+        ]
+      })
+      const partialPromise = observer.scheduleHelpfulRating({
+        namespace, sessionId: partialSid, provider: 'anthropic', userId,
+        promptArrivalMs, incomingPromptText: 'Looks good.'
+      })
+      await partialStarted.promise
+      observerStore.markMemoriesRated(partialSid, [memoryA], undefined, 'anthropic')
+      partialRelease.resolve()
+      await partialPromise
+      expect(db.query('SELECT memory_id, auto_verdict FROM session_memory_verdicts WHERE session_id = ?').all(partialSid))
+        .toEqual([{ memory_id: memoryB, auto_verdict: 'helpful' }])
+      expect(db.query('SELECT id FROM pending_helpful_notices WHERE session_id = ?').all(partialSid)).toEqual([])
+
+      // 3. Manual unhelpful override suppresses helpful notice enqueueing
+      const overrideSid = 'sess-manual-unhelpful'
+      repo.commitInjectionTx(db, {
+        sessionId: overrideSid, provider: 'anthropic', userId, epoch: 0, anchorKey: 'ov', anchorKind: 'prompt',
+        occurrenceIdx: 0, injectedText: 'Note A', memoryIds: [memoryA], nowMs: injectedAt
+      })
+      observerStore.appendEvents({
+        sessionId: overrideSid, provider: 'anthropic', userId,
+        events: [
+          { type: 'user', text: 'Use A', timestampMs: injectedAt - 1 },
+          { type: 'assistant', text: 'Done.', timestampMs: injectedAt + 1 }
+        ]
+      })
+      db.run(
+        `INSERT INTO session_memory_verdicts (
+          session_id, provider, memory_id, snippet, first_injected_at, last_injected_at,
+          user_verdict, user_rated_at, usage_counted
+        ) VALUES (?, 'anthropic', ?, 'Note A', ?, ?, 'unhelpful', ?, 0)`,
+        overrideSid, memoryA, injectedAt, injectedAt, injectedAt + 5
+      )
+      await observer.scheduleHelpfulRating({
+        namespace, sessionId: overrideSid, provider: 'anthropic', userId,
+        promptArrivalMs, incomingPromptText: 'Next step.'
+      })
+      expect(db.query('SELECT id FROM pending_helpful_notices WHERE session_id = ?').all(overrideSid)).toEqual([])
+
+      // 4. Draining queued marathon-crossing observation inside scheduleHelpfulRating still triggers marathon extraction
+      const marathonSid = 'sess-drain-marathon'
+      repo.commitInjectionTx(db, {
+        sessionId: marathonSid, provider: 'anthropic', userId, epoch: 0, anchorKey: 'm', anchorKind: 'prompt',
+        occurrenceIdx: 0, injectedText: 'Note A', memoryIds: [memoryA], nowMs: injectedAt
+      })
+      observer.enqueue({
+        namespace, provider: 'anthropic', path: '/v1/messages', sessionId: marathonSid, userId,
+        assistantText: 'x'.repeat(500), toolCalls: []
+      })
+      await observer.scheduleHelpfulRating({
+        namespace, sessionId: marathonSid, provider: 'anthropic', userId,
+        promptArrivalMs, incomingPromptText: 'Continue.'
+      })
+      expect(marathonExtractions).toBeGreaterThanOrEqual(1)
+    } finally {
+      partialRelease.resolve()
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
   it('observes Gemini snapshots and raw history, then extracts the model-role tool failure on compaction', async () => {
     const namespace = 'obs_google'
     const pool = new NamespaceDbPool({ dataDir: makeTempDir() })

@@ -2,13 +2,19 @@ import type { Database } from 'bun:sqlite'
 import { DAY_MS } from '@claude-memory/core'
 import type { WireProvider } from './wire-types.js'
 
-const NOTICE_TTL_MS = 7 * DAY_MS
+const NOTICE_TTL_MS = DAY_MS
 const NOTICE_RETENTION_MS = 30 * DAY_MS
 export const CONFLICTED_NOTICE_USER_ID = '__conflict__'
 
 export interface PendingHelpfulNotice {
   id: number
   summary: string
+}
+
+interface HelpfulNoticeScope {
+  userId: string
+  sessionId: string
+  provider: WireProvider
 }
 
 export function normalizeNoticeUserId(raw: string | null | undefined): string | undefined {
@@ -27,10 +33,13 @@ export function mergeSessionNoticeUserId(
   return next ?? prev ?? null
 }
 
-export function enqueueHelpfulNotice(db: Database, params: {
-  userId: string
-  sessionId: string
-  provider: WireProvider
+export function readSessionNoticeUserId(db: Database, sessionId: string, provider: WireProvider): string | null {
+  return db.query<{ user_id: string | null }, [string, string]>(
+    'SELECT user_id FROM active_sessions WHERE session_id = ? AND provider = ?'
+  ).get(sessionId, provider)?.user_id ?? null
+}
+
+export function enqueueHelpfulNotice(db: Database, params: HelpfulNoticeScope & {
   summary: string
   helpfulIds: ReadonlySet<string>
   nowMs: number
@@ -38,8 +47,9 @@ export function enqueueHelpfulNotice(db: Database, params: {
   const { userId, sessionId, provider, summary, helpfulIds, nowMs } = params
   db.transaction(() => {
     db.run(
-      'UPDATE pending_helpful_notices SET delivered_at = -1 WHERE user_id = ? AND delivered_at IS NULL',
-      userId
+      `UPDATE pending_helpful_notices SET delivered_at = -1
+       WHERE user_id = ? AND session_id = ? AND provider = ? AND delivered_at IS NULL`,
+      userId, sessionId, provider
     )
     db.run(
       `INSERT INTO pending_helpful_notices (
@@ -52,12 +62,33 @@ export function enqueueHelpfulNotice(db: Database, params: {
   }).immediate()
 }
 
-export function peekPendingHelpfulNotice(db: Database, userId: string, nowMs: number): PendingHelpfulNotice | null {
-  return db.query<PendingHelpfulNotice, [string, number]>(
-    `SELECT id, summary FROM pending_helpful_notices
-     WHERE user_id = ? AND delivered_at IS NULL AND created_at >= ?
-     ORDER BY created_at DESC, id DESC LIMIT 1`
-  ).get(userId, nowMs - NOTICE_TTL_MS)
+export function peekPendingHelpfulNotice(
+  db: Database,
+  { userId, sessionId, provider }: HelpfulNoticeScope,
+  nowMs: number
+): PendingHelpfulNotice | null {
+  return db.query<PendingHelpfulNotice, [string, string, string, number]>(
+    `SELECT n.id, n.summary
+     FROM pending_helpful_notices n
+     JOIN active_sessions s
+       ON s.session_id = n.session_id
+      AND s.provider = n.provider
+      AND s.user_id = n.user_id
+     WHERE n.user_id = ?
+       AND n.session_id = ?
+       AND n.provider = ?
+       AND n.delivered_at IS NULL
+       AND n.created_at >= ?
+     ORDER BY n.created_at DESC, n.id DESC LIMIT 1`
+  ).get(userId, sessionId, provider, nowMs - NOTICE_TTL_MS)
+}
+
+export function retireSessionHelpfulNotices(db: Database, sessionId: string, provider: string): void {
+  db.run(
+    `UPDATE pending_helpful_notices SET delivered_at = -1
+     WHERE session_id = ? AND provider = ? AND delivered_at IS NULL`,
+    sessionId, provider
+  )
 }
 
 export function ackHelpfulNotice(db: Database, userId: string, noticeId: number, nowMs: number): void {

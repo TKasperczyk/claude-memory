@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Database } from 'bun:sqlite'
 import { afterEach, describe, expect, it } from 'bun:test'
+import { DAY_MS } from '@claude-memory/core'
 import {
   DatabasePoolClosedError,
   EmbeddingDimensionMismatchError,
@@ -19,6 +20,7 @@ import {
   validateNamespace
 } from '../src/db.js'
 import { NamespaceApiKeyRegistry } from '../src/http-utils.js'
+import { enqueueHelpfulNotice, peekPendingHelpfulNotice, retireSessionHelpfulNotices } from '../src/sqlite-helpful-notices.js'
 
 const tempDirs: string[] = []
 
@@ -636,6 +638,93 @@ describe('db.ts — namespace validation, security, schema & pool', () => {
     expect(() => pool.getDb('after_close')).toThrow(DatabasePoolClosedError)
     expect(() => pool.getDb('before_close')).toThrow(DatabasePoolClosedError)
     expect(pool.listOpenNamespaces()).toHaveLength(0)
+  })
+
+  it('adds the helpful-rating cursor and session notice index when reopening an existing database', () => {
+    const root = makeTempDir()
+    const namespace = 'helpful_notice_upgrade'
+    const indexName = 'idx_pending_helpful_notices_session'
+    const sessionId = 'existing-session'
+    const { db: original } = openNamespaceDatabase(root, namespace)
+    expect(original.query(`PRAGMA index_info(${indexName})`).all()).toHaveLength(5)
+    original.exec(`DROP INDEX ${indexName}; CREATE INDEX idx_pending_helpful_notices_user ON pending_helpful_notices(user_id, delivered_at, created_at DESC); ALTER TABLE active_sessions DROP COLUMN helpful_rated_through`)
+    original.run('INSERT INTO active_sessions (session_id) VALUES (?)', sessionId)
+    original.run(
+      `INSERT INTO pending_helpful_notices (user_id, session_id, provider, summary, created_at)
+       VALUES ('legacy-user', ?, 'anthropic', 'Legacy unowned notice', ?)`,
+      sessionId, Date.now()
+    )
+    original.close(false)
+
+    for (let reopen = 0; reopen < 2; reopen++) {
+      const { db } = openNamespaceDatabase(root, namespace)
+      try {
+        expect(db.query('SELECT helpful_rated_through FROM active_sessions WHERE session_id = ?')
+          .get(sessionId)).toEqual({ helpful_rated_through: 0 })
+        expect(db.query<{ name: string }, []>(`PRAGMA index_info(${indexName})`).all().map(row => row.name))
+          .toEqual(['user_id', 'session_id', 'provider', 'delivered_at', 'created_at'])
+        expect(db.query(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_pending_helpful_notices_user'`).get()).toBeNull()
+        expect(db.query('SELECT delivered_at FROM pending_helpful_notices WHERE session_id = ?').get(sessionId))
+          .toEqual({ delivered_at: -1 })
+      } finally {
+        db.close(false)
+      }
+    }
+  })
+
+  it('scopes notice lookup and superseding by user, session, and provider with a 24-hour TTL', () => {
+    const { db } = openNamespaceDatabase(makeTempDir(), 'helpful_notice_scope')
+    try {
+      const key = { userId: 'owner-a', sessionId: 'session-one', provider: 'anthropic' } as const
+      const otherUser = { ...key, userId: 'owner-b' }
+      const otherSession = { ...key, sessionId: 'session-two' }
+      const otherProvider = { ...key, provider: 'openai' } as const
+      const unowned = { userId: 'owner-a', sessionId: 'session-unowned', provider: 'anthropic' } as const
+      const nowMs = 2 * DAY_MS
+      const helpfulIds = new Set(['helpful-memory'])
+      type NoticeScope = Parameters<typeof peekPendingHelpfulNotice>[1]
+      const seedOwner = (scope: NoticeScope) =>
+        db.run('INSERT INTO active_sessions (session_id, provider, user_id) VALUES (?, ?, ?)',
+          scope.sessionId, scope.provider, scope.userId)
+      const enqueue = (scope: NoticeScope, summary: string) =>
+        enqueueHelpfulNotice(db, { ...scope, summary, helpfulIds, nowMs })
+      const peek = (scope: NoticeScope) => peekPendingHelpfulNotice(db, scope, nowMs)
+
+      seedOwner(key)
+      seedOwner(otherSession)
+      seedOwner(otherProvider)
+      db.run('INSERT INTO active_sessions (session_id, provider, user_id) VALUES (?, ?, NULL)',
+        unowned.sessionId, unowned.provider)
+
+      enqueue(key, 'old')
+      const oldId = peek(key)!.id
+      expect(peek(otherUser)).toBeNull()
+      expect(peek(otherSession)).toBeNull()
+      expect(peek(otherProvider)).toBeNull()
+      enqueue(otherUser, 'wrong owner')
+      enqueue(unowned, 'null owner')
+      enqueue(otherSession, 'other session')
+      enqueue(otherProvider, 'other provider')
+      enqueue(key, 'replacement')
+
+      expect(peek(key)?.summary).toBe('replacement')
+      expect(db.query('SELECT delivered_at FROM pending_helpful_notices WHERE id = ?').get(oldId))
+        .toEqual({ delivered_at: -1 })
+      expect(peek(otherUser)).toBeNull()
+      expect(peek(unowned)).toBeNull()
+      expect(peek(otherSession)?.summary).toBe('other session')
+      expect(peek(otherProvider)?.summary).toBe('other provider')
+      expect(peekPendingHelpfulNotice(db, key, nowMs + DAY_MS)?.summary).toBe('replacement')
+      expect(peekPendingHelpfulNotice(db, key, nowMs + DAY_MS + 1)).toBeNull()
+
+      retireSessionHelpfulNotices(db, key.sessionId, key.provider)
+      expect(peek(key)).toBeNull()
+      expect(peek(otherUser)).toBeNull()
+      expect(peek(otherSession)?.summary).toBe('other session')
+      expect(peek(otherProvider)?.summary).toBe('other provider')
+    } finally {
+      db.close(false)
+    }
   })
 
   it('fails fast with SchemaVersionMismatchError when an existing DB has an unsupported schema_version instead of silently restamping', () => {

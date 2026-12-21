@@ -1,8 +1,13 @@
 import {
   DAY_MS,
   HOUR_MS,
+  formatTranscript,
+  rateInjectedMemoriesCore,
   systemClock,
+  truncateTextWithMarker,
+  withTimeout,
   type Clock,
+  type CoreTranscriptEvent,
   type EmbeddingClient,
   type EmbeddingVector,
   type IdGenerator,
@@ -21,11 +26,13 @@ import { createScopedEmbedder } from './retrieval-service.js'
 import {
   DEFAULT_EXTRACTION_MAX_TOKENS,
   extractSessionDelta,
+  writeSessionUsefulness,
   type ExtractionDeltaOutcome,
   type FlushReason,
   type SessionExtractorLogger
 } from './session-extractor.js'
 import {
+  buildCoreTranscript,
   extractEventsFromObservePayload,
   extractProjectMetaFromPayload,
   isCompactionPayload,
@@ -34,9 +41,11 @@ import {
   type ObservePayload,
   type ObserveToolCallInput
 } from './session-wire-mapper.js'
+import { normalizeNoticeUserId, peekPendingHelpfulNotice } from './sqlite-helpful-notices.js'
 import {
   SqliteSessionObserverStore,
-  SqliteSettingsStore
+  SqliteSettingsStore,
+  createNamespaceAdapters
 } from './store-adapter.js'
 import { advanceCompactionEpochForSession } from './turn-injector.js'
 import type { VectorIndexCache } from './vector-index.js'
@@ -67,6 +76,13 @@ export const MAX_SNAPSHOT_NAMESPACE_BYTES = 4 * 1024 * 1024
 
 const MAX_SESSION_API_KEYS = 4096
 const MAX_CHUNKS_PER_FLUSH = 4
+const MAX_HELPFUL_RATINGS_IN_FLIGHT = 2
+const MAX_HELPFUL_RATING_CANDIDATES = 8
+const HELPFUL_RATING_TIMEOUT_MS = 15_000
+const HELPFUL_RATING_MAX_TOKENS = 800
+const HELPFUL_RATING_TRANSCRIPT_CHARS = 48_000
+const HELPFUL_RATING_TEXT_EVENT_CHARS = HELPFUL_RATING_TRANSCRIPT_CHARS / 4
+const MID_SESSION_GUIDANCE = 'This session is ongoing. Credit a memory only for a specific beneficial outcome already demonstrated in the supplied evidence. Never credit plans, pending background work, or advice the user corrected or rejected in the follow-up prompt. Return [] if uncertain.'
 
 export type SessionObserverLogger = SessionExtractorLogger
 
@@ -107,6 +123,133 @@ interface CachedPreparedSnapshot {
 interface CachedSessionApiKey {
   userId: string
   apiKey: string
+}
+
+interface HelpfulRatingPrompt {
+  namespace: string
+  sessionId: string
+  provider: WireProvider
+  userId: string
+  incomingPromptText: string
+  promptArrivalMs: number
+}
+
+function clipHelpfulRatingEvent(event: CoreTranscriptEvent): CoreTranscriptEvent {
+  if (!('text' in event) || event.text.length <= HELPFUL_RATING_TEXT_EVENT_CHARS) return event
+  return {
+    ...event,
+    text: truncateTextWithMarker(event.text, HELPFUL_RATING_TEXT_EVENT_CHARS, {
+      tailLength: HELPFUL_RATING_TEXT_EVENT_CHARS / 2
+    })
+  }
+}
+
+function normalizePromptForMatch(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+function selectHelpfulRatingCandidates<T extends { injectedAt: number }>(
+  eligible: T[],
+  limit: number
+): T[] {
+  const sorted = [...eligible].sort((a, b) => a.injectedAt - b.injectedAt)
+  const selected: T[] = []
+  let i = 0
+  while (i < sorted.length) {
+    const ts = sorted[i]!.injectedAt
+    let end = i + 1
+    while (end < sorted.length && sorted[end]!.injectedAt === ts) end += 1
+    const groupSize = end - i
+    if (selected.length > 0 && selected.length + groupSize > limit) break
+    selected.push(...sorted.slice(i, Math.min(end, i + (limit - selected.length))))
+    i = end
+    if (selected.length >= limit) break
+  }
+  return selected
+}
+
+function buildHelpfulRatingTranscript(
+  events: CoreTranscriptEvent[],
+  candidates: readonly { injectedAt: number; prompt?: string }[],
+  prompt: HelpfulRatingPrompt
+) {
+  const firstInjectedAt = candidates[0]?.injectedAt
+  if (firstInjectedAt === undefined) return
+  const boundary = events.findIndex(event => event.timestampMs !== undefined && event.timestampMs >= firstInjectedAt)
+  if (boundary < 0) return
+  const boundaryTs = events[boundary]!.timestampMs
+  let groupEnd = boundary
+  while (groupEnd + 1 < events.length && events[groupEnd + 1]!.timestampMs === boundaryTs) {
+    groupEnd += 1
+  }
+
+  let start = boundary
+  if (groupEnd > boundary) {
+    // Imported history batches share one observation timestamp even when later
+    // tool turns carry newer timestamps. Resolve the initiating prompt inside
+    // that first qualifying timestamp group rather than defaulting to events[0].
+    const storedPrompts = candidates
+      .map(c => (typeof c.prompt === 'string' ? normalizePromptForMatch(c.prompt) : ''))
+      .filter(p => p.length > 0)
+    let matched = -1
+    if (storedPrompts.length > 0) {
+      for (let i = groupEnd; i >= boundary; i--) {
+        const ev = events[i]!
+        if (ev.type !== 'user' || !ev.text) continue
+        const evText = normalizePromptForMatch(ev.text)
+        if (storedPrompts.some(p => evText === p || evText.includes(p) || p.includes(evText))) {
+          matched = i
+          break
+        }
+      }
+    }
+    if (matched >= 0) {
+      start = matched
+    } else {
+      let lastUserInGroup = -1
+      for (let i = groupEnd; i >= boundary; i--) {
+        if (events[i]!.type === 'user') {
+          lastUserInGroup = i
+          break
+        }
+      }
+      if (lastUserInGroup >= 0) {
+        start = lastUserInGroup
+      } else {
+        for (let i = boundary; i >= 0; i--) {
+          if (events[i]!.type === 'user') {
+            start = i
+            break
+          }
+        }
+      }
+    }
+  } else {
+    for (let i = start; i >= 0; i--) {
+      if (events[i]!.type === 'user') {
+        start = i
+        break
+      }
+    }
+  }
+
+  const initiating = events[start]?.type === 'user' ? clipHelpfulRatingEvent(events[start]!) : undefined
+  const followUp = clipHelpfulRatingEvent({
+    type: 'user', text: prompt.incomingPromptText, timestampMs: prompt.promptArrivalMs
+  })
+  const anchors = initiating ? [initiating, followUp] : [followUp]
+  let remaining = HELPFUL_RATING_TRANSCRIPT_CHARS - formatTranscript(anchors, HELPFUL_RATING_TRANSCRIPT_CHARS).length
+  const recent: CoreTranscriptEvent[] = []
+  for (let i = events.length - 1; i >= start + (initiating ? 1 : 0); i--) {
+    const event = clipHelpfulRatingEvent(events[i]!)
+    const chars = formatTranscript([event], HELPFUL_RATING_TRANSCRIPT_CHARS).length
+    if (chars === 0) continue
+    if (chars + 2 > remaining) break
+    recent.push(event)
+    remaining -= chars + 2
+  }
+  if (!recent.some(event => event.type !== 'user')) return
+  return buildCoreTranscript([...(initiating ? [initiating] : []), ...recent.reverse(), followUp])
 }
 
 function estimateSnapshotBytes(snapshot: CompactObserveSnapshot): number {
@@ -228,6 +371,7 @@ export class SessionObserver {
   private readonly preparedSnapshotNamespaceBytes = new Map<string, number>()
   private preparedSnapshotTotalBytes = 0
   private readonly activeWorkers = new Set<Promise<void>>()
+  private readonly helpfulRatings = new Map<string, Promise<void>>()
   private shutdownController = new AbortController()
   private inFlightCount = 0
   private preDrainedCount = 0
@@ -311,11 +455,11 @@ export class SessionObserver {
       this.sweepTimer = null
     }
 
-    while (this.activeWorkers.size > 0 || this.sessionLocks.size > 0 || this.queue.length > 0) {
+    while (this.activeWorkers.size > 0 || this.sessionLocks.size > 0 || this.queue.length > 0 || this.helpfulRatings.size > 0) {
       if (this.queue.length > 0 && this.activeWorkers.size < this.concurrency) {
         this.pumpQueue()
       }
-      const workers = Array.from(this.activeWorkers)
+      const workers = [...this.activeWorkers, ...this.helpfulRatings.values()]
       const locks = Array.from(this.sessionLocks.values())
       if (workers.length === 0 && locks.length === 0) break
       await Promise.allSettled([...workers, ...locks])
@@ -688,6 +832,114 @@ export class SessionObserver {
     })
   }
 
+  async scheduleHelpfulRating(params: HelpfulRatingPrompt): Promise<void> {
+    if (this.stopped || this.dbPool.isClosed() || !this.llm) return
+    const { namespace, sessionId, provider } = params
+    const key = `${namespace}\0${provider}\0${sessionId}`
+    if (this.helpfulRatings.has(key) || this.helpfulRatings.size >= MAX_HELPFUL_RATINGS_IN_FLIGHT) return
+
+    const rating = this.rateHelpfulMemories(params).catch(error => {
+      if (!this.stopped && !this.dbPool.isClosed()) {
+        this.logger.warn(`Mid-session usefulness rating error: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    })
+    this.helpfulRatings.set(key, rating)
+    try {
+      await rating
+    } finally {
+      this.helpfulRatings.delete(key)
+    }
+  }
+
+  private async rateHelpfulMemories(params: HelpfulRatingPrompt): Promise<void> {
+    const { namespace, sessionId, provider, userId, promptArrivalMs } = params
+    const { dbPool, vectorCache, clock } = this
+    const adapters = createNamespaceAdapters({ namespace, dbPool, vectorCache, provider, clock })
+    const persisted = adapters.settingsStore.loadSettings()
+    if (!persisted.autoExtract) return
+    const observerStore = new SqliteSessionObserverStore({ namespace, dbPool, clock })
+
+    const batch = await this.withPendingFlushLock(namespace, sessionId, async queued => {
+      if (dbPool.isClosed()) return
+      await this.drainPayloadsListUnlocked(namespace, sessionId, observerStore, queued, { triggerExtractions: true })
+      if (this.stopped || dbPool.isClosed()) return
+
+      const session = observerStore.loadSession(sessionId, provider)
+      if (!session || normalizeNoticeUserId(session.userId) !== userId) return
+      if (peekPendingHelpfulNotice(dbPool.getDb(namespace), params, clock.now())) return
+
+      const rated = new Set(session.ratedMemoryIds)
+      const eligible = session.injectedMemories.filter(mem =>
+        !rated.has(mem.id)
+        && !mem.refusalExcluded
+        && mem.injectedAt > session.helpfulRatedThrough
+        && mem.injectedAt < promptArrivalMs
+      )
+      const candidates = selectHelpfulRatingCandidates(eligible, MAX_HELPFUL_RATING_CANDIDATES)
+      if (candidates.length === 0) return
+
+      const nextCursor = candidates.at(-1)!.injectedAt
+      const transcript = buildHelpfulRatingTranscript(session.events, candidates, params)
+      if (!transcript) {
+        observerStore.advanceHelpfulRatedThrough(sessionId, provider, nextCursor)
+        return
+      }
+      return { candidates, nextCursor, transcript }
+    })
+    if (!batch || this.stopped || dbPool.isClosed()) return
+
+    // Let observation and extraction proceed while the model evaluates the snapshot.
+    const outcome = await withTimeout(
+      signal => rateInjectedMemoriesCore(batch.transcript, batch.candidates, {
+        // Sonnet's auto tool choice normally adds thinking headroom to maxTokens.
+        llm: this.createAbortAwareLlm(signal, HELPFUL_RATING_MAX_TOKENS),
+        model: persisted.settings.maintenanceModel,
+        maxTokens: HELPFUL_RATING_MAX_TOKENS,
+        maxTranscriptChars: HELPFUL_RATING_TRANSCRIPT_CHARS,
+        maxPromptTooLongRetries: 0,
+        extraSystemGuidance: MID_SESSION_GUIDANCE,
+        clock,
+        tokenUsage: adapters.tokenUsage,
+        sessionId,
+        runId: this.ids.nextId()
+      }),
+      { timeoutMs: HELPFUL_RATING_TIMEOUT_MS, signal: this.shutdownController.signal }
+    )
+    if (!outcome.completed) return
+    const rating = outcome.value
+
+    await this.withSessionLock(namespace, sessionId, async () => {
+      if (this.stopped || dbPool.isClosed()) return
+      const latest = observerStore.loadSession(sessionId, provider)
+      if (!latest || normalizeNoticeUserId(latest.userId) !== userId) return
+
+      observerStore.advanceHelpfulRatedThrough(sessionId, provider, batch.nextCursor)
+      if (!rating.rated || rating.hadUnknownIds || rating.truncated) return
+      const excludedIds = new Set(latest.ratedMemoryIds)
+      for (const memory of latest.injectedMemories) {
+        if (memory.refusalExcluded) excludedIds.add(memory.id)
+      }
+      const rawHelpfulIds = new Set(rating.helpfulIds)
+      const helpfulIds = new Set(rating.helpfulIds.filter(id => !excludedIds.has(id)))
+      if (helpfulIds.size === 0) return
+      // Suppress a model-generated summary when concurrent rating already claimed
+      // part of the set it describes, avoiding duplicate credit in the notice.
+      const summary = helpfulIds.size === rawHelpfulIds.size ? rating.helpfulSummary : undefined
+
+      writeSessionUsefulness({
+        db: dbPool.getDb(namespace),
+        store: adapters.store,
+        observerStore,
+        session: latest,
+        candidates: batch.candidates,
+        helpfulIds,
+        ...(summary ? { helpfulSummary: summary } : {}),
+        ratedAt: clock.now(),
+        logger: this.logger
+      })
+    })
+  }
+
   async sweepIdleSessions(nowMs?: number): Promise<number> {
     if (this.stopped || this.dbPool.isClosed() || this.isSweeping) return 0
     this.isSweeping = true
@@ -844,17 +1096,16 @@ export class SessionObserver {
     return direct?.provider ?? (fallbackToPreferred ? preferredProvider : undefined)
   }
 
-  private createAbortAwareLlm(): LlmTransport {
-    const shutdownSignal = this.shutdownController.signal
+  private createAbortAwareLlm(abortSignal = this.shutdownController.signal, maxTokens = Infinity): LlmTransport {
     const baseLlm = this.llm
     return {
       complete(req: LlmCompletionRequest): Promise<LlmCompletionResponse> {
-        if (shutdownSignal.aborted) {
-          return Promise.reject(makeAbortError(shutdownSignal))
+        if (abortSignal.aborted) {
+          return Promise.reject(makeAbortError(abortSignal))
         }
-        const signal = combineAbortSignals(req.signal, shutdownSignal)
-        const pending = baseLlm.complete(signal ? { ...req, signal } : req)
-        return raceWithAbortSignal(pending, shutdownSignal)
+        const signal = combineAbortSignals(req.signal, abortSignal) ?? abortSignal
+        const pending = baseLlm.complete({ ...req, signal, maxTokens: Math.min(req.maxTokens, maxTokens) })
+        return raceWithAbortSignal(pending, signal)
       }
     }
   }
@@ -932,11 +1183,11 @@ export class SessionObserver {
     }
   }
 
-  private async withPendingFlushLock(
+  private async withPendingFlushLock<T>(
     namespace: string,
     sessionId: string,
-    fn: (queuedPayloads: ObservePayload[]) => Promise<void>
-  ): Promise<void> {
+    fn: (queuedPayloads: ObservePayload[]) => Promise<T>
+  ): Promise<T> {
     const lockKey = `${namespace}\0${sessionId}`
     this.incrementPendingFlush(lockKey)
     const preDrained = this.dequeueMatchingPayloads(namespace, sessionId)
@@ -952,7 +1203,7 @@ export class SessionObserver {
 
     let releasedInLock = false
     try {
-      await this.withSessionLock(namespace, sessionId, async () => {
+      return await this.withSessionLock(namespace, sessionId, async () => {
         const fromPreFlush = this.preFlushQueues.get(lockKey) ?? []
         if (fromPreFlush.length > 0) {
           this.preFlushQueues.delete(lockKey)
@@ -965,7 +1216,7 @@ export class SessionObserver {
               : fromPreFlush.length > 0
                 ? fromPreFlush
                 : moreQueued
-          await fn(combined)
+          return await fn(combined)
         } finally {
           if (fromPreFlush.length > 0) {
             this.preDrainedCount = Math.max(0, this.preDrainedCount - fromPreFlush.length)
@@ -1161,50 +1412,106 @@ export class SessionObserver {
     }
   }
 
+  private async processSinglePayloadUnlocked(
+    namespace: string,
+    sessionId: string,
+    payload: ObservePayload,
+    observerStore: SqliteSessionObserverStore,
+    options: { triggerCompaction: boolean; triggerMarathon: boolean }
+  ): Promise<void> {
+    if (this.dbPool.isClosed()) return
+    const headers = payload.headers ?? {}
+    const snapshot = this.takePayloadSnapshot(namespace, payload)
+    if (snapshot?.skipObserve) {
+      return
+    }
+    if (this.isCompactionPayloadWithSnapshot(payload, snapshot)) {
+      await this.handleCompactionPayloadUnlocked(
+        namespace,
+        sessionId,
+        payload,
+        observerStore,
+        options.triggerCompaction,
+        snapshot
+      )
+      return
+    }
+
+    if (detectPostCompactionFromWire(headers) && !this.stopped) {
+      await this.extractSessionDeltaUnlocked(
+        namespace,
+        sessionId,
+        'compaction',
+        payload.openRouterApiKey,
+        payload.provider
+      )
+    }
+
+    const now = this.clock.now()
+    const updated = this.appendObservedPayloadToSession(observerStore, payload, now, snapshot)
+    if (!options.triggerMarathon || !updated || this.stopped || this.shutdownController.signal.aborted) {
+      return
+    }
+
+    // Respect persisted failure backoff cooldown before triggering marathon extraction.
+    if (updated.nextRetryAt !== null && updated.nextRetryAt > now) {
+      return
+    }
+
+    const unextractedSlice = updated.events.slice(updated.lastExtractedEventIdx)
+    const unextractedChars = measureEventsChars(unextractedSlice)
+    if (unextractedChars > this.marathonCharThreshold) {
+      const marathonKey = `${namespace}\0${payload.provider}\0${payload.sessionId}`
+      const lastMarathonAt = this.lastMarathonRunAt.get(marathonKey)
+      const cooldownElapsed =
+        this.marathonCooldownMs === 0
+        || lastMarathonAt === undefined
+        || now - lastMarathonAt >= this.marathonCooldownMs
+      if (!cooldownElapsed) {
+        return
+      }
+      const outcome = await this.extractSessionDeltaUnlocked(
+        namespace,
+        payload.sessionId,
+        'marathon',
+        payload.openRouterApiKey,
+        payload.provider,
+        now
+      )
+      if (outcome.ok && !outcome.skipped) {
+        this.recordMarathonRunAt(marathonKey, this.clock.now())
+      }
+    }
+  }
+
   private async drainPayloadsListUnlocked(
     namespace: string,
     sessionId: string,
     observerStore: SqliteSessionObserverStore,
-    queued: ObservePayload[]
+    queued: ObservePayload[],
+    options: { triggerExtractions?: boolean } = {}
   ): Promise<void> {
     if (queued.length === 0) return
+    const triggerExtractions = options.triggerExtractions === true
 
     for (let i = 0; i < queued.length; i += 1) {
       if (this.dbPool.isClosed()) return
       const item = queued[i]!
-      const headers = item.headers ?? {}
-      const snapshot = this.takePayloadSnapshot(namespace, item)
-      if (snapshot?.skipObserve) {
-        continue
+      let triggerCompaction = !this.stopped
+      if (!triggerExtractions) {
+        const snapshot = this.peekPayloadSnapshot(namespace, item)
+        if (!snapshot?.skipObserve && this.isCompactionPayloadWithSnapshot(item, snapshot)) {
+          triggerCompaction = queued.slice(i + 1).some(later => {
+            const laterSnapshot = this.peekPayloadSnapshot(namespace, later)
+            if (laterSnapshot?.skipObserve) return false
+            return !this.isCompactionPayloadWithSnapshot(later, laterSnapshot)
+          })
+        }
       }
-      if (this.isCompactionPayloadWithSnapshot(item, snapshot)) {
-        const hasMoreNonCompaction = queued.slice(i + 1).some(later => {
-          const laterSnapshot = this.peekPayloadSnapshot(namespace, later)
-          if (laterSnapshot?.skipObserve) return false
-          return !this.isCompactionPayloadWithSnapshot(later, laterSnapshot)
-        })
-        await this.handleCompactionPayloadUnlocked(
-          namespace,
-          sessionId,
-          item,
-          observerStore,
-          hasMoreNonCompaction,
-          snapshot
-        )
-        continue
-      }
-
-      if (detectPostCompactionFromWire(headers) && !this.stopped) {
-        await this.extractSessionDeltaUnlocked(
-          namespace,
-          sessionId,
-          'compaction',
-          item.openRouterApiKey,
-          item.provider
-        )
-      }
-
-      this.appendObservedPayloadToSession(observerStore, item, this.clock.now(), snapshot)
+      await this.processSinglePayloadUnlocked(namespace, sessionId, item, observerStore, {
+        triggerCompaction,
+        triggerMarathon: triggerExtractions
+      })
     }
   }
 
@@ -1213,71 +1520,15 @@ export class SessionObserver {
     const namespace = validateNamespace(payload.namespace)
     await this.withSessionLock(namespace, payload.sessionId, async () => {
       if (this.dbPool.isClosed()) return
-      const headers = payload.headers ?? {}
       const observerStore = new SqliteSessionObserverStore({
         namespace,
         dbPool: this.dbPool,
         clock: this.clock
       })
-      const snapshot = this.takePayloadSnapshot(namespace, payload)
-      if (snapshot?.skipObserve) {
-        return
-      }
-      if (this.isCompactionPayloadWithSnapshot(payload, snapshot)) {
-        await this.handleCompactionPayloadUnlocked(
-          namespace,
-          payload.sessionId,
-          payload,
-          observerStore,
-          !this.stopped,
-          snapshot
-        )
-        return
-      }
-
-      if (detectPostCompactionFromWire(headers) && !this.stopped) {
-        await this.extractSessionDeltaUnlocked(
-          namespace,
-          payload.sessionId,
-          'compaction',
-          payload.openRouterApiKey,
-          payload.provider
-        )
-      }
-
-      const now = this.clock.now()
-      const updated = this.appendObservedPayloadToSession(observerStore, payload, now, snapshot)
-      if (!updated || this.stopped || this.shutdownController.signal.aborted) return
-
-      // Respect persisted failure backoff cooldown before triggering marathon extraction.
-      if (updated.nextRetryAt !== null && updated.nextRetryAt > now) {
-        return
-      }
-
-      const unextractedSlice = updated.events.slice(updated.lastExtractedEventIdx)
-      const unextractedChars = measureEventsChars(unextractedSlice)
-      if (unextractedChars > this.marathonCharThreshold) {
-        const marathonKey = `${namespace}\0${payload.provider}\0${payload.sessionId}`
-        const lastMarathonAt = this.lastMarathonRunAt.get(marathonKey)
-        const cooldownElapsed =
-          this.marathonCooldownMs === 0
-          || lastMarathonAt === undefined
-          || now - lastMarathonAt >= this.marathonCooldownMs
-        if (!cooldownElapsed) {
-          return
-        }
-        const outcome = await this.extractSessionDeltaUnlocked(
-          namespace,
-          payload.sessionId,
-          'marathon',
-          payload.openRouterApiKey,
-          payload.provider,
-          now
-        )
-        if (outcome.ok && !outcome.skipped) {
-          this.recordMarathonRunAt(marathonKey, this.clock.now())
-        }
-      }
+      await this.processSinglePayloadUnlocked(namespace, payload.sessionId, payload, observerStore, {
+        triggerCompaction: !this.stopped,
+        triggerMarathon: true
+      })
     })
   }
 

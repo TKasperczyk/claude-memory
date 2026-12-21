@@ -36,7 +36,11 @@ import {
   parseJsonArraySafe,
   parseStringIdsArraySafe
 } from './sqlite-bm25.js'
-import { mergeSessionNoticeUserId } from './sqlite-helpful-notices.js'
+import {
+  CONFLICTED_NOTICE_USER_ID,
+  mergeSessionNoticeUserId,
+  retireSessionHelpfulNotices
+} from './sqlite-helpful-notices.js'
 import { decodeFloat32Blob, encodeFloat32Blob } from './vector-index.js'
 import type { WireProvider } from './wire-types.js'
 
@@ -88,6 +92,7 @@ export interface SessionInjectionRepo {
   commitInjectionTx(db: Database, params: {
     sessionId: string
     provider: string
+    userId?: string
     epoch: number
     anchorKey: string
     anchorKind: 'prompt' | 'failure'
@@ -438,17 +443,19 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
 
         const existing = db
           .query<{
+            user_id: string | null
             injected_memories_json: string
             recently_injected_ids_json: string
             retrieval_state_version: number
           }, [string, string]>(
-            `SELECT injected_memories_json, recently_injected_ids_json, retrieval_state_version
+            `SELECT user_id, injected_memories_json, recently_injected_ids_json, retrieval_state_version
              FROM active_sessions
              WHERE session_id = ? AND provider = ?`
           )
           .get(params.sessionId, params.provider)
 
         const wmHighWater = existing ? 0 : readWatermarkHighWater(db, params.sessionId, params.provider)
+        const userId = mergeSessionNoticeUserId(existing?.user_id, params.userId)
         const existingMemories = coerceMemoryEntries(parseJsonArraySafe(existing?.injected_memories_json))
         const mergedMemories = dedupeInjectedMemories([...existingMemories, ...newEntries])
 
@@ -471,11 +478,12 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
 
         db.run(
           `INSERT INTO active_sessions (
-            session_id, provider, project, cwd, created_at, last_seen_at,
+            session_id, provider, user_id, project, cwd, created_at, last_seen_at,
             last_progress_bytes, extracted_high_water, compaction_epoch, retrieval_state_version,
             recently_injected_ids_json, injected_memories_json, pruned_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
           ON CONFLICT(session_id, provider) DO UPDATE SET
+            user_id = excluded.user_id,
             project = COALESCE(excluded.project, active_sessions.project),
             cwd = COALESCE(excluded.cwd, active_sessions.cwd),
             last_seen_at = excluded.last_seen_at,
@@ -491,6 +499,7 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
             pruned_at = NULL`,
           params.sessionId,
           params.provider,
+          userId,
           cleanProject,
           cleanCwd,
           now,
@@ -504,6 +513,9 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
           updateProgressInt
         )
 
+        if (userId === CONFLICTED_NOTICE_USER_ID) {
+          retireSessionHelpfulNotices(db, params.sessionId, params.provider)
+        }
         if (safeEpoch > 0) {
           upsertSessionEpochRow(db, params.sessionId, params.provider, safeEpoch, now)
         }
@@ -858,6 +870,7 @@ export interface ObservedSessionState {
   ratedMemoryIds: string[]
   countedMemoryCount: number
   ratedMemoryCount: number
+  helpfulRatedThrough: number
   nextRetryAt: number | null
   retryCount: number
   firstFailureAt: number | null
@@ -907,6 +920,7 @@ interface ObservedSessionRow {
   rated_memory_ids_json: string
   counted_memory_count: number
   rated_memory_count: number
+  helpful_rated_through: number
   next_retry_at: number | null
   retry_count: number
   first_failure_at: number | null
@@ -916,7 +930,7 @@ interface ObservedSessionRow {
 const OBSERVED_SESSION_SELECT_COLS = `session_id, provider, user_id, project, cwd, created_at, last_seen_at,
   last_extracted_event_idx, extracted_high_water, last_ingested_msg_count, last_ingested_tail_hash,
   last_event_was_response, events_json, compaction_epoch, retrieval_state_version,
-  injected_memories_json, rated_memory_ids_json, counted_memory_count, rated_memory_count,
+  injected_memories_json, rated_memory_ids_json, counted_memory_count, rated_memory_count, helpful_rated_through,
   next_retry_at, retry_count, first_failure_at, pruned_at`
 
 function parseTranscriptEventsArraySafe(raw: string | null | undefined): CoreTranscriptEvent[] {
@@ -980,6 +994,7 @@ export class SqliteSessionObserverStore {
       ratedMemoryIds: parseStringIdsArraySafe(row.rated_memory_ids_json),
       countedMemoryCount: Math.max(0, row.counted_memory_count ?? 0),
       ratedMemoryCount: Math.max(0, row.rated_memory_count ?? 0),
+      helpfulRatedThrough: row.helpful_rated_through,
       nextRetryAt: row.next_retry_at ?? null,
       retryCount: Math.max(0, row.retry_count ?? 0),
       firstFailureAt: row.first_failure_at ?? null,
@@ -1158,6 +1173,10 @@ export class SqliteSessionObserverStore {
         clearStaleProject ? 1 : 0
       )
 
+      if (userId === CONFLICTED_NOTICE_USER_ID) {
+        retireSessionHelpfulNotices(db, params.sessionId, params.provider)
+      }
+
       let userTurnDelta = 0
       let firstPrompt: string | null = null
       for (const ev of params.events) {
@@ -1220,6 +1239,7 @@ export class SqliteSessionObserverStore {
           ratedMemoryIds: [],
           countedMemoryCount: 0,
           ratedMemoryCount: 0,
+          helpfulRatedThrough: 0,
           nextRetryAt: null,
           retryCount: 0,
           firstFailureAt: null,
@@ -1374,13 +1394,13 @@ export class SqliteSessionObserverStore {
   markMemoriesRated(
     sessionId: string,
     newlyRatedIds: string[],
-    counts: { countedMemoryCount: number; ratedMemoryCount: number },
+    counts?: { countedMemoryCount?: number; ratedMemoryCount?: number },
     provider: WireProvider = 'anthropic'
   ): void {
     if (!sessionId) return
     const db = this.dbPool.getDb(this.namespace)
-    const nextCounted = clampSafeNonNegativeInt(counts.countedMemoryCount, 0)
-    const nextRated = clampSafeNonNegativeInt(counts.ratedMemoryCount, 0)
+    const nextCounted = clampSafeNonNegativeInt(counts?.countedMemoryCount, 0)
+    const nextRated = clampSafeNonNegativeInt(counts?.ratedMemoryCount, 0)
 
     const tx = db.transaction(() => {
       const existing = db
@@ -1410,6 +1430,14 @@ export class SqliteSessionObserverStore {
       )
     })
     tx.immediate()
+  }
+
+  advanceHelpfulRatedThrough(sessionId: string, provider: WireProvider, timestampMs: number): void {
+    this.dbPool.getDb(this.namespace).run(
+      `UPDATE active_sessions SET helpful_rated_through = MAX(helpful_rated_through, ?)
+       WHERE session_id = ? AND provider = ?`,
+      clampSafeNonNegativeInt(timestampMs, 0), sessionId, provider
+    )
   }
 
   markRefusalExcludedInjectedMemories(

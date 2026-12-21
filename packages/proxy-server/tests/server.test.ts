@@ -17,6 +17,7 @@ import { ProxyConfigError, loadProxyServerConfig } from '../src/config.js'
 import * as proxyServerEntry from '../src/index.js'
 import { SERVER_CONTEXT_PREAMBLE } from '../src/retrieval-service.js'
 import { createSidecarServer, sanitizeErrorMessage, type MemorySidecarServer } from '../src/server.js'
+import { CONFLICTED_NOTICE_USER_ID, enqueueHelpfulNotice } from '../src/sqlite-helpful-notices.js'
 import { SqliteSessionObserverStore } from '../src/sqlite-sessions.js'
 import { createNamespaceAdapters } from '../src/store-adapter.js'
 import { DEFAULT_WIRE_PATHS, type WireProvider } from '../src/wire-types.js'
@@ -126,6 +127,27 @@ function unitBasis(index: number): number[] {
   return vec
 }
 
+function postMemory(
+  server: MemorySidecarServer,
+  route: string,
+  namespace: string,
+  userId: string | undefined,
+  body: unknown,
+  headers = {}
+): Promise<Response> {
+  return server.handleRequest(new Request(`http://localhost/v1/memory/${route}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
+      'X-Memory-Namespace': namespace,
+      ...(userId !== undefined ? { 'X-Memory-User-Id': userId } : {}),
+      ...headers
+    },
+    body: JSON.stringify(body)
+  }))
+}
+
 afterEach(async () => {
   while (runningServers.length > 0) {
     await runningServers.pop()!.stop()
@@ -136,7 +158,7 @@ afterEach(async () => {
 })
 
 describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /mcp, /me/*', () => {
-  it('queues helpful notices from observed sessions and peeks and acknowledges them per user', async () => {
+  it('delivers helpful notices only in their owned session and retires them on ownership conflict', async () => {
     const namespace = 'notice_shared'
     const personalNamespace = 'user_83'
     const memoryId = 'notice-memory'
@@ -144,7 +166,6 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
     const noticeTextHeader = 'x-memory-helpful-notice-text'
     const prompt = 'How do I enable WAL mode for concurrent SQLite access in the widget database?'
     const summary = 'Recalled WAL settings for the café widget, avoiding a write lock.'
-    const noticeTtlMs = 7 * DAY_MS
     let now = Date.now()
     let useStandaloneRating = false
     const clock = { now: () => now }
@@ -179,27 +200,15 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
       const { store, settingsStore } = createNamespaceAdapters({
         namespace: ns, dbPool: server.dbPool, vectorCache: server.vectorCache, embedder, clock
       })
-      settingsStore.saveSettings({ extractionMinTokens: 0 })
+      settingsStore.saveSettings({ extractionMinTokens: 0, enableTopicSuppression: false })
       await store.insert({
         id: memoryId, type: 'discovery', scope: 'project', project: GEMINI_PROJECT,
         what: 'Enable WAL mode for concurrent SQLite access in the widget database',
         where: 'src/db.ts', evidence: 'Verified PRAGMA journal_mode = WAL', confidence: 'verified'
       })
     }
-    const post = (route: string, ns: string, userId: string | undefined, body: unknown, headers = {}) =>
-      server.handleRequest(new Request(`http://localhost/v1/memory/${route}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Memory-Internal-Secret': TEST_INTERNAL_SECRET,
-          'X-Memory-Namespace': ns,
-          ...(userId !== undefined ? { 'X-Memory-User-Id': userId } : {}),
-          ...headers
-        },
-        body: JSON.stringify(body)
-      }))
     const prepare = (ns: string, sessionId: string, userId?: string, text = prompt, mode = 'full') =>
-      post('prepare', ns, userId, geminiBody([geminiUser(text)], { sessionId }), {
+      postMemory(server, 'prepare', ns, userId, geminiBody([geminiUser(text)], { sessionId }), {
         'X-Memory-Wire-Format': 'raw', 'X-Memory-Provider': 'google',
         'X-Memory-Session-Id': sessionId, 'X-Memory-Mode': mode
       })
@@ -208,7 +217,10 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
       expect(response.status).toBe(200)
       const snapshotId = response.headers.get('x-memory-snapshot-id')
       expect(snapshotId).toBeTruthy()
-      const observed = await post('observe', ns, userId, {
+      expect(server.dbPool.getDb(ns).query(
+        'SELECT user_id FROM active_sessions WHERE session_id = ? AND provider = ?'
+      ).get(sessionId, 'google')).toEqual({ user_id: userId === 'anonymous' ? null : userId ?? null })
+      const observed = await postMemory(server, 'observe', ns, undefined, {
         provider: 'google', sessionId, snapshotId, assistantText: 'Used the WAL setting successfully.'
       })
       expect(observed.status).toBe(202)
@@ -227,26 +239,30 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
             VALUES (?, 'expired', 'google', ?, ?)`, userB, summary, now - 31 * DAY_MS)
     expect((await prepareAndRate(namespace, one, userA)).headers.get(noticeIdHeader)).toBeNull()
     expect((await prepareAndRate(namespace, two, userB)).headers.get(noticeIdHeader)).toBeNull()
-    const withInjection = await prepareAndRate(namespace, three, userA)
-    const firstId = Number(withInjection.headers.get(noticeIdHeader))
+    expect((await prepareAndRate(namespace, three, userA)).headers.get(noticeIdHeader)).toBeNull()
+    const firstId = db.query<{ id: number }, [string]>(
+      'SELECT id FROM pending_helpful_notices WHERE session_id = ?'
+    ).get(one)!.id
     expect(firstId).toBeGreaterThan(0)
-    expect(Buffer.from(withInjection.headers.get(noticeTextHeader)!, 'base64url').toString('utf8')).toBe(summary)
     await prepareAndRate(namespace, 'notice-session-anonymous', 'anonymous')
 
     const rows = db.query(`SELECT id, user_id, session_id, provider, helpful_memory_ids_json, delivered_at
                            FROM pending_helpful_notices ORDER BY id`).all()
     expect(rows).toEqual([
-      { id: firstId, user_id: userA, session_id: one, provider: 'google', helpful_memory_ids_json: JSON.stringify([memoryId]), delivered_at: -1 },
+      { id: firstId, user_id: userA, session_id: one, provider: 'google', helpful_memory_ids_json: JSON.stringify([memoryId]), delivered_at: null },
       { id: firstId + 1, user_id: userB, session_id: two, provider: 'google', helpful_memory_ids_json: JSON.stringify([memoryId]), delivered_at: null },
       { id: firstId + 2, user_id: userA, session_id: three, provider: 'google', helpful_memory_ids_json: JSON.stringify([memoryId]), delivered_at: null }
     ])
     useStandaloneRating = true
     await prepareAndRate(personalNamespace, 'notice-session-legacy')
+    expect(server.dbPool.getDb(personalNamespace).query('SELECT user_id FROM pending_helpful_notices').get()).toBeNull()
+    await prepareAndRate(personalNamespace, 'notice-session-owned', '83')
     expect(server.dbPool.getDb(personalNamespace).query('SELECT user_id FROM pending_helpful_notices').get()).toEqual({ user_id: '83' })
 
     const noticeId = firstId + 2
-    const noOp = (userId?: string, mode?: string) => prepare(namespace, noOpSession, userId, trivialPrompt, mode)
-    now += noticeTtlMs
+    const noOp = (userId?: string, mode?: string, sessionId = three) =>
+      prepare(namespace, sessionId, userId, trivialPrompt, mode)
+    now += DAY_MS
     const unmodified = await noOp(userA)
     expect(unmodified.status).toBe(204)
     expect(unmodified.headers.get(noticeIdHeader)).toBe(String(noticeId))
@@ -256,6 +272,8 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
     expect((await noOp(userA, 'compaction')).headers.get(noticeIdHeader)).toBeNull()
     expect((await noOp()).headers.get(noticeIdHeader)).toBeNull()
     expect((await noOp('anonymous')).headers.get(noticeIdHeader)).toBeNull()
+    expect((await noOp(userA, 'full', noOpSession)).headers.get(noticeIdHeader)).toBeNull()
+    expect((await noOp(userB)).headers.get(noticeIdHeader)).toBeNull()
 
     // Claude helper turns (suggestion mode / inline compaction) must not peek notices,
     // while ordinary foreground tool-result replay turns still do.
@@ -281,40 +299,61 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
           messages
         })
       }))
-    const suggestionTurn = await claudePrepare('notice-cc-helper', [
+    const claudeNoticeScope = { userId: userA, sessionId: three, provider: 'anthropic' } as const
+    db.run('INSERT OR REPLACE INTO active_sessions (session_id, provider, user_id) VALUES (?, ?, ?)',
+      claudeNoticeScope.sessionId, claudeNoticeScope.provider, claudeNoticeScope.userId)
+    enqueueHelpfulNotice(db, { ...claudeNoticeScope, summary, helpfulIds: new Set([memoryId]), nowMs: now })
+    const claudeNoticeId = db.query<{ id: number }, [string, string]>(
+      'SELECT id FROM pending_helpful_notices WHERE session_id = ? AND provider = ?'
+    ).get(three, claudeNoticeScope.provider)!.id
+    const suggestionTurn = await claudePrepare(three, [
       { role: 'user', content: [{ type: 'text', text: '[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]' }] }
     ])
     expect(suggestionTurn.headers.get(noticeIdHeader)).toBeNull()
-    const inlineCompaction = await claudePrepare('notice-cc-compact', [
+    const inlineCompaction = await claudePrepare(three, [
       { role: 'user', content: [{ type: 'text', text: 'Check service status' }] },
       { role: 'assistant', content: [{ type: 'text', text: 'Service is healthy.' }] },
       { role: 'user', content: [{ type: 'text', text: 'Your task is to create a detailed summary of the conversation so far, paying close attention to the user\'s explicit requests and your previous actions.' }] }
     ])
     expect(inlineCompaction.headers.get(noticeIdHeader)).toBeNull()
-    const toolReplay = await claudePrepare('notice-cc-replay', [
+    const toolReplay = await claudePrepare(three, [
       { role: 'user', content: [{ type: 'text', text: 'Check service status' }] },
       { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-1', name: 'Bash', input: { command: 'echo ok' } }] },
       { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-1', content: 'ok' }] }
     ])
-    expect(toolReplay.headers.get(noticeIdHeader)).toBe(String(noticeId))
+    expect(toolReplay.headers.get(noticeIdHeader)).toBe(String(claudeNoticeId))
 
-    // Conflicting user IDs observing the same shared-namespace session suppress notice attribution.
-    const conflictSid = 'notice-session-conflict'
-    const conflictPrep = await prepare(namespace, conflictSid, userA, prompt)
-    const conflictSnap = conflictPrep.headers.get('X-Memory-Snapshot-Id')!
-    await post('observe', namespace, userA, {
-      provider: 'google', path: '/v1beta/models/gemini-4-neon:streamGenerateContent', sessionId: conflictSid,
-      snapshotId: conflictSnap, assistantText: 'Checked staging port.', toolCalls: []
-    })
-    await post('observe', namespace, userB, {
-      provider: 'google', path: '/v1beta/models/gemini-4-neon:streamGenerateContent', sessionId: conflictSid,
-      snapshotId: conflictSnap, assistantText: 'Follow-up from another user.', toolCalls: []
+    const conflictSid = 'notice-session-observe-conflict'
+    await prepareAndRate(namespace, conflictSid, userA)
+    const conflictPrep = await prepare(namespace, conflictSid, userA, trivialPrompt)
+    expect(conflictPrep.headers.get(noticeIdHeader)).toBeTruthy()
+    await postMemory(server, 'observe', namespace, userB, {
+      provider: 'google', sessionId: conflictSid,
+      snapshotId: conflictPrep.headers.get('x-memory-snapshot-id'),
+      assistantText: 'Follow-up from another user.'
     })
     await server.observer.flushSession(namespace, conflictSid, 'idle', { provider: 'google' })
-    expect(db.query('SELECT id FROM pending_helpful_notices WHERE session_id = ?').get(conflictSid)).toBeNull()
+    const expectRetired = (sessionId: string) => {
+      expect(db.query('SELECT user_id FROM active_sessions WHERE session_id = ? AND provider = ?')
+        .get(sessionId, 'google')).toEqual({ user_id: CONFLICTED_NOTICE_USER_ID })
+      expect(db.query('SELECT delivered_at FROM pending_helpful_notices WHERE session_id = ? AND provider = ?')
+        .all(sessionId, 'google')).toEqual([{ delivered_at: -1 }])
+    }
+    expectRetired(conflictSid)
+
+    const injectionConflictSid = 'notice-session-injection-conflict'
+    await prepareAndRate(namespace, injectionConflictSid, userA)
+    const conflictInjection = await prepare(namespace, injectionConflictSid, userB, `${prompt} Check the PRAGMA result.`)
+    expect(conflictInjection.headers.get('x-memory-kind')).toBe('prompt')
+    expectRetired(injectionConflictSid)
+    enqueueHelpfulNotice(db, {
+      userId: userA, sessionId: injectionConflictSid, provider: 'google', summary,
+      helpfulIds: new Set([memoryId]), nowMs: now
+    })
+    expect((await noOp(userA, 'full', injectionConflictSid)).headers.get(noticeIdHeader)).toBeNull()
 
     const ack = (userId: string | undefined, body: unknown, headers = {}) =>
-      post('notices/ack', namespace, userId, body, headers)
+      postMemory(server, 'notices/ack', namespace, userId, body, headers)
     const ackBody = { noticeId }
     expect((await ack(userA, ackBody, { 'X-Memory-Internal-Secret': '' })).status).toBe(401)
     expect((await ack(undefined, ackBody)).status).toBe(400)
@@ -327,11 +366,11 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
     expect((await ack(userA, ackBody)).status).toBe(204)
     expect((await noOp(userA)).headers.get(noticeIdHeader)).toBeNull()
     const deliveredAt = now
-    expect((await noOp(userB)).headers.get(noticeIdHeader)).toBe(String(firstId + 1))
+    expect((await noOp(userB, 'full', two)).headers.get(noticeIdHeader)).toBe(String(firstId + 1))
     now += 1
     expect((await ack(userA, ackBody)).status).toBe(204)
     expect(db.query('SELECT delivered_at FROM pending_helpful_notices WHERE id = ?').get(noticeId)).toEqual({ delivered_at: deliveredAt })
-    expect((await noOp(userB)).headers.get(noticeIdHeader)).toBeNull()
+    expect((await noOp(userB, 'full', two)).headers.get(noticeIdHeader)).toBeNull()
 
     db.exec('DROP TABLE pending_helpful_notices')
     const failedPeek = await noOp(userA)
@@ -342,6 +381,151 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
     await prepareAndRate(namespace, failedEnqueueSession, userA)
     const observerStore = new SqliteSessionObserverStore({ namespace, dbPool: server.dbPool, clock })
     expect(observerStore.loadSession(failedEnqueueSession, 'google')?.ratedMemoryIds).toEqual([memoryId])
+  })
+
+  it('rates prior injections asynchronously on the next human prompt and reconciles retrieval counts at idle', async () => {
+    const namespace = 'notice_mid_session'
+    const provider = 'anthropic'
+    const sessionId = 'mid-session'
+    const userId = 'mid-session-user'
+    const helpfulId = 'mid-helpful'
+    const unratedId = 'mid-unrated'
+    const freshId = 'mid-fresh'
+    const noticeIdHeader = 'x-memory-helpful-notice-id'
+    const firstPrompt = 'How do I enable WAL for concurrent SQLite writes?'
+    const assistantText = 'Enabled SQLite WAL and verified that all concurrent writes succeeded.'
+    const followUpPrompt = 'WAL worked for concurrent writes. Skip that unrelated cache advice. How can we checkpoint SQLite WAL?'
+    const freshMemory = 'Checkpoint SQLite WAL with PRAGMA wal_checkpoint'
+    const summary = 'Recalled WAL settings that let the concurrent writes succeed.'
+    const maintenanceModel = 'claude-sonnet-5-5'
+    let now = Date.now()
+    const clock = { now: () => now }
+    const embedding = new Float32Array(unitBasis(12))
+    const embedder = {
+      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+      async embed(texts: string[]) { return texts.map(() => embedding) }
+    }
+    const ratingStarted = Promise.withResolvers<LlmCompletionRequest>()
+    const releaseRating = Promise.withResolvers<void>()
+    const server = createSidecarServer(loadProxyServerConfig({
+      MEMORY_DATA_DIR: makeTempDir(),
+      MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+      OPENROUTER_API_KEY: 'sk-or-http-mid-rating'
+    }), {
+      clock, baseEmbedder: embedder,
+      llm: {
+        async complete(req) {
+          const name = req.tools![0]!.name
+          const usage = emptyTokenUsage()
+          if (name === 'emit_usefulness') {
+            ratingStarted.resolve(req)
+            await releaseRating.promise
+            return { toolUse: { name, input: { helpfulIds: [helpfulId], helpfulSummary: summary } }, usage }
+          }
+          if (name === 'emit_records') return { toolUse: { name, input: { records: [], helpfulMemoryIds: [] } }, usage }
+          const prompt = req.messages[0]!.content
+          const freshIndex = prompt.split('\n').find(line => line.includes(freshMemory))?.match(/^\[(\d+)\]/)?.[1]
+          const selectedIndices = freshIndex === undefined ? [0, 1] : [Number(freshIndex)]
+          return { toolUse: { name, input: { selectedIndices } }, usage }
+        }
+      }
+    })
+    runningServers.push(server)
+    const schedule = server.observer.scheduleHelpfulRating.bind(server.observer)
+    const ratings: Promise<void>[] = []
+    server.observer.scheduleHelpfulRating = params => {
+      const rating = schedule(params)
+      ratings.push(rating)
+      return rating
+    }
+    const { store, settingsStore } = createNamespaceAdapters({
+      namespace, dbPool: server.dbPool, vectorCache: server.vectorCache, embedder, clock
+    })
+    settingsStore.saveSettings({
+      extractionMinTokens: 0, extractionModel: 'claude-haiku-4-5', maintenanceModel, rerankMaxRecords: 2
+    })
+    const insert = (id: string, what: string) => store.insert({
+      id, what, type: 'discovery', scope: 'global', project: '', where: 'src/db.ts',
+      evidence: 'Verified in the SQLite integration test.', confidence: 'verified'
+    })
+    await insert(helpfulId, 'Enable WAL for concurrent SQLite database writes')
+    await insert(unratedId, 'Increase SQLite cache size for expensive read queries')
+
+    const prepare = (messages: unknown[], sid = sessionId) =>
+      postMemory(server, 'prepare', namespace, userId, {
+        model: maintenanceModel, stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }], messages
+      }, {
+        'X-Memory-Wire-Format': 'raw', 'X-Memory-Provider': provider,
+        'X-Memory-Session-Id': sid,
+        'X-Memory-Headers': JSON.stringify({ 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.352' })
+      })
+    const user = (text: string) => ({ role: 'user', content: [{ type: 'text', text }] })
+    const initial = user(firstPrompt)
+    const response = await prepare([initial])
+    expect(new Set(JSON.parse(response.headers.get('x-memory-injected-ids')!))).toEqual(new Set([helpfulId, unratedId]))
+    expect(ratings).toHaveLength(1)
+    await ratings.pop()
+    const injectedAt = now++
+    const snapshotId = response.headers.get('x-memory-snapshot-id')
+    expect(snapshotId).toBeTruthy()
+    expect((await postMemory(server, 'observe', namespace, userId, {
+      provider, sessionId, snapshotId, assistantText
+    })).status).toBe(202)
+
+    const toolReplay = await prepare([
+      initial,
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tool-wal', name: 'Bash', input: { command: 'sqlite3 widget.db' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-wal', content: 'wal' }] }
+    ])
+    expect(toolReplay.headers.get('x-memory-kind')).toBe('replay')
+    const priorTurns = [initial, { role: 'assistant', content: [{ type: 'text', text: assistantText }] }]
+    await prepare([...priorTurns, user('[SUGGESTION MODE: Suggest what the user might naturally type next into Claude Code.]')])
+    expect(ratings).toHaveLength(0)
+
+    await insert(freshId, freshMemory)
+    const db = server.dbPool.getDb(namespace)
+    const counters = (id: string) => db.query('SELECT usage_count, retrieval_count FROM memories WHERE id = ?').get(id)
+    const observerStore = new SqliteSessionObserverStore({ namespace, dbPool: server.dbPool, clock })
+    try {
+      const followUp = await prepare([...priorTurns, user(followUpPrompt)])
+      expect(JSON.parse(followUp.headers.get('x-memory-injected-ids')!)).toContain(freshId)
+      expect(followUp.headers.get(noticeIdHeader)).toBeNull()
+      expect(ratings).toHaveLength(1)
+      const ratingReq = await ratingStarted.promise
+      expect(ratingReq.model).toBe(maintenanceModel)
+      expect(ratingReq.maxTokens).toBe(800)
+      expect(JSON.stringify(ratingReq.system)).toContain('This session is ongoing')
+      const ratingPrompt = ratingReq.messages[0]!.content
+      expect(ratingPrompt).toContain(helpfulId)
+      expect(ratingPrompt).toContain(unratedId)
+      expect(ratingPrompt).not.toContain(freshId)
+      expect(ratingPrompt).toContain(firstPrompt)
+      expect(ratingPrompt).toContain(assistantText)
+      expect(ratingPrompt.trimEnd().endsWith(followUpPrompt)).toBe(true)
+      expect(counters(helpfulId)).toEqual({ usage_count: 0, retrieval_count: 0 })
+    } finally {
+      releaseRating.resolve()
+    }
+    await ratings.pop()
+    expect(counters(helpfulId)).toEqual({ usage_count: 1, retrieval_count: 0 })
+    expect(counters(unratedId)).toEqual({ usage_count: 0, retrieval_count: 0 })
+    expect(observerStore.loadSession(sessionId, provider)).toMatchObject({
+      ratedMemoryIds: [helpfulId], countedMemoryCount: 0, ratedMemoryCount: 0, helpfulRatedThrough: injectedAt
+    })
+    expect(db.query(
+      'SELECT memory_id FROM session_memory_verdicts WHERE session_id = ? AND auto_verdict IS NOT NULL'
+    ).all(sessionId)).toEqual([{ memory_id: helpfulId }])
+
+    await server.observer.flushSession(namespace, sessionId, 'idle', { provider })
+    expect(counters(helpfulId)).toEqual({ usage_count: 1, retrieval_count: 1 })
+    expect(counters(unratedId)).toEqual({ usage_count: 0, retrieval_count: 1 })
+    expect(counters(freshId)).toEqual({ usage_count: 0, retrieval_count: 1 })
+    now++
+    expect((await prepare([user('ok')], 'different-session')).headers.get(noticeIdHeader)).toBeNull()
+    const later = await prepare([...priorTurns, user(followUpPrompt), user('ok')])
+    expect(later.headers.get(noticeIdHeader)).toBeTruthy()
+    expect(Buffer.from(later.headers.get('x-memory-helpful-notice-text')!, 'base64url').toString('utf8')).toBe(summary)
   })
 
   it('prepares Google prompts and model-role failures through the HTTP contract with observation snapshots', async () => {

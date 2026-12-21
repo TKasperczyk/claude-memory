@@ -314,6 +314,7 @@ CREATE TABLE IF NOT EXISTS active_sessions (
   rated_memory_ids_json TEXT NOT NULL DEFAULT '[]',
   counted_memory_count INTEGER NOT NULL DEFAULT 0,
   rated_memory_count INTEGER NOT NULL DEFAULT 0,
+  helpful_rated_through INTEGER NOT NULL DEFAULT 0,
   next_retry_at INTEGER,
   retry_count INTEGER NOT NULL DEFAULT 0,
   first_failure_at INTEGER,
@@ -656,6 +657,11 @@ function ensureRerankCapturesTable(db: Database): void {
   }
 }
 
+const PENDING_HELPFUL_NOTICES_SESSION_INDEX_DDL = `
+CREATE INDEX IF NOT EXISTS idx_pending_helpful_notices_session
+  ON pending_helpful_notices(user_id, session_id, provider, delivered_at, created_at DESC);
+`
+
 const PENDING_HELPFUL_NOTICES_DDL = `
 CREATE TABLE IF NOT EXISTS pending_helpful_notices (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -667,9 +673,7 @@ CREATE TABLE IF NOT EXISTS pending_helpful_notices (
   created_at INTEGER NOT NULL,
   delivered_at INTEGER
 );
-
-CREATE INDEX IF NOT EXISTS idx_pending_helpful_notices_user
-  ON pending_helpful_notices(user_id, delivered_at, created_at DESC);
+${PENDING_HELPFUL_NOTICES_SESSION_INDEX_DDL}
 `
 
 function ensurePendingHelpfulNoticesTable(db: Database): void {
@@ -680,6 +684,34 @@ function ensurePendingHelpfulNoticesTable(db: Database): void {
     .get()
   if (!existing) {
     db.transaction(() => db.exec(PENDING_HELPFUL_NOTICES_DDL)).immediate()
+    return
+  }
+  const hasSessionIndex = Boolean(
+    db.query<{ name: string }, []>(
+      `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_pending_helpful_notices_session'`
+    ).get()
+  )
+  const hasLegacyIndex = Boolean(
+    db.query<{ name: string }, []>(
+      `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_pending_helpful_notices_user'`
+    ).get()
+  )
+  if (!hasSessionIndex || hasLegacyIndex) {
+    db.transaction(() => {
+      if (hasLegacyIndex) db.exec('DROP INDEX IF EXISTS idx_pending_helpful_notices_user;')
+      if (!hasSessionIndex) db.exec(PENDING_HELPFUL_NOTICES_SESSION_INDEX_DDL)
+      db.run(
+        `UPDATE pending_helpful_notices
+         SET delivered_at = -1
+         WHERE delivered_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM active_sessions s
+             WHERE s.session_id = pending_helpful_notices.session_id
+               AND s.provider = pending_helpful_notices.provider
+               AND s.user_id = pending_helpful_notices.user_id
+           )`
+      )
+    }).immediate()
   }
 }
 
@@ -695,6 +727,9 @@ function ensureActiveSessionsColumns(db: Database): void {
   }
   if (cols.size > 0 && !cols.has('user_id')) {
     db.exec('ALTER TABLE active_sessions ADD COLUMN user_id TEXT;')
+  }
+  if (cols.size > 0 && !cols.has('helpful_rated_through')) {
+    db.exec('ALTER TABLE active_sessions ADD COLUMN helpful_rated_through INTEGER NOT NULL DEFAULT 0;')
   }
 }
 

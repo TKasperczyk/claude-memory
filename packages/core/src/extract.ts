@@ -563,6 +563,9 @@ export interface RateInjectedMemoriesDeps {
   llm: LlmTransport
   model: string
   maxTokens: number
+  maxTranscriptChars?: number
+  maxPromptTooLongRetries?: number
+  extraSystemGuidance?: string
   clock?: Clock
   tokenUsage?: TokenUsageRecorder
   sessionId?: string
@@ -573,16 +576,20 @@ export async function rateInjectedMemoriesCore(
   transcript: CoreTranscript,
   injectedMemories: InjectedMemoryEntry[],
   deps: RateInjectedMemoriesDeps
-): Promise<{ helpfulIds: string[]; helpfulSummary?: string; rated: boolean; hadUnknownIds?: boolean; tokenUsage: TokenUsage }> {
+): Promise<{ helpfulIds: string[]; helpfulSummary?: string; rated: boolean; hadUnknownIds?: boolean; truncated?: boolean; tokenUsage: TokenUsage }> {
   if (injectedMemories.length === 0) {
     return { helpfulIds: [], rated: false, tokenUsage: emptyTokenUsage() }
   }
 
   const clock = deps.clock ?? systemClock
-  let transcriptCap = MAX_USEFULNESS_TRANSCRIPT_CHARS
+  let transcriptCap = deps.maxTranscriptChars ?? MAX_USEFULNESS_TRANSCRIPT_CHARS
   let transcriptText = formatTranscript(transcript.events, transcriptCap)
   let userPrompt = buildUsefulnessPromptFromText(injectedMemories, transcriptText)
   const maxTokens = Math.min(USEFULNESS_MAX_TOKENS, deps.maxTokens)
+  const maxRetries = deps.maxPromptTooLongRetries ?? MAX_PROMPT_TOO_LONG_RETRIES
+  const systemPrompt = deps.extraSystemGuidance
+    ? `${USEFULNESS_SYSTEM_PROMPT}\n${deps.extraSystemGuidance}`
+    : USEFULNESS_SYSTEM_PROMPT
 
   let completion
   for (let attempt = 0; ; attempt += 1) {
@@ -591,7 +598,7 @@ export async function rateInjectedMemoriesCore(
         llm: deps.llm,
         model: deps.model,
         maxTokens,
-        systemPrompt: USEFULNESS_SYSTEM_PROMPT,
+        systemPrompt,
         cacheTtl: '1h',
         userPrompt,
         tool: EMIT_USEFULNESS_TOOL,
@@ -607,7 +614,7 @@ export async function rateInjectedMemoriesCore(
       break
     } catch (error) {
       const tooLong = parsePromptTooLong(error)
-      if (!tooLong || attempt >= MAX_PROMPT_TOO_LONG_RETRIES) throw error
+      if (!tooLong || attempt >= maxRetries) throw error
       const currentTranscriptLen = transcriptText.length
       const reducedCap = computeReducedTranscriptCap(transcriptCap, currentTranscriptLen, tooLong)
       if (
@@ -625,6 +632,7 @@ export async function rateInjectedMemoriesCore(
   }
 
   const { response, toolInput, usage: tokenUsage } = completion
+  const truncated = response.stopReason === 'max_tokens'
 
   if (response.stopReason === 'refusal') {
     console.warn('[claude-memory] Usefulness rating was refused; leaving verdicts unset.')
@@ -635,7 +643,7 @@ export async function rateInjectedMemoriesCore(
   const validation = validateHelpfulIdsInput(input?.helpfulIds, allowedIds)
   if (!validation.valid) {
     console.warn('[claude-memory] Usefulness tool call missing valid helpfulIds; leaving verdicts unset.')
-    return { helpfulIds: [], rated: false, tokenUsage }
+    return { helpfulIds: [], rated: false, ...(truncated ? { truncated } : {}), tokenUsage }
   }
 
   const helpfulSummary = sanitizeHelpfulSummary(input?.helpfulSummary, validation.helpfulIds.length)
@@ -644,6 +652,7 @@ export async function rateInjectedMemoriesCore(
     ...(helpfulSummary ? { helpfulSummary } : {}),
     rated: true,
     ...(validation.hadUnknownIds ? { hadUnknownIds: true } : {}),
+    ...(truncated ? { truncated } : {}),
     tokenUsage
   }
 }
