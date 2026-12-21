@@ -2555,6 +2555,13 @@ describe('store-adapter.ts — SqliteMemoryStore & auxiliary port adapters', () 
         ancientSnapTs,
         ancientSnapTs
       )
+      db.run(
+        `INSERT INTO rerank_captures (
+          timestamp, session_id, provider, project, rerank_outcome, serving_token,
+          candidate_count, selected_count, duration_ms, remaining_budget_ms, payload_json
+        ) VALUES (?, 'sess-old', 'anthropic', 'repo:a', 'ok', 'fallback-pool', 2, 1, 500, 2000, '{}')`,
+        now - 20 * DAY_MS
+      )
 
       const pruned = pruneRetentionData(db, now)
       expect(pruned).toEqual({
@@ -2567,7 +2574,8 @@ describe('store-adapter.ts — SqliteMemoryStore & auxiliary port adapters', () 
         sessionHistoryDeleted: 1,
         sessionVerdictsDeleted: 1,
         sessionInjectionEventsDeleted: 1,
-        dailySnapshotsDeleted: 1
+        dailySnapshotsDeleted: 1,
+        rerankCapturesDeleted: 1
       })
       const remainingInj = db
         .query<{ session_id: string }, []>('SELECT session_id FROM session_injections')

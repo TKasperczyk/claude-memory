@@ -97,9 +97,33 @@ export async function readUtf8WithLimit(req: Request, maxBytes: number): Promise
   return new TextDecoder().decode(bytes)
 }
 
-const SECRET_TOKEN_RE = /\b(?:sk-[a-zA-Z0-9_-]{8,}|Bearer\s+[^\s,;]+)\b/gi
+const SECRET_TOKEN_RE =
+  /\b(?:sk-[a-zA-Z0-9_-]{8,}|Bearer\s+[^\s,;'"`]+|Basic\s+[A-Za-z0-9+/=]{12,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})/gi
+const SECRET_HEADER_RE =
+  /\b(x-api-key|x-memory-internal-secret|x-memory-openrouter-key|x-ai-proxy-internal-secret)(\s*[:=]\s*)[^\s,;'"`]+/gi
 const ABS_PATH_RE = /(?:\/(?:home|opt|var|tmp|etc|srv|root|Users|run)\/[^\s"'`):,]+|[A-Za-z]:\\[^\s"'`):,]+)/g
 const SQLITE_INTERNAL_RE = /\bSQLITE_[A-Z_]+\b/i
+
+/**
+ * Redacts explicit caller secrets and common credential patterns while preserving
+ * multiline structure and file paths (suitable for replay captures).
+ */
+export function redactSecretsInText(
+  text: string,
+  secrets: Array<string | undefined> = []
+): { text: string; redacted: boolean } {
+  let out = text
+  for (const secret of secrets) {
+    if (!secret) continue
+    const trimmed = secret.trim()
+    if (!trimmed) continue
+    out = out.split(trimmed).join('[REDACTED]')
+  }
+  out = out
+    .replace(SECRET_TOKEN_RE, '[REDACTED]')
+    .replace(SECRET_HEADER_RE, '$1$2[REDACTED]')
+  return { text: out, redacted: out !== text }
+}
 
 export function sanitizeClientErrorMessage(
   error: unknown,
@@ -114,16 +138,7 @@ export function sanitizeClientErrorMessage(
     return 'Storage operation failed'
   }
 
-  let sanitized = singleLine
-  for (const secret of secrets) {
-    if (!secret) continue
-    const trimmed = secret.trim()
-    if (!trimmed) continue
-    sanitized = sanitized.split(trimmed).join('[REDACTED]')
-  }
-
-  sanitized = sanitized
-    .replace(SECRET_TOKEN_RE, '[REDACTED]')
+  const sanitized = redactSecretsInText(singleLine, secrets).text
     .replace(ABS_PATH_RE, '[path]')
     .trim()
 

@@ -2050,6 +2050,20 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
       async complete(request: LlmCompletionRequest): Promise<LlmCompletionResponse> {
         const toolName = request.tools?.[0]?.name
         if (toolName === 'emit_reranked_memories') {
+          const userContent = request.messages[0]?.content ?? ''
+          if (userContent.includes('Non-diagnostic selection test')) {
+            return {
+              toolUse: {
+                name: 'emit_reranked_memories',
+                input: {
+                  briefCheck: 'Matches SQLite WAL discovery',
+                  selectedIndices: [0]
+                }
+              },
+              servingToken: '6:Tom',
+              usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+            }
+          }
           return {
             toolUse: {
               name: 'emit_reranked_memories',
@@ -2059,6 +2073,7 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
                   'Failed auth Bearer my-secret-bearer with sk-user-sim-secret-9999 at /home/luthriel/data/ns.sqlite'
               }
             },
+            servingToken: '6:Tom',
             usage: { inputTokens: 20, outputTokens: 10, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
           }
         }
@@ -2137,15 +2152,38 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
     expect(simRes.status).toBe(200)
     expect(simRes.headers.get('cache-control')).toBe('no-store')
     const simJson = (await simRes.json()) as {
-      telemetry: { abstainReason?: string } | null
+      telemetry: { abstainReason?: string; servingToken?: string } | null
     }
     expect(simJson.telemetry?.abstainReason).toBeDefined()
+    expect(simJson.telemetry?.servingToken).toBeUndefined()
     const rawText = JSON.stringify(simJson)
     expect(rawText).not.toContain('sk-user-sim-secret-9999')
     expect(rawText).not.toContain('my-secret-bearer')
     expect(rawText).not.toContain('/home/luthriel/data/ns.sqlite')
+    expect(rawText).not.toContain('6:Tom')
     expect(simJson.telemetry?.abstainReason).toContain('[REDACTED]')
     expect(simJson.telemetry?.abstainReason).toContain('[path]')
+
+    // Non-diagnostic /simulate without abstainReason also strips internal servingToken
+    const simNonDiagRes = await callMe(
+      '/v1/memory/me/simulate',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: 'Non-diagnostic selection test for SQLite WAL tuning',
+          project: 'repo:caps',
+          diagnostic: false
+        })
+      },
+      'sk-user-sim-secret-9999'
+    )
+    expect(simNonDiagRes.status).toBe(200)
+    const simNonDiagJson = (await simNonDiagRes.json()) as {
+      telemetry: { servingToken?: string; rerankOutcome?: string } | null
+    }
+    expect(simNonDiagJson.telemetry?.rerankOutcome).toBe('ok')
+    expect(simNonDiagJson.telemetry?.servingToken).toBeUndefined()
+    expect(JSON.stringify(simNonDiagJson)).not.toContain('6:Tom')
   })
 
   it('supports GET /v1/memory/me/sessions?hasActivity=1|0, recentMemories in /overview, and serverHasOpenRouterKey in /stats without leaking secrets', async () => {

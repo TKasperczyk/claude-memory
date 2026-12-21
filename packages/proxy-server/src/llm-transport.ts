@@ -51,9 +51,18 @@ interface WireSystemBlock {
   cache_control?: EphemeralCacheControl
 }
 
+export const PROXY_SERVING_TOKEN_HEADER = 'x-proxy-serving-token'
+const MAX_SERVING_TOKEN_CHARS = 128
+
 interface AnthropicHttpError extends Error {
   status?: number
   error?: { type?: string; message?: string }
+  servingToken?: string
+}
+
+function readServingTokenHeader(res: Response): string | undefined {
+  const raw = res.headers.get(PROXY_SERVING_TOKEN_HEADER)?.trim()
+  return raw ? raw.slice(0, MAX_SERVING_TOKEN_CHARS) : undefined
 }
 
 interface OAuthToolTransformState {
@@ -546,6 +555,15 @@ export function createProxyOAuthLlmTransport(config: ProxyOAuthLlmTransportConfi
           throw normalizeAbortOrFailure(error, 'Anthropic proxy request failed')
         }
 
+        const servingToken = readServingTokenHeader(res)
+        if (servingToken) {
+          try {
+            request.onResponseMeta?.({ servingToken })
+          } catch {
+            // metadata hook must never break transport handling
+          }
+        }
+
         try {
           if (!res.ok) {
             let rawDetail = ''
@@ -566,6 +584,9 @@ export function createProxyOAuthLlmTransport(config: ProxyOAuthLlmTransportConfi
                 : `Anthropic proxy HTTP ${res.status}`
             )
             err.status = res.status
+            if (servingToken) {
+              err.servingToken = servingToken
+            }
             if (rawDetail) {
               try {
                 const parsedErr = JSON.parse(rawDetail) as unknown
@@ -585,12 +606,16 @@ export function createProxyOAuthLlmTransport(config: ProxyOAuthLlmTransportConfi
           }
 
           const contentType = res.headers.get('content-type')?.toLowerCase() ?? ''
-          if (contentType.includes('text/event-stream')) {
-            return await readSseResponse(res, secrets, controller.signal, toolState)
-          }
-          return await readJsonResponse(res, secrets, controller.signal, toolState)
+          const parsed = contentType.includes('text/event-stream')
+            ? await readSseResponse(res, secrets, controller.signal, toolState)
+            : await readJsonResponse(res, secrets, controller.signal, toolState)
+          return servingToken ? { ...parsed, servingToken } : parsed
         } catch (error) {
-          throw normalizeAbortOrFailure(error)
+          const normalized = normalizeAbortOrFailure(error) as AnthropicHttpError
+          if (servingToken && !normalized.servingToken) {
+            normalized.servingToken = servingToken
+          }
+          throw normalized
         }
       } finally {
         clearTimeout(timer)

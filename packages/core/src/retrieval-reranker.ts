@@ -15,9 +15,11 @@ import type { HybridSearchResult, MemoryRecord, TokenUsage } from './types.js'
 
 const TOOL_NAME = 'emit_reranked_memories'
 const DEFAULT_RERANK_MODEL = 'claude-haiku-5-5'
-const RERANK_MAX_TOKENS = 256
-const MAX_CONTEXT_TURNS = 4
-const MAX_TURN_CHARS = 500
+const RERANK_MAX_TOKENS = 160
+export const MAX_RERANK_TOOL_CANDIDATE_INDEX = 99
+export const MAX_RERANK_CONTEXT_TURNS = 4
+export const MAX_RERANK_TURN_CHARS = 500
+export const MAX_RERANK_PROMPT_CHARS = 2000
 const MAX_CANDIDATE_CHARS = MAX_ENTRY_CHARS
 
 export const RERANK_SYSTEM_PROMPT = `You are a high-precision memory reranker and abstention gate for a coding assistant.
@@ -57,9 +59,40 @@ Strict precision & abstention rules:
    - ALWAYS REJECT any runtime-setting warning or default-speed rule when USER_PROMPT already explicitly names the setting/tier it wants (an "unless explicitly requested" rule adds zero value once the user already requested it).
    - DO keep informational/diagnostic memories explaining how a subsystem chooses or inspects a setting (e.g., where to verify actual effort/model/config), and named-workflow memories that do NOT tell the assistant to force an unrequested speed/tier/quota override.
 6. Never pad results to reach MAX_RECORDS. Returning 0, 1, or 2 records is often optimal.
-7. Output ONLY via the tool "${TOOL_NAME}": write a terse 1-sentence briefCheck first, then selectedIndices from [0..N-1].`
+7. Output ONLY via the tool "${TOOL_NAME}": write a terse briefCheck (<=12 words), then selectedIndices from [0..N-1].`
 
 export type RerankFailureReason = 'timeout' | 'error' | 'invalid_output' | 'aborted'
+
+export interface RerankCaptureCandidate {
+  index: number
+  id: string
+  type: MemoryRecord['type']
+  scope: MemoryRecord['scope']
+  provenance: string
+  ephemeral: boolean
+  similarity: number
+  bm25Score?: number
+  keywordMatch: boolean
+  score: number
+  summary: string
+}
+
+export interface RerankInputSnapshot {
+  prompt: string
+  project?: string
+  projectLabel: string
+  harness?: string
+  turns: TranscriptContextTurn[]
+  candidates: RerankCaptureCandidate[]
+  maxRecords: number
+}
+
+export interface RerankFailureMeta {
+  servingToken?: string
+  stopReason?: string
+  tokenUsage?: TokenUsage
+  model?: string
+}
 
 export interface RerankCandidatesRequest {
   prompt: string
@@ -74,21 +107,29 @@ export interface RerankCandidatesRequest {
   timeoutMs?: number
   signal?: AbortSignal
   model?: string
+  /** Optional hook receiving the exact structured input snapshot immediately before LLM dispatch. */
+  onInputPrepared?: (snapshot: RerankInputSnapshot) => void
   /** Optional diagnostic callback reporting why a rerank call returned `null`. */
-  onFailure?: (reason: RerankFailureReason) => void
+  onFailure?: (reason: RerankFailureReason, meta?: RerankFailureMeta) => void
 }
 
 export interface RerankCandidatesResult {
   selected: HybridSearchResult[]
   selectedIndices: number[]
   abstained: boolean
+  briefCheck?: string
   abstainReason?: string
+  servingToken?: string
+  stopReason?: string
   tokenUsage: TokenUsage
   model: string
   durationMs: number
 }
 
 export function buildRerankTool(maxCandidateIndex: number, maxRecords: number): CoreToolDefinition {
+  // Keep `maximum` constant for all typical pool sizes (<=100) so the tool JSON schema
+  // never varies per call and invalidate Anthropic's cached tool/system prompt prefix.
+  const stableMaximum = Math.max(MAX_RERANK_TOOL_CANDIDATE_INDEX, Math.max(0, maxCandidateIndex))
   return {
     name: TOOL_NAME,
     description: 'Select 0 to MAX_RECORDS high-confidence memory indices for injection, or abstain with an empty list.',
@@ -99,7 +140,7 @@ export function buildRerankTool(maxCandidateIndex: number, maxRecords: number): 
       properties: {
         briefCheck: {
           type: 'string',
-          description: 'One terse sentence (<=16 words): state USER_PROMPT target and note any mismatch, bare-followup, or unrequested runtime-setting override.'
+          description: 'Terse check (<=12 words): USER_PROMPT target + match/mismatch/bare-followup/runtime-setting reason.'
         },
         selectedIndices: {
           type: 'array',
@@ -107,13 +148,9 @@ export function buildRerankTool(maxCandidateIndex: number, maxRecords: number): 
           items: {
             type: 'integer',
             minimum: 0,
-            maximum: Math.max(0, maxCandidateIndex)
+            maximum: stableMaximum
           },
           description: 'Ordered indices of candidates to inject (0-based, most useful first). Empty array to abstain.'
-        },
-        abstainReason: {
-          type: 'string',
-          description: 'Optional extra reason if selectedIndices is empty.'
         }
       }
     }
@@ -182,6 +219,95 @@ export function formatCandidateProvenance(
   return age ? `${scopeLabel} | ${age}` : scopeLabel
 }
 
+export function buildRerankInputSnapshot(params: {
+  prompt: string
+  cwd: string
+  project?: string
+  harness?: string
+  turns: TranscriptContextTurn[]
+  candidates: HybridSearchResult[]
+  maxRecords: number
+  nowMs?: number
+}): RerankInputSnapshot {
+  const nowMs = params.nowMs ?? Date.now()
+  const projectLabel = params.project
+    ? `${defaultProjectLabel(params.project) || params.project} (${params.project})`
+    : (params.cwd || 'unknown')
+  const trimmedHarness = params.harness?.trim()
+  const normalizedTurns: TranscriptContextTurn[] = params.turns
+    .slice(-MAX_RERANK_CONTEXT_TURNS)
+    .map(turn => ({
+      user: truncateText(turn.user.replace(/\s+/g, ' ').trim(), MAX_RERANK_TURN_CHARS),
+      ...(turn.assistant
+        ? { assistant: truncateText(turn.assistant.replace(/\s+/g, ' ').trim(), MAX_RERANK_TURN_CHARS) }
+        : {})
+    }))
+  const capturedCandidates: RerankCaptureCandidate[] = params.candidates.map((candidate, index) => {
+    const { record } = candidate
+    return {
+      index,
+      id: record.id,
+      type: record.type,
+      scope: record.scope,
+      provenance: formatCandidateProvenance(record, params.project, nowMs),
+      ephemeral: record.volatility === 'ephemeral',
+      similarity: Number(candidate.similarity.toFixed(4)),
+      ...(candidate.bm25Score !== undefined
+        ? { bm25Score: Number(candidate.bm25Score.toFixed(2)) }
+        : {}),
+      keywordMatch: Boolean(candidate.keywordMatch),
+      score: Number(candidate.score.toFixed(4)),
+      summary: summarizeCandidateForRerank(record)
+    }
+  })
+  return {
+    prompt: truncateText(params.prompt.trim(), MAX_RERANK_PROMPT_CHARS),
+    ...(params.project ? { project: params.project } : {}),
+    projectLabel,
+    ...(trimmedHarness ? { harness: trimmedHarness } : {}),
+    turns: normalizedTurns,
+    candidates: capturedCandidates,
+    maxRecords: params.maxRecords
+  }
+}
+
+export function formatRerankUserPrompt(snapshot: RerankInputSnapshot): string {
+  const sections: string[] = []
+  sections.push(
+    snapshot.harness
+      ? `PROJECT: ${snapshot.projectLabel}\nHARNESS: ${snapshot.harness}`
+      : `PROJECT: ${snapshot.projectLabel}`
+  )
+  sections.push(`MAX_RECORDS: ${snapshot.maxRecords}`)
+
+  if (snapshot.turns.length > 0) {
+    const contextLines: string[] = []
+    for (const turn of snapshot.turns) {
+      contextLines.push(`User: ${turn.user}`)
+      if (turn.assistant) {
+        contextLines.push(`Assistant: ${turn.assistant}`)
+      }
+    }
+    sections.push(`RECENT_CONTEXT:\n${contextLines.join('\n')}`)
+  }
+
+  sections.push(`USER_PROMPT:\n${snapshot.prompt}`)
+
+  const candidateLines = snapshot.candidates.map(candidate => {
+    const volTag = candidate.ephemeral ? ' | ephemeral' : ''
+    const signals: string[] = []
+    if (candidate.similarity > 0) signals.push(`sim=${candidate.similarity.toFixed(2)}`)
+    if (candidate.keywordMatch) {
+      signals.push(candidate.bm25Score !== undefined ? `bm25=${candidate.bm25Score.toFixed(1)}` : 'kw')
+    }
+    const signalStr = signals.length > 0 ? ` (${signals.join(', ')})` : ''
+    return `[${candidate.index}] [${candidate.type} | ${candidate.provenance}${volTag}]${signalStr} ${candidate.summary}`
+  })
+  sections.push(`CANDIDATES:\n${candidateLines.join('\n')}`)
+
+  return sections.join('\n\n')
+}
+
 export function buildRerankUserPrompt(
   prompt: string,
   cwd: string,
@@ -192,45 +318,18 @@ export function buildRerankUserPrompt(
   nowMs: number = Date.now(),
   harness?: string
 ): string {
-  const sections: string[] = []
-  const projectLabel = project ? `${defaultProjectLabel(project) || project} (${project})` : (cwd || 'unknown')
-  const trimmedHarness = harness?.trim()
-  sections.push(
-    trimmedHarness
-      ? `PROJECT: ${projectLabel}\nHARNESS: ${trimmedHarness}`
-      : `PROJECT: ${projectLabel}`
+  return formatRerankUserPrompt(
+    buildRerankInputSnapshot({
+      prompt,
+      cwd,
+      project,
+      harness,
+      turns,
+      candidates,
+      maxRecords,
+      nowMs
+    })
   )
-  sections.push(`MAX_RECORDS: ${maxRecords}`)
-
-  if (turns.length > 0) {
-    const contextLines: string[] = []
-    for (const turn of turns) {
-      contextLines.push(`User: ${truncateText(turn.user.replace(/\s+/g, ' ').trim(), MAX_TURN_CHARS)}`)
-      if (turn.assistant) {
-        contextLines.push(`Assistant: ${truncateText(turn.assistant.replace(/\s+/g, ' ').trim(), MAX_TURN_CHARS)}`)
-      }
-    }
-    sections.push(`RECENT_CONTEXT:\n${contextLines.join('\n')}`)
-  }
-
-  sections.push(`USER_PROMPT:\n${truncateText(prompt.trim(), 2000)}`)
-
-  const candidateLines = candidates.map((candidate, index) => {
-    const { record } = candidate
-    const prov = formatCandidateProvenance(record, project, nowMs)
-    const volTag = record.volatility === 'ephemeral' ? ' | ephemeral' : ''
-    const signals: string[] = []
-    if (candidate.similarity > 0) signals.push(`sim=${candidate.similarity.toFixed(2)}`)
-    if (candidate.keywordMatch) {
-      signals.push(candidate.bm25Score !== undefined ? `bm25=${candidate.bm25Score.toFixed(1)}` : 'kw')
-    }
-    const signalStr = signals.length > 0 ? ` (${signals.join(', ')})` : ''
-    const summary = summarizeCandidateForRerank(record)
-    return `[${index}] [${record.type} | ${prov}${volTag}]${signalStr} ${summary}`
-  })
-  sections.push(`CANDIDATES:\n${candidateLines.join('\n')}`)
-
-  return sections.join('\n\n')
 }
 
 export async function rerankRetrievedCandidatesCore(
@@ -259,21 +358,34 @@ export async function rerankRetrievedCandidatesCore(
   }
 
   const startedAt = clock.now()
+  let observedServingToken: string | undefined
 
   try {
     const wrapped = await withTimeout(async (innerSignal) => {
       let turns: TranscriptContextTurn[] = request.turns ?? []
       if (!request.turns && request.transcriptProvider) {
         try {
-          turns = await request.transcriptProvider.getRecentTurns(MAX_CONTEXT_TURNS, innerSignal)
+          turns = await request.transcriptProvider.getRecentTurns(MAX_RERANK_CONTEXT_TURNS, innerSignal)
         } catch {
           turns = []
         }
       }
       if (innerSignal.aborted) return null
 
-      const userPrompt = buildRerankUserPrompt(prompt, cwd, project, turns, candidates, maxRecords, clock.now(), harness)
-      const { toolInput, usage: tokenUsage } = await completeWithTool({
+      const snapshot = buildRerankInputSnapshot({
+        prompt,
+        cwd,
+        project,
+        harness,
+        turns,
+        candidates,
+        maxRecords,
+        nowMs: clock.now()
+      })
+      request.onInputPrepared?.(snapshot)
+
+      const userPrompt = formatRerankUserPrompt(snapshot)
+      const { response, toolInput, usage: tokenUsage } = await completeWithTool({
         llm,
         model,
         maxTokens: RERANK_MAX_TOKENS,
@@ -281,12 +393,23 @@ export async function rerankRetrievedCandidatesCore(
         cacheTtl: '1h',
         userPrompt,
         tool: buildRerankTool(candidates.length - 1, maxRecords),
-        signal: innerSignal
+        signal: innerSignal,
+        onResponseMeta: (meta) => {
+          const token = asTrimmedString(meta.servingToken)
+          if (token) observedServingToken = token
+        }
       })
+      const servingToken = asTrimmedString(response.servingToken) ?? observedServingToken
+      const stopReason = asTrimmedString(response.stopReason)
 
       if (!isPlainObject(toolInput) || !Array.isArray(toolInput.selectedIndices)) {
         console.warn('[claude-memory] Stage-2 reranker returned invalid tool output')
-        request.onFailure?.('invalid_output')
+        request.onFailure?.('invalid_output', {
+          ...(servingToken ? { servingToken } : {}),
+          ...(stopReason ? { stopReason } : {}),
+          tokenUsage,
+          model
+        })
         return null
       }
 
@@ -303,20 +426,29 @@ export async function rerankRetrievedCandidatesCore(
 
       if (toolInput.selectedIndices.length > 0 && validIndices.length === 0) {
         console.warn('[claude-memory] Stage-2 reranker returned only invalid candidate indices')
-        request.onFailure?.('invalid_output')
+        request.onFailure?.('invalid_output', {
+          ...(servingToken ? { servingToken } : {}),
+          ...(stopReason ? { stopReason } : {}),
+          tokenUsage,
+          model
+        })
         return null
       }
 
       const selected = validIndices.map(idx => candidates[idx])
+      const briefCheck = asTrimmedString(toolInput.briefCheck)
       const abstainReason =
         asTrimmedString(toolInput.abstainReason)
-        ?? (selected.length === 0 ? asTrimmedString(toolInput.briefCheck) : undefined)
+        ?? (selected.length === 0 ? briefCheck : undefined)
 
       return {
         selected,
         selectedIndices: validIndices,
         abstained: selected.length === 0,
+        ...(briefCheck ? { briefCheck } : {}),
         ...(abstainReason ? { abstainReason } : {}),
+        ...(servingToken ? { servingToken } : {}),
+        ...(stopReason ? { stopReason } : {}),
         tokenUsage,
         model,
         durationMs: clock.now() - startedAt
@@ -324,18 +456,22 @@ export async function rerankRetrievedCandidatesCore(
     }, { timeoutMs, signal })
 
     if (!wrapped.completed) {
+      const meta = observedServingToken ? { servingToken: observedServingToken } : undefined
       if (wrapped.timedOut) {
         console.warn(`[claude-memory] Stage-2 retrieval reranker timed out after ${timeoutMs}ms`)
-        request.onFailure?.('timeout')
+        request.onFailure?.('timeout', meta)
       } else {
-        request.onFailure?.('aborted')
+        request.onFailure?.('aborted', meta)
       }
       return null
     }
     return wrapped.value ?? null
   } catch (error) {
     console.error('[claude-memory] Stage-2 retrieval reranker failed:', error)
-    request.onFailure?.('error')
+    const errServingToken = (error && typeof error === 'object'
+      ? asTrimmedString((error as { servingToken?: unknown }).servingToken)
+      : undefined) ?? observedServingToken
+    request.onFailure?.('error', errServingToken ? { servingToken: errServingToken } : undefined)
     return null
   }
 }

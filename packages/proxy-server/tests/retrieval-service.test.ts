@@ -18,6 +18,7 @@ import {
   runPromptRetrieval
 } from '../src/retrieval-service.js'
 import {
+  SqliteRerankCaptureStore,
   SqliteRetrievalTelemetryStore,
   createNamespaceAdapters
 } from '../src/store-adapter.js'
@@ -1197,6 +1198,264 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       })
       expect(abstained.status).toBe('no_matches')
       expect(abstained.abstainReason).toBe('Bare follow-up introduces no new target.')
+
+      // Verify contemporaneous rerank captures were persisted for both turns
+      const captureStore = new SqliteRerankCaptureStore({ namespace: 'ret_epoch_self_ns', dbPool: pool })
+      const captures = captureStore.listRecent(10)
+      expect(captures).toHaveLength(2)
+      expect(captures[0]?.rerankOutcome).toBe('abstained')
+      expect(captures[0]?.selectedCount).toBe(0)
+      expect(captures[0]?.candidateCount).toBeGreaterThan(0)
+      expect(captures[1]?.rerankOutcome).toBe('ok')
+      expect(captures[1]?.selectedCount).toBe(1)
+      expect((captures[1]?.payload as { selectedIds?: string[] }).selectedIds).toEqual(['mem-prior-epoch'])
+    } finally {
+      pool.closeAll()
+    }
+  })
+
+  it('records servingToken, remainingBudgetMs, and rerank_captures on completed and timed-out reranks', async () => {
+    const dataDir = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir, embeddingDim: DIM })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    try {
+      const vec = unitBasis(42)
+      const adapters = createNamespaceAdapters({
+        namespace: 'ret_cap_ns',
+        dbPool: pool,
+        vectorCache,
+        embeddingDim: DIM
+      })
+      await adapters.store.insert({
+        id: 'mem-cap-1',
+        type: 'discovery',
+        scope: 'project',
+        project: 'repo:cap',
+        what: 'Capture target memory for offline rerank evaluation',
+        where: 'packages/proxy-server/src/retrieval-service.ts',
+        evidence: 'Persisted verbatim in rerank_captures',
+        confidence: 'verified',
+        timestamp: 1_700_000_000_000,
+        embedding: vec
+      } as DiscoveryRecord)
+
+      const startMs = 1_750_000_000_000
+      let nowMs = startMs
+      const clock = { now: () => nowMs }
+
+      const okRes = await runPromptRetrieval({
+        namespace: 'ret_cap_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: {
+          dimensions: DIM,
+          async embed(texts) {
+            nowMs += 400
+            return texts.map(() => new Float32Array(vec))
+          }
+        },
+        llm: {
+          async complete() {
+            nowMs += 600
+            return {
+              toolUse: {
+                name: 'emit_reranked_memories',
+                input: { briefCheck: 'Matches capture target', selectedIndices: [0] }
+              },
+              servingToken: 'fallback-pool',
+              usage: { inputTokens: 100, outputTokens: 20, cacheCreationInputTokens: 0, cacheReadInputTokens: 80 }
+            }
+          }
+        },
+        sessionId: 'sess-cap',
+        provider: 'openai',
+        project: 'repo:cap',
+        prompt: 'Inspect the capture target memory for offline rerank evaluation',
+        turns: [{ user: 'Prior turn', assistant: 'Prior reply' }],
+        requestStartMs: startMs,
+        retrievalBudgetMs: 3500,
+        clock
+      })
+
+      expect(okRes.status).toBe('injected')
+      expect(okRes.telemetry?.servingToken).toBe('fallback-pool')
+      expect(okRes.telemetry?.remainingBudgetMs).toBe(2500)
+
+      const telStore = new SqliteRetrievalTelemetryStore({ namespace: 'ret_cap_ns', dbPool: pool })
+      const tel = telStore.listRecent(1)[0]
+      expect(tel?.payload).toMatchObject({
+        servingToken: 'fallback-pool',
+        remainingBudgetMs: 2500,
+        rerankOutcome: 'ok'
+      })
+
+      const capStore = new SqliteRerankCaptureStore({ namespace: 'ret_cap_ns', dbPool: pool })
+      const cap = capStore.listRecent(1)[0]
+      expect(cap?.servingToken).toBe('fallback-pool')
+      expect(cap?.remainingBudgetMs).toBe(2500)
+      expect(cap?.candidateCount).toBe(1)
+      expect(cap?.selectedCount).toBe(1)
+      const capPayload = cap?.payload as { redacted?: boolean; candidates?: Array<{ id: string; summary: string }> }
+      expect(capPayload.candidates?.[0]).toMatchObject({ id: 'mem-cap-1' })
+      expect(capPayload.redacted).toBeUndefined()
+
+      // Timed-out rerank after response headers retains servingToken and remainingBudgetMs in telemetry + capture
+      adapters.settingsStore.saveSettings({ rerankTimeoutMs: 500 })
+      const timeoutStartMs = Date.now()
+      const timeoutRes = await runPromptRetrieval({
+        namespace: 'ret_cap_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: {
+          dimensions: DIM,
+          async embed(texts) {
+            return texts.map(() => new Float32Array(vec))
+          }
+        },
+        llm: {
+          async complete(req) {
+            req.onResponseMeta?.({ servingToken: '6:Tom' })
+            return await new Promise((_, reject) => {
+              req.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+            })
+          }
+        },
+        sessionId: 'sess-cap-timeout',
+        provider: 'anthropic',
+        project: 'repo:cap',
+        prompt: 'Inspect the capture target memory for timeout attribution',
+        turns: [],
+        requestStartMs: timeoutStartMs,
+        retrievalBudgetMs: 3500
+      })
+      expect(timeoutRes.status).toBe('no_matches')
+      expect(timeoutRes.telemetry?.rerankOutcome).toBe('timeout')
+      expect(timeoutRes.telemetry?.servingToken).toBe('6:Tom')
+      expect(typeof timeoutRes.telemetry?.remainingBudgetMs).toBe('number')
+
+      const latestTel = telStore.listRecent(1)[0]
+      expect(latestTel?.payload).toMatchObject({
+        rerankOutcome: 'timeout',
+        servingToken: '6:Tom'
+      })
+      const latestCap = capStore.listRecent(1)[0]
+      expect(latestCap?.rerankOutcome).toBe('timeout')
+      expect(latestCap?.servingToken).toBe('6:Tom')
+      expect(typeof latestCap?.remainingBudgetMs).toBe('number')
+    } finally {
+      pool.closeAll()
+    }
+  })
+
+  it('skips rerank_captures when autoExtract is false and redacts secrets while preserving multiline prompts and paths', async () => {
+    const dataDir = makeTempDir()
+    const pool = new NamespaceDbPool({ dataDir, embeddingDim: DIM })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    try {
+      const vec = unitBasis(43)
+      const adapters = createNamespaceAdapters({
+        namespace: 'ret_priv_ns',
+        dbPool: pool,
+        vectorCache,
+        embeddingDim: DIM
+      })
+      const callerKey = 'or-custom-caller-key-987654321'
+      await adapters.store.insert({
+        id: 'mem-secret-1',
+        type: 'discovery',
+        scope: 'project',
+        project: 'repo:priv',
+        what: 'Auth check uses /mnt/Programming/ai-proxy/src/proxy.ts with sk-or-v1-secretcandidate999',
+        where: '/mnt/Programming/ai-proxy/src/proxy.ts',
+        evidence: 'Header Authorization: Bearer cand-bearer-tok-123',
+        confidence: 'verified',
+        timestamp: 1_700_000_000_000,
+        embedding: vec
+      } as DiscoveryRecord)
+
+      const embedder: EmbeddingClient = {
+        dimensions: DIM,
+        async embed(texts) {
+          return texts.map(() => new Float32Array(vec))
+        }
+      }
+      const llm: LlmTransport = {
+        async complete() {
+          return {
+            toolUse: {
+              name: 'emit_reranked_memories',
+              input: {
+                briefCheck: `Checked ${callerKey} in /mnt/Programming/ai-proxy/src/proxy.ts`,
+                selectedIndices: []
+              }
+            },
+            servingToken: 'fallback-pool',
+            usage: { inputTokens: 80, outputTokens: 15, cacheCreationInputTokens: 0, cacheReadInputTokens: 60 }
+          }
+        }
+      }
+
+      // 1. autoExtract: false -> telemetry still recorded, rerank_captures skipped
+      adapters.settingsStore.saveSettings({ autoExtract: false, autoInject: true })
+      const noCapRes = await runPromptRetrieval({
+        namespace: 'ret_priv_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: embedder,
+        openRouterApiKey: callerKey,
+        llm,
+        sessionId: 'sess-no-extract',
+        provider: 'anthropic',
+        project: 'repo:priv',
+        prompt: 'Sensitive prompt that must not be stored when autoExtract is off',
+        turns: [{ user: 'Prior private user msg', assistant: 'Prior private reply' }]
+      })
+      expect(noCapRes.status).toBe('no_matches')
+      const telStore = new SqliteRetrievalTelemetryStore({ namespace: 'ret_priv_ns', dbPool: pool })
+      const capStore = new SqliteRerankCaptureStore({ namespace: 'ret_priv_ns', dbPool: pool })
+      expect(telStore.listRecent(10)).toHaveLength(1)
+      expect(capStore.listRecent(10)).toHaveLength(0)
+
+      // 2. autoExtract: true -> secrets redacted from prompt/turns/candidates/briefCheck, paths & newlines preserved, redacted: true
+      adapters.settingsStore.saveSettings({ autoExtract: true, autoInject: true })
+      await runPromptRetrieval({
+        namespace: 'ret_priv_ns',
+        dbPool: pool,
+        vectorCache,
+        baseEmbedder: embedder,
+        openRouterApiKey: callerKey,
+        llm,
+        sessionId: 'sess-with-extract',
+        provider: 'anthropic',
+        project: 'repo:priv',
+        prompt: `Inspect /mnt/Programming/ai-proxy/src/proxy.ts\nUse key ${callerKey} and Bearer prompt-bearer-secret-456`,
+        turns: [
+          {
+            user: 'Passed sk-ant-turn-user-secret123456',
+            assistant: 'Got Authorization: Bearer turn-asst-secret-789'
+          }
+        ]
+      })
+      const captures = capStore.listRecent(10)
+      expect(captures).toHaveLength(1)
+      const payload = captures[0]!.payload as {
+        prompt: string
+        turns: Array<{ user: string; assistant?: string }>
+        candidates: Array<{ summary: string }>
+        briefCheck?: string
+        redacted?: boolean
+      }
+      const serialized = JSON.stringify(payload)
+      expect(serialized).not.toContain(callerKey)
+      expect(serialized).not.toContain('prompt-bearer-secret-456')
+      expect(serialized).not.toContain('sk-ant-turn-user-secret123456')
+      expect(serialized).not.toContain('turn-asst-secret-789')
+      expect(serialized).not.toContain('sk-or-v1-secretcandidate999')
+      expect(serialized).not.toContain('cand-bearer-tok-123')
+      expect(payload.redacted).toBe(true)
+      // Multiline structure and host paths are preserved for offline replay fidelity
+      expect(payload.prompt).toContain('/mnt/Programming/ai-proxy/src/proxy.ts\nUse key [REDACTED] and [REDACTED]')
+      expect(payload.candidates[0]?.summary).toContain('/mnt/Programming/ai-proxy/src/proxy.ts')
     } finally {
       pool.closeAll()
     }

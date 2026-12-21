@@ -25,9 +25,13 @@ import {
 } from './ranked-search.js'
 import { coerceCompactionEpoch } from './records.js'
 import {
+  buildRerankInputSnapshot,
   rerankRetrievedCandidatesCore,
+  type RerankCaptureCandidate,
   type RerankCandidatesResult,
-  type RerankFailureReason
+  type RerankFailureMeta,
+  type RerankFailureReason,
+  type RerankInputSnapshot
 } from './retrieval-reranker.js'
 import { offsetSimilarityThreshold } from './settings-schema.js'
 import { truncateText, withTimeout } from './shared.js'
@@ -43,7 +47,8 @@ import type {
   MemoryRecord,
   NearMissRecord,
   RetrievalSettings,
-  SuppressionMode
+  SuppressionMode,
+  TokenUsage
 } from './types.js'
 
 const FALLBACK_KEYWORD_STOPWORDS = new Set([
@@ -139,6 +144,34 @@ export type RetrievalRerankOutcome =
   | 'skipped_budget'
   | 'skipped_no_llm'
 
+export type { RerankCaptureCandidate }
+
+export interface RerankCaptureData {
+  prompt: string
+  project?: string
+  /** Exact PROJECT header line passed to the Stage-2 reranker (includes catch-all cwd when project is absent). */
+  projectLabel?: string
+  harness?: string
+  turns: TranscriptContextTurn[]
+  candidates: RerankCaptureCandidate[]
+  maxRecords: number
+  rerankOutcome?: RetrievalRerankOutcome
+  selectedIndices: number[]
+  selectedIds: string[]
+  briefCheck?: string
+  abstainReason?: string
+  stopReason?: string
+  model?: string
+  servingToken?: string
+  tokenUsage?: TokenUsage
+  redacted?: boolean
+  stage1EmbedMs: number
+  stage1SearchMs: number
+  stage2RerankMs?: number
+  rerankBudgetMs?: number
+  remainingBudgetMs?: number
+}
+
 export interface RetrievalTelemetry {
   pipeline: 'stage2-rerank'
   project?: string
@@ -155,7 +188,9 @@ export interface RetrievalTelemetry {
   stage2RerankMs?: number
   embedOutcome?: RetrievalEmbedOutcome
   rerankBudgetMs?: number
+  remainingBudgetMs?: number
   rerankOutcome?: RetrievalRerankOutcome
+  servingToken?: string
 }
 
 export interface RetrievalDiagnostics {
@@ -173,6 +208,7 @@ export interface RetrievalResult {
   suppressionWritebackVersion?: number
   telemetry?: RetrievalTelemetry
   stage1Candidates?: HybridSearchResult[]
+  rerankCapture?: RerankCaptureData
 }
 
 export interface CoreRetrievalInput {
@@ -207,6 +243,8 @@ export interface CoreRetrievalInput {
   deadlineMs?: number
   /** Optional interactive stage-level budget policy (used by proxy-server prompt retrieval). */
   stageBudgets?: RetrievalStageBudgets
+  /** Opt-in flag to attach a contemporaneous Stage-2 rerank capture snapshot to the result. */
+  captureRerank?: boolean
 }
 
 export interface CoreRetrievalDeps {
@@ -236,6 +274,7 @@ type SearchMemoriesResult = {
   diagnostics?: SearchMemoriesDiagnostics
   telemetry?: RetrievalTelemetry
   stage1Candidates?: HybridSearchResult[]
+  rerankCapture?: RerankCaptureData
 }
 
 function toNumberArray(vec: EmbeddingVector | undefined): number[] | undefined {
@@ -355,7 +394,8 @@ export async function retrieveContextCore(
           injectedRecords: [],
           suppressionWritebackVersion,
           telemetry: searchResult.telemetry,
-          stage1Candidates: searchResult.stage1Candidates
+          stage1Candidates: searchResult.stage1Candidates,
+          rerankCapture: searchResult.rerankCapture
         }
       }
 
@@ -380,7 +420,8 @@ export async function retrieveContextCore(
         injectedRecords,
         suppressionWritebackVersion,
         telemetry: searchResult.telemetry,
-        stage1Candidates: searchResult.stage1Candidates
+        stage1Candidates: searchResult.stage1Candidates,
+        rerankCapture: searchResult.rerankCapture
       }
     } finally {
       unregister()
@@ -414,7 +455,8 @@ export async function retrieveContextCore(
     diagnostics: result.value?.diagnostics,
     suppressionWritebackVersion: result.value?.suppressionWritebackVersion,
     telemetry: result.value?.telemetry,
-    stage1Candidates: result.value?.stage1Candidates
+    stage1Candidates: result.value?.stage1Candidates,
+    rerankCapture: result.value?.rerankCapture
   }
 }
 
@@ -758,7 +800,10 @@ export async function runStage1Stage2Retrieval(args: {
   let abstainReason: string | undefined
   let stage2RerankMs: number | undefined
   let rerankBudgetMs: number | undefined
+  let remainingBudgetMs: number | undefined
   let rerankStatus: RetrievalRerankOutcome | undefined
+  let servingToken: string | undefined
+  let rerankCapture: RerankCaptureData | undefined
 
   if (remaining.length === 0) {
     rerankerAbstained = true
@@ -789,6 +834,8 @@ export async function runStage1Stage2Retrieval(args: {
       const rerankPool = remaining.slice(0, rerankCandidateLimit)
       let rerankOutcome: RerankCandidatesResult | null = null
       let rerankFailureReason: RerankFailureReason | undefined
+      let rerankFailureMeta: RerankFailureMeta | undefined
+      let preparedRerankInput: RerankInputSnapshot | undefined
       if (!deps.llm) {
         rerankStatus = 'skipped_no_llm'
       } else {
@@ -805,12 +852,12 @@ export async function runStage1Stage2Retrieval(args: {
           effectiveRerankTimeoutMs = Math.min(maxCallMs, availableMs)
           shouldAdmit = effectiveRerankTimeoutMs >= effectiveMinCallMs
         } else {
-          const remainingBudgetMs = deadlineMs !== undefined
+          const remainingBeforeRerankMs = deadlineMs !== undefined
             ? deadlineMs - clock.now()
             : rerankTimeoutMs + 500
           const MIN_STAGE2_RERANK_BUDGET_MS = 850
-          effectiveRerankTimeoutMs = Math.min(rerankTimeoutMs, remainingBudgetMs - 300)
-          shouldAdmit = remainingBudgetMs >= MIN_STAGE2_RERANK_BUDGET_MS
+          effectiveRerankTimeoutMs = Math.min(rerankTimeoutMs, remainingBeforeRerankMs - 300)
+          shouldAdmit = remainingBeforeRerankMs >= MIN_STAGE2_RERANK_BUDGET_MS
         }
         rerankBudgetMs = Math.max(0, Math.floor(effectiveRerankTimeoutMs))
         if (shouldAdmit) {
@@ -827,14 +874,30 @@ export async function runStage1Stage2Retrieval(args: {
             maxRecords: rerankMaxRecords,
             timeoutMs: effectiveRerankTimeoutMs,
             signal,
-            onFailure: reason => {
+            ...(input.captureRerank && !diagnostic
+              ? {
+                  onInputPrepared: (snapshot) => {
+                    preparedRerankInput = snapshot
+                  }
+                }
+              : {}),
+            onFailure: (reason, meta) => {
               rerankFailureReason = reason
+              rerankFailureMeta = meta
+              if (meta?.servingToken) servingToken = meta.servingToken
             }
           }, deps.llm, clock)
           stage2RerankMs = rerankOutcome?.durationMs ?? Math.max(0, clock.now() - rerankStartMs)
+          if (rerankOutcome?.servingToken) {
+            servingToken = rerankOutcome.servingToken
+          }
         } else {
           rerankStatus = 'skipped_budget'
         }
+      }
+
+      if (deadlineMs !== undefined) {
+        remainingBudgetMs = Math.trunc(deadlineMs - clock.now())
       }
 
       if (rerankOutcome) {
@@ -900,6 +963,45 @@ export async function runStage1Stage2Retrieval(args: {
             : (rerankStatus ?? 'reranker_unavailable')
         }
       }
+
+      if (input.captureRerank && !diagnostic && !signal?.aborted && rerankPool.length > 0 && deps.llm) {
+        const snapshot = preparedRerankInput ?? buildRerankInputSnapshot({
+          prompt: input.prompt,
+          cwd: input.cwd,
+          project,
+          harness: input.harness,
+          turns: input.turns ?? [],
+          candidates: rerankPool,
+          maxRecords: rerankMaxRecords,
+          nowMs: clock.now()
+        })
+        const captureModel = rerankOutcome?.model ?? rerankFailureMeta?.model
+        const captureUsage = rerankOutcome?.tokenUsage ?? rerankFailureMeta?.tokenUsage
+        const captureStopReason = rerankOutcome?.stopReason ?? rerankFailureMeta?.stopReason
+        rerankCapture = {
+          prompt: snapshot.prompt,
+          ...(snapshot.project ? { project: snapshot.project } : {}),
+          projectLabel: snapshot.projectLabel,
+          ...(snapshot.harness ? { harness: snapshot.harness } : {}),
+          turns: snapshot.turns,
+          candidates: snapshot.candidates,
+          maxRecords: snapshot.maxRecords,
+          ...(rerankStatus ? { rerankOutcome: rerankStatus } : {}),
+          selectedIndices: rerankOutcome?.selectedIndices ?? [],
+          selectedIds: finalResults.map(item => item.record.id),
+          ...(rerankOutcome?.briefCheck ? { briefCheck: rerankOutcome.briefCheck } : {}),
+          ...(abstainReason ? { abstainReason } : {}),
+          ...(captureStopReason ? { stopReason: captureStopReason } : {}),
+          ...(captureModel ? { model: captureModel } : {}),
+          ...(servingToken ? { servingToken } : {}),
+          ...(captureUsage ? { tokenUsage: captureUsage } : {}),
+          stage1EmbedMs,
+          stage1SearchMs,
+          ...(stage2RerankMs !== undefined ? { stage2RerankMs } : {}),
+          ...(rerankBudgetMs !== undefined ? { rerankBudgetMs } : {}),
+          ...(remainingBudgetMs !== undefined ? { remainingBudgetMs } : {})
+        }
+      }
     }
   }
 
@@ -919,7 +1021,9 @@ export async function runStage1Stage2Retrieval(args: {
     ...(stage2RerankMs !== undefined ? { stage2RerankMs } : {}),
     embedOutcome: embedStatus,
     ...(rerankBudgetMs !== undefined ? { rerankBudgetMs } : {}),
-    ...(rerankStatus !== undefined ? { rerankOutcome: rerankStatus } : {})
+    ...(remainingBudgetMs !== undefined ? { remainingBudgetMs } : {}),
+    ...(rerankStatus !== undefined ? { rerankOutcome: rerankStatus } : {}),
+    ...(servingToken ? { servingToken } : {})
   }
 
   const queryInfo: DiagnosticQueryInfo | undefined = diagnostic
@@ -937,6 +1041,7 @@ export async function runStage1Stage2Retrieval(args: {
     suppressionStateVersion,
     telemetry,
     stage1Candidates,
+    ...(rerankCapture ? { rerankCapture } : {}),
     diagnostics: diagnostic
       ? {
           search: {

@@ -624,6 +624,37 @@ function sleepSyncMs(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
+const RERANK_CAPTURES_DDL = `
+CREATE TABLE IF NOT EXISTS rerank_captures (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  timestamp INTEGER NOT NULL,
+  session_id TEXT,
+  provider TEXT,
+  project TEXT,
+  rerank_outcome TEXT,
+  serving_token TEXT,
+  candidate_count INTEGER NOT NULL DEFAULT 0,
+  selected_count INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  remaining_budget_ms INTEGER,
+  payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rerank_captures_ts
+  ON rerank_captures(timestamp DESC);
+`
+
+function ensureRerankCapturesTable(db: Database): void {
+  const existing = db
+    .query<{ name: string }, []>(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'rerank_captures'`
+    )
+    .get()
+  if (!existing) {
+    db.exec(RERANK_CAPTURES_DDL)
+  }
+}
+
 function ensureActiveSessionsResponseColumn(db: Database): void {
   const cols = new Set(
     db
@@ -657,6 +688,7 @@ function migrateSchema(db: Database, embeddingDim: number): void {
     }
     migrateV5ToV6Providers(db)
     ensureActiveSessionsResponseColumn(db)
+    ensureRerankCapturesTable(db)
 
     if (currentMeta?.embeddingDim === undefined) {
       db.run(
@@ -696,6 +728,7 @@ export function initializeNamespaceSchema(
     && existingMeta.embeddingDim === String(embeddingDim)
   ) {
     ensureActiveSessionsResponseColumn(db)
+    ensureRerankCapturesTable(db)
     return
   }
   if (existingMeta?.schemaVersion === '3' || existingMeta?.schemaVersion === '4' || existingMeta?.schemaVersion === '5') {
@@ -708,6 +741,7 @@ export function initializeNamespaceSchema(
 
   db.exec(SCHEMA_DDL)
   ensureActiveSessionsResponseColumn(db)
+  ensureRerankCapturesTable(db)
   ensureExtractionRunsV4Columns(db)
   db.exec(SCHEMA_V4_ADDITIVE_DDL)
   db.transaction(() => migrateV5ToV6Providers(db)).immediate()

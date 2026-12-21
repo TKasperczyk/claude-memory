@@ -444,13 +444,14 @@ function sanitizeSimulateTelemetry(
   openRouterApiKey: string | undefined
 ): RetrievalTelemetry | null {
   if (!telemetry) return null
-  if (typeof telemetry.abstainReason !== 'string' || telemetry.abstainReason.length === 0) {
-    return telemetry
+  const { servingToken: _servingToken, ...publicTelemetry } = telemetry
+  if (typeof publicTelemetry.abstainReason !== 'string' || publicTelemetry.abstainReason.length === 0) {
+    return publicTelemetry
   }
   return {
-    ...telemetry,
+    ...publicTelemetry,
     abstainReason: sanitizeClientErrorMessage(
-      telemetry.abstainReason,
+      publicTelemetry.abstainReason,
       [openRouterApiKey],
       'Retrieval abstained'
     )

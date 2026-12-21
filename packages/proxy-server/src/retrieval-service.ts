@@ -15,6 +15,7 @@ import {
   type LlmTransport,
   type MemoryRecord,
   type MemoryRetrievalStore,
+  type RerankCaptureData,
   type RetrievalSettings,
   type RetrievalTelemetry,
   type ScoredRecord,
@@ -23,8 +24,9 @@ import {
   type TranscriptContextTurn
 } from '@claude-memory/core'
 import { validateNamespace, type NamespaceDbPool } from './db.js'
-import { sanitizeClientErrorMessage } from './http-utils.js'
+import { redactSecretsInText, sanitizeClientErrorMessage } from './http-utils.js'
 import {
+  SqliteRerankCaptureStore,
   SqliteRetrievalTelemetryStore,
   createNamespaceAdapters,
   type PersistedNamespaceSettings
@@ -42,6 +44,46 @@ export const INTERACTIVE_RERANK_MIN_CALL_MS = 1_200
 export const INTERACTIVE_RERANK_MAX_CALL_MS = 2_200
 
 const EMBED_RESERVE_MS = INTERACTIVE_EMBED_RESERVE_MS
+const MAX_REASON_CHARS = 200
+
+function sanitizeRerankCapturePayload(
+  capture: RerankCaptureData,
+  secrets: Array<string | undefined>
+): RerankCaptureData {
+  let redacted = Boolean(capture.redacted)
+  const clean = (value: string): string => {
+    const res = redactSecretsInText(value, secrets)
+    if (res.redacted) redacted = true
+    return res.text
+  }
+  const cleanOptional = (value: string | undefined, maxChars?: number): string | undefined => {
+    if (!value) return undefined
+    const cleaned = clean(value)
+    return maxChars !== undefined ? cleaned.slice(0, maxChars) : cleaned
+  }
+  const cleanBriefCheck = cleanOptional(capture.briefCheck, MAX_REASON_CHARS)
+  const cleanAbstainReason = cleanOptional(capture.abstainReason, MAX_REASON_CHARS)
+  const cleanProject = cleanOptional(capture.project)
+  const cleanProjectLabel = cleanOptional(capture.projectLabel)
+  return {
+    ...capture,
+    prompt: clean(capture.prompt),
+    ...(cleanProject ? { project: cleanProject } : {}),
+    ...(cleanProjectLabel ? { projectLabel: cleanProjectLabel } : {}),
+    turns: capture.turns.map(turn => ({
+      user: clean(turn.user),
+      ...(turn.assistant ? { assistant: clean(turn.assistant) } : {})
+    })),
+    candidates: capture.candidates.map(candidate => ({
+      ...candidate,
+      provenance: clean(candidate.provenance),
+      summary: clean(candidate.summary)
+    })),
+    ...(cleanBriefCheck ? { briefCheck: cleanBriefCheck } : {}),
+    ...(cleanAbstainReason ? { abstainReason: cleanAbstainReason } : {}),
+    ...(redacted ? { redacted: true } : {})
+  }
+}
 
 function wireProviderToHarnessLabel(provider?: WireProvider): string | undefined {
   if (provider === 'anthropic') return 'Claude Code'
@@ -267,6 +309,10 @@ export async function runPromptRetrieval(
     namespace,
     dbPool: params.dbPool
   })
+  const rerankCaptureStore = new SqliteRerankCaptureStore({
+    namespace,
+    dbPool: params.dbPool
+  })
 
   const recordTelemetrySafe = (
     status: InjectionStatus,
@@ -314,7 +360,9 @@ export async function runPromptRetrieval(
             : {}),
           ...(tel?.embedOutcome ? { embedOutcome: tel.embedOutcome } : {}),
           ...(tel?.rerankBudgetMs !== undefined ? { rerankBudgetMs: tel.rerankBudgetMs } : {}),
+          ...(tel?.remainingBudgetMs !== undefined ? { remainingBudgetMs: tel.remainingBudgetMs } : {}),
           ...(tel?.rerankOutcome ? { rerankOutcome: tel.rerankOutcome } : {}),
+          ...(tel?.servingToken ? { servingToken: tel.servingToken } : {}),
           injectedCount: extra.injectedIds?.length ?? 0,
           injectedIds: extra.injectedIds ?? [],
           contextChars: extra.contextChars ?? 0,
@@ -500,6 +548,7 @@ export async function runPromptRetrieval(
           : {}),
         ...(harness ? { harness } : {}),
         turns: params.turns,
+        ...(persisted.autoExtract ? { captureRerank: true } : {}),
         ...(params.signal ? { signal: params.signal } : {}),
         ...(effectiveDeadlineMs !== undefined
           ? {
@@ -549,7 +598,7 @@ export async function runPromptRetrieval(
       error,
       [params.openRouterApiKey],
       'retrieval_error'
-    ).slice(0, 200)
+    ).slice(0, MAX_REASON_CHARS)
     const durationMs = recordTelemetrySafe('error', {
       pipeline: defaultPipeline,
       errorSignalCount: signals.errors.length,
@@ -568,10 +617,37 @@ export async function runPromptRetrieval(
     }
   }
 
+  const recordRerankCaptureSafe = (): void => {
+    const capture = result.rerankCapture
+    if (!persisted.autoExtract || !capture || params.signal?.aborted) return
+    try {
+      const secrets = [params.openRouterApiKey]
+      const cleanPayload = sanitizeRerankCapturePayload(capture, secrets)
+      const cleanColumnProject = cleanPayload.project
+        ?? (project ? redactSecretsInText(project, secrets).text : undefined)
+      rerankCaptureStore.record({
+        timestamp: clock.now(),
+        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+        ...(params.provider ? { provider: params.provider } : {}),
+        ...(cleanColumnProject ? { project: cleanColumnProject } : {}),
+        ...(cleanPayload.rerankOutcome ? { rerankOutcome: cleanPayload.rerankOutcome } : {}),
+        ...(cleanPayload.servingToken ? { servingToken: cleanPayload.servingToken } : {}),
+        candidateCount: cleanPayload.candidates.length,
+        selectedCount: cleanPayload.selectedIds.length,
+        durationMs: cleanPayload.stage2RerankMs ?? 0,
+        ...(cleanPayload.remainingBudgetMs !== undefined ? { remainingBudgetMs: cleanPayload.remainingBudgetMs } : {}),
+        payload: { ...cleanPayload }
+      })
+    } catch {
+      // capture persistence must never fail retrieval
+    }
+  }
+
   if (
     params.signal?.aborted
     || (effectiveDeadlineMs !== undefined && clock.now() >= effectiveDeadlineMs)
   ) {
+    recordRerankCaptureSafe()
     const durationMs = !params.signal?.aborted
       ? recordTelemetrySafe('timeout', {
           pipeline: result.telemetry?.pipeline ?? defaultPipeline,
@@ -610,8 +686,10 @@ export async function runPromptRetrieval(
         ? 'empty_context'
         : result.telemetry?.abstainReason
   const resolvedAbstainReason = rawAbstainReason
-    ? sanitizeClientErrorMessage(rawAbstainReason, [params.openRouterApiKey], 'retrieval_error').slice(0, 200)
+    ? sanitizeClientErrorMessage(rawAbstainReason, [params.openRouterApiKey], 'retrieval_error').slice(0, MAX_REASON_CHARS)
     : undefined
+
+  recordRerankCaptureSafe()
 
   const durationMs = recordTelemetrySafe(status, {
     pipeline: resolvedPipeline,

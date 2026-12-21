@@ -3,11 +3,13 @@ import {
   CONTEXT_PREAMBLE,
   DEFAULT_RETRIEVAL_SETTINGS,
   LEGACY_CONTEXT_PREAMBLES,
+  MAX_RERANK_TOOL_CANDIDATE_INDEX,
   SERVER_CONTEXT_PREAMBLE,
   applyMMR,
   applyMemoryUpdateCore,
   applyRecentlyInjectedSuppression,
   buildContext,
+  buildRerankTool,
   computeSmoothedUtility,
   computeUnifiedScore,
   cosineSimilarity,
@@ -857,5 +859,213 @@ describe('retrieval scoring, MMR, suppression & context', () => {
     expect(extracted.usefulnessRated).toBe(true)
     expect(extracted.helpfulMemoryIds).toEqual(['mem-unrated'])
     expect(extracted.usefulnessHadUnknownIds).toBe(true)
+  })
+
+  it('keeps buildRerankTool schema stable across pool sizes, omits abstainReason, and captures contemporaneous rerank inputs + telemetry', async () => {
+    const tool1 = buildRerankTool(0, 3)
+    const tool5 = buildRerankTool(4, 3)
+    const tool18 = buildRerankTool(17, 3)
+    expect(tool1).toEqual(tool5)
+    expect(tool5).toEqual(tool18)
+    const props = (tool18.input_schema.properties as Record<string, any>)
+    expect(props.abstainReason).toBeUndefined()
+    expect(props.selectedIndices.items.maximum).toBe(MAX_RERANK_TOOL_CANDIDATE_INDEX)
+    expect(buildRerankTool(150, 3).input_schema.properties).toMatchObject({
+      selectedIndices: { items: { maximum: 150 } }
+    })
+
+    const rec0 = makeDiscovery('r0', 'Use bun test for proxy-server', [1, 0, 0])
+    const rec1 = makeDiscovery('r1', 'Restart caddy after vhost edit', [0.8, 0.6, 0])
+    const store = {
+      hybridSearch: async (params: any) => {
+        if (params.keywordWeight > 0) return []
+        return [
+          { record: rec0, score: 0.9, similarity: 0.9, keywordMatch: false },
+          { record: rec1, score: 0.8, similarity: 0.8, keywordMatch: false }
+        ]
+      }
+    } as unknown as MemoryStore
+
+    const llm: LlmTransport = {
+      complete: async () => ({
+        toolUse: {
+          name: 'emit_reranked_memories',
+          // Index 50 is within tool schema maximum (99) but out of pool bounds -> locally ignored
+          input: { briefCheck: 'r0 matches bun test question', selectedIndices: [0, 50] }
+        },
+        servingToken: 'fallback-pool',
+        usage: { inputTokens: 120, outputTokens: 28, cacheCreationInputTokens: 0, cacheReadInputTokens: 90 }
+      })
+    }
+
+    const res = await retrieveContextCore(
+      {
+        prompt: 'How do I run proxy-server tests?',
+        cwd: '/workspace/repo',
+        project: '/workspace/repo',
+        harness: 'Codex',
+        turns: [{ user: 'Earlier turn', assistant: 'Earlier reply' }],
+        signals: { errors: [], commands: [] },
+        settings: { ...DEFAULT_RETRIEVAL_SETTINGS, enableTopicSuppression: false },
+        injectionConfig: { maxRecords: 3, maxTokens: 2000 },
+        deadlineMs: 2_000_000_003_500,
+        captureRerank: true
+      },
+      {
+        store,
+        embedder: { dimensions: 3, embed: async texts => texts.map(() => [1, 0, 0]) },
+        llm,
+        clock: { now: () => 2_000_000_001_000 }
+      }
+    )
+
+    expect(res.results.map(r => r.record.id)).toEqual(['r0'])
+    expect(res.telemetry?.servingToken).toBe('fallback-pool')
+    expect(res.telemetry?.remainingBudgetMs).toBe(2500)
+    expect(res.rerankCapture).toBeDefined()
+    expect(res.rerankCapture?.candidates.map(c => c.id)).toEqual(['r0', 'r1'])
+    expect(res.rerankCapture?.candidates[0]?.summary).toContain('Use bun test for proxy-server')
+    expect(res.rerankCapture?.selectedIds).toEqual(['r0'])
+    expect(res.rerankCapture?.briefCheck).toBe('r0 matches bun test question')
+    expect(res.rerankCapture?.servingToken).toBe('fallback-pool')
+    expect(res.rerankCapture?.remainingBudgetMs).toBe(2500)
+
+    // Local callers (captureRerank omitted) and diagnostic (/simulate) mode do not emit rerankCapture
+    const defaultCaller = await retrieveContextCore(
+      {
+        prompt: 'How do I run proxy-server tests?',
+        cwd: '/workspace/repo',
+        project: '/workspace/repo',
+        signals: { errors: [], commands: [] },
+        settings: { ...DEFAULT_RETRIEVAL_SETTINGS, enableTopicSuppression: false },
+        injectionConfig: { maxRecords: 3, maxTokens: 2000 }
+      },
+      {
+        store,
+        embedder: { dimensions: 3, embed: async texts => texts.map(() => [1, 0, 0]) },
+        llm
+      }
+    )
+    expect(defaultCaller.rerankCapture).toBeUndefined()
+
+    const sim = await retrieveContextCore(
+      {
+        prompt: 'How do I run proxy-server tests?',
+        cwd: '/workspace/repo',
+        project: '/workspace/repo',
+        signals: { errors: [], commands: [] },
+        settings: { ...DEFAULT_RETRIEVAL_SETTINGS, enableTopicSuppression: false },
+        injectionConfig: { maxRecords: 3, maxTokens: 2000 },
+        diagnostic: true,
+        captureRerank: true
+      },
+      {
+        store,
+        embedder: { dimensions: 3, embed: async texts => texts.map(() => [1, 0, 0]) },
+        llm
+      }
+    )
+    expect(sim.rerankCapture).toBeUndefined()
+  })
+
+  it('captures exact pre-dispatch snapshot (cwd, transcriptProvider turns, age boundary), truncation diagnostics, and mid-body timeout servingToken', async () => {
+    const HOUR_MS = 60 * 60 * 1000
+    const recordTs = 2_000_000_000_000
+    let nowMs = recordTs + 23 * HOUR_MS + 59 * 60 * 1000 // 23h59m -> formats as "23h" before LLM call
+    const rec: DiscoveryRecord = {
+      id: 'r-age',
+      type: 'discovery',
+      scope: 'global',
+      what: 'Proxy server lives under /opt/ai-proxy',
+      confidence: 'verified',
+      timestamp: recordTs,
+      observedAt: recordTs,
+      embedding: [1, 0, 0]
+    }
+    const store = {
+      hybridSearch: async (params: any) => (
+        params.keywordWeight > 0
+          ? []
+          : [{ record: rec, score: 0.9, similarity: 0.9, keywordMatch: false }]
+      )
+    } as unknown as MemoryStore
+
+    let seenPrompt = ''
+    const truncatedLlm: LlmTransport = {
+      complete: async (req) => {
+        seenPrompt = req.messages[0]?.content ?? ''
+        req.onResponseMeta?.({ servingToken: '6:Tom' })
+        // Cross 24h boundary while waiting for LLM response
+        nowMs = recordTs + 24 * HOUR_MS + 5 * 60 * 1000
+        return {
+          stopReason: 'max_tokens',
+          servingToken: '6:Tom',
+          usage: { inputTokens: 300, outputTokens: 160, cacheCreationInputTokens: 0, cacheReadInputTokens: 250 }
+        }
+      }
+    }
+
+    const res = await retrieveContextCore(
+      {
+        prompt: 'Where does the proxy server live?',
+        cwd: '/home/luthriel/scratch',
+        signals: { errors: [], commands: [] },
+        settings: { ...DEFAULT_RETRIEVAL_SETTINGS, enableTopicSuppression: false },
+        injectionConfig: { maxRecords: 3, maxTokens: 2000 },
+        captureRerank: true
+      },
+      {
+        store,
+        embedder: { dimensions: 3, embed: async texts => texts.map(() => [1, 0, 0]) },
+        llm: truncatedLlm,
+        clock: { now: () => nowMs },
+        transcriptProvider: {
+          getRecentTurns: async () => [{ user: 'From transcript provider', assistant: 'Provider reply' }]
+        }
+      }
+    )
+
+    expect(seenPrompt).toContain('PROJECT: /home/luthriel/scratch')
+    expect(seenPrompt).toContain('User: From transcript provider')
+    expect(seenPrompt).toContain('[discovery | global | 23h]')
+    expect(res.rerankCapture?.projectLabel).toBe('/home/luthriel/scratch')
+    expect(res.rerankCapture?.turns).toEqual([{ user: 'From transcript provider', assistant: 'Provider reply' }])
+    // Provenance must match the 23h snapshot sent to the LLM, not post-call 1d
+    expect(res.rerankCapture?.candidates[0]?.provenance).toBe('global | 23h')
+    // Truncated invalid_output retains stopReason, model, usage, and servingToken
+    expect(res.rerankCapture?.rerankOutcome).toBe('invalid_output')
+    expect(res.rerankCapture?.stopReason).toBe('max_tokens')
+    expect(res.rerankCapture?.model).toBe('claude-haiku-5-5')
+    expect(res.rerankCapture?.tokenUsage?.outputTokens).toBe(160)
+    expect(res.rerankCapture?.servingToken).toBe('6:Tom')
+
+    // Mid-body timeout after headers arrive retains servingToken via onResponseMeta
+    const stallingLlm: LlmTransport = {
+      complete: async (req) => {
+        req.onResponseMeta?.({ servingToken: '6:Tom' })
+        return await new Promise((_, reject) => {
+          req.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+        })
+      }
+    }
+    const timeoutRes = await retrieveContextCore(
+      {
+        prompt: 'Where does the proxy server live?',
+        cwd: '/home/luthriel/scratch',
+        signals: { errors: [], commands: [] },
+        settings: { ...DEFAULT_RETRIEVAL_SETTINGS, enableTopicSuppression: false, rerankTimeoutMs: 40 },
+        injectionConfig: { maxRecords: 3, maxTokens: 2000 },
+        captureRerank: true
+      },
+      {
+        store,
+        embedder: { dimensions: 3, embed: async texts => texts.map(() => [1, 0, 0]) },
+        llm: stallingLlm
+      }
+    )
+    expect(timeoutRes.telemetry?.rerankOutcome).toBe('timeout')
+    expect(timeoutRes.telemetry?.servingToken).toBe('6:Tom')
+    expect(timeoutRes.rerankCapture?.rerankOutcome).toBe('timeout')
+    expect(timeoutRes.rerankCapture?.servingToken).toBe('6:Tom')
   })
 })

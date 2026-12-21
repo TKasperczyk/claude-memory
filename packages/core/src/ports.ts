@@ -40,6 +40,11 @@ export interface LlmSystemBlock {
   cacheControl?: EphemeralCacheControl
 }
 
+export interface LlmResponseMeta {
+  /** Optional serving-token label reported by an internal proxy transport (e.g. `X-Proxy-Serving-Token`). */
+  servingToken?: string
+}
+
 export interface LlmCompletionRequest {
   model: string
   system: string | LlmSystemBlock[]
@@ -50,6 +55,8 @@ export interface LlmCompletionRequest {
   signal?: AbortSignal
   timeoutMs?: number
   stream?: boolean
+  /** Optional callback invoked as soon as response headers arrive (before body parsing). */
+  onResponseMeta?: (meta: LlmResponseMeta) => void
 }
 
 export interface LlmCompletionResponse {
@@ -57,6 +64,8 @@ export interface LlmCompletionResponse {
   text?: string
   usage: TokenUsage
   stopReason?: string
+  /** Optional serving-token label reported by an internal proxy transport (e.g. `X-Proxy-Serving-Token`). */
+  servingToken?: string
 }
 
 export interface LlmTransport {

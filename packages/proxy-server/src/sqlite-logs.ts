@@ -54,6 +54,8 @@ export const DEFAULT_MAX_SESSION_HISTORY_ROWS = 2_000
 export const DEFAULT_SESSION_INJECTION_EVENTS_RETENTION_DAYS = 30
 export const DEFAULT_MAX_SESSION_INJECTION_EVENTS_ROWS = 10_000
 export const DEFAULT_DAILY_SNAPSHOTS_RETENTION_DAYS = 180
+export const DEFAULT_RERANK_CAPTURES_RETENTION_DAYS = 14
+export const DEFAULT_MAX_RERANK_CAPTURES_ROWS = 1_500
 
 export interface RetentionPruneOptions {
   prunedSessionRetentionHours?: number
@@ -63,6 +65,8 @@ export interface RetentionPruneOptions {
   retrievalEventsRetentionDays?: number
   tokenUsageRetentionDays?: number
   maxRetrievalTelemetryRows?: number
+  rerankCapturesRetentionDays?: number
+  maxRerankCapturesRows?: number
 }
 
 export interface RetentionPruneResult {
@@ -76,6 +80,7 @@ export interface RetentionPruneResult {
   sessionVerdictsDeleted: number
   sessionInjectionEventsDeleted: number
   dailySnapshotsDeleted: number
+  rerankCapturesDeleted: number
 }
 
 /**
@@ -109,6 +114,8 @@ export function pruneRetentionData(
   const injEvDays = DEFAULT_SESSION_INJECTION_EVENTS_RETENTION_DAYS
   const maxInjEvRows = DEFAULT_MAX_SESSION_INJECTION_EVENTS_ROWS
   const snapDays = DEFAULT_DAILY_SNAPSHOTS_RETENTION_DAYS
+  const capDays = Math.max(1, options.rerankCapturesRetentionDays ?? DEFAULT_RERANK_CAPTURES_RETENTION_DAYS)
+  const maxCapRows = Math.max(0, Math.trunc(options.maxRerankCapturesRows ?? DEFAULT_MAX_RERANK_CAPTURES_ROWS))
 
   const prunedSessionCutoff = clampSafeInt(now - prunedSessionHours * HOUR_MS, 0)
   const injCutoff = clampSafeInt(now - injDays * DAY_MS, 0)
@@ -119,6 +126,7 @@ export function pruneRetentionData(
   const histCutoff = clampSafeInt(now - histDays * DAY_MS, 0)
   const injEvCutoff = clampSafeInt(now - injEvDays * DAY_MS, 0)
   const snapCutoff = clampSafeInt(now - snapDays * DAY_MS, 0)
+  const capCutoff = clampSafeInt(now - capDays * DAY_MS, 0)
 
   const result: RetentionPruneResult = {
     prunedSessionsDeleted: 0,
@@ -130,7 +138,8 @@ export function pruneRetentionData(
     sessionHistoryDeleted: 0,
     sessionVerdictsDeleted: 0,
     sessionInjectionEventsDeleted: 0,
-    dailySnapshotsDeleted: 0
+    dailySnapshotsDeleted: 0,
+    rerankCapturesDeleted: 0
   }
 
   const tx = db.transaction(() => {
@@ -246,6 +255,27 @@ export function pruneRetentionData(
       'DELETE FROM daily_stats_snapshots WHERE timestamp < ?',
       snapCutoff
     ).changes
+
+    const hasRerankCaptures = db
+      .query<{ name: string }, []>(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'rerank_captures'`
+      )
+      .get()
+    if (hasRerankCaptures) {
+      let capDeleted = db.run('DELETE FROM rerank_captures WHERE timestamp < ?', capCutoff).changes
+      if (maxCapRows > 0) {
+        capDeleted += db.run(
+          `DELETE FROM rerank_captures
+           WHERE id NOT IN (
+             SELECT id FROM rerank_captures
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?
+           )`,
+          maxCapRows
+        ).changes
+      }
+      result.rerankCapturesDeleted = capDeleted
+    }
   })
   tx.immediate()
 
@@ -793,6 +823,108 @@ export class SqliteRetrievalTelemetryStore {
         status: row.status,
         injectedCount: row.injected_count,
         totalMs: row.total_ms,
+        payload
+      }
+    })
+  }
+}
+
+export interface RerankCaptureRecord {
+  id?: number
+  timestamp: number
+  sessionId?: string
+  provider?: WireProvider
+  project?: string
+  rerankOutcome?: string
+  servingToken?: string
+  candidateCount: number
+  selectedCount: number
+  durationMs: number
+  remainingBudgetMs?: number
+  payload: Record<string, unknown>
+}
+
+export class SqliteRerankCaptureStore {
+  readonly namespace: string
+  private readonly dbPool: NamespaceDbPool
+
+  constructor(options: { namespace: string; dbPool: NamespaceDbPool }) {
+    this.namespace = validateNamespace(options.namespace)
+    this.dbPool = options.dbPool
+  }
+
+  record(entry: Omit<RerankCaptureRecord, 'id'>): void {
+    const db = this.dbPool.getDb(this.namespace)
+    db.run(
+      `INSERT INTO rerank_captures (
+        timestamp, session_id, provider, project, rerank_outcome, serving_token,
+        candidate_count, selected_count, duration_ms, remaining_budget_ms, payload_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      clampSafeInt(entry.timestamp, 0),
+      entry.sessionId ?? null,
+      normalizeNullableProvider(entry.provider),
+      normalizeNullableText(entry.project),
+      normalizeNullableText(entry.rerankOutcome),
+      normalizeNullableText(entry.servingToken),
+      clampSafeNonNegativeInt(entry.candidateCount, 0),
+      clampSafeNonNegativeInt(entry.selectedCount, 0),
+      clampSafeNonNegativeInt(entry.durationMs, 0),
+      typeof entry.remainingBudgetMs === 'number' && Number.isFinite(entry.remainingBudgetMs)
+        ? Math.trunc(entry.remainingBudgetMs)
+        : null,
+      JSON.stringify(entry.payload ?? {})
+    )
+  }
+
+  listRecent(limit: number = 100): RerankCaptureRecord[] {
+    const resolvedLimit = clampSafeNonNegativeInt(limit, 0)
+    if (resolvedLimit <= 0) return []
+    const db = this.dbPool.getDb(this.namespace)
+    const rows = db
+      .query<{
+        id: number
+        timestamp: number
+        session_id: string | null
+        provider: string | null
+        project: string | null
+        rerank_outcome: string | null
+        serving_token: string | null
+        candidate_count: number
+        selected_count: number
+        duration_ms: number
+        remaining_budget_ms: number | null
+        payload_json: string
+      }, [number]>(
+        `SELECT id, timestamp, session_id, provider, project, rerank_outcome, serving_token,
+                candidate_count, selected_count, duration_ms, remaining_budget_ms, payload_json
+         FROM rerank_captures
+         ORDER BY timestamp DESC, id DESC
+         LIMIT ?`
+      )
+      .all(resolvedLimit)
+
+    return rows.map(row => {
+      let payload: Record<string, unknown> = {}
+      try {
+        const parsed = JSON.parse(row.payload_json) as unknown
+        if (isPlainObject(parsed)) {
+          payload = parsed
+        }
+      } catch {
+        // fallback empty payload
+      }
+      return {
+        id: row.id,
+        timestamp: row.timestamp,
+        ...(row.session_id ? { sessionId: row.session_id } : {}),
+        ...(row.provider ? { provider: row.provider as WireProvider } : {}),
+        ...(row.project ? { project: row.project } : {}),
+        ...(row.rerank_outcome ? { rerankOutcome: row.rerank_outcome } : {}),
+        ...(row.serving_token ? { servingToken: row.serving_token } : {}),
+        candidateCount: row.candidate_count,
+        selectedCount: row.selected_count,
+        durationMs: row.duration_ms,
+        ...(row.remaining_budget_ms !== null ? { remainingBudgetMs: row.remaining_budget_ms } : {}),
         payload
       }
     })

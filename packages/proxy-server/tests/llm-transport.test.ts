@@ -616,4 +616,168 @@ describe('llm-transport.ts — Proxy OAuth LlmTransport', () => {
       process.off('unhandledRejection', onUnhandled)
     }
   })
+
+  it('propagates x-proxy-serving-token header on JSON, SSE, and HTTP error responses', async () => {
+    const jsonTransport = createProxyOAuthLlmTransport({
+      internalUrl: 'http://127.0.0.1:8081',
+      proxyApiKey: 'ap-key-serving-token',
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            id: 'msg_1',
+            type: 'message',
+            role: 'assistant',
+            stop_reason: 'end_turn',
+            content: [{ type: 'text', text: 'ok' }],
+            usage: { input_tokens: 10, output_tokens: 2 }
+          }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json', 'x-proxy-serving-token': '6:Tom' }
+          }
+        )
+    })
+    const jsonRes = await jsonTransport.complete({
+      model: 'claude-haiku-5-5',
+      maxTokens: 64,
+      system: 'sys',
+      messages: [{ role: 'user', content: 'hi' }]
+    })
+    expect(jsonRes.servingToken).toBe('6:Tom')
+
+    const sseTransport = createProxyOAuthLlmTransport({
+      internalUrl: 'http://127.0.0.1:8081',
+      proxyApiKey: 'ap-key-serving-token',
+      fetchFn: async () =>
+        new Response(
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":5}}}\n\n' +
+          'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n',
+          {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream', 'x-proxy-serving-token': 'fallback-pool' }
+          }
+        )
+    })
+    const sseRes = await sseTransport.complete({
+      model: 'claude-haiku-5-5',
+      maxTokens: 64,
+      system: 'sys',
+      messages: [{ role: 'user', content: 'hi' }],
+      stream: true
+    })
+    expect(sseRes.servingToken).toBe('fallback-pool')
+
+    const errTransport = createProxyOAuthLlmTransport({
+      internalUrl: 'http://127.0.0.1:8081',
+      proxyApiKey: 'ap-key-serving-token',
+      fetchFn: async () =>
+        new Response(JSON.stringify({ error: { type: 'overloaded_error', message: 'busy' } }), {
+          status: 529,
+          headers: { 'content-type': 'application/json', 'x-proxy-serving-token': '6:Tom' }
+        })
+    })
+    try {
+      await errTransport.complete({
+        model: 'claude-haiku-5-5',
+        maxTokens: 64,
+        system: 'sys',
+        messages: [{ role: 'user', content: 'hi' }]
+      })
+      throw new Error('Expected rejection')
+    } catch (error: any) {
+      expect(error.status).toBe(529)
+      expect(error.servingToken).toBe('6:Tom')
+    }
+
+    // HTTP 200 SSE error event reports servingToken via onResponseMeta and error.servingToken
+    const sseErrTokens: string[] = []
+    const sseErrTransport = createProxyOAuthLlmTransport({
+      internalUrl: 'http://127.0.0.1:8081',
+      proxyApiKey: 'ap-key-serving-token',
+      fetchFn: async () =>
+        new Response(
+          'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}\n\n',
+          {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream', 'x-proxy-serving-token': '6:Tom' }
+          }
+        )
+    })
+    try {
+      await sseErrTransport.complete({
+        model: 'claude-haiku-5-5',
+        maxTokens: 64,
+        system: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        stream: true,
+        onResponseMeta: meta => {
+          if (meta.servingToken) sseErrTokens.push(meta.servingToken)
+        }
+      })
+      throw new Error('Expected SSE error rejection')
+    } catch (error: any) {
+      expect(sseErrTokens).toEqual(['6:Tom'])
+      expect(error.servingToken).toBe('6:Tom')
+    }
+
+    // HTTP 200 malformed JSON reports servingToken via onResponseMeta and error.servingToken
+    const badJsonTokens: string[] = []
+    const badJsonTransport = createProxyOAuthLlmTransport({
+      internalUrl: 'http://127.0.0.1:8081',
+      proxyApiKey: 'ap-key-serving-token',
+      fetchFn: async () =>
+        new Response('{not valid json', {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'x-proxy-serving-token': '6:Tom' }
+        })
+    })
+    try {
+      await badJsonTransport.complete({
+        model: 'claude-haiku-5-5',
+        maxTokens: 64,
+        system: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        onResponseMeta: meta => {
+          if (meta.servingToken) badJsonTokens.push(meta.servingToken)
+        }
+      })
+      throw new Error('Expected malformed JSON rejection')
+    } catch (error: any) {
+      expect(badJsonTokens).toEqual(['6:Tom'])
+      expect(error.servingToken).toBe('6:Tom')
+    }
+
+    // HTTP 200 stalled body until timeout still fires onResponseMeta immediately on header receipt
+    const stalledTokens: string[] = []
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"type":"message",'))
+      }
+    })
+    const stalledTransport = createProxyOAuthLlmTransport({
+      internalUrl: 'http://127.0.0.1:8081',
+      proxyApiKey: 'ap-key-serving-token',
+      timeoutMs: 35,
+      fetchFn: async () =>
+        new Response(stalledStream, {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'x-proxy-serving-token': '6:Tom' }
+        })
+    })
+    try {
+      await stalledTransport.complete({
+        model: 'claude-haiku-5-5',
+        maxTokens: 64,
+        system: 'sys',
+        messages: [{ role: 'user', content: 'hi' }],
+        onResponseMeta: meta => {
+          if (meta.servingToken) stalledTokens.push(meta.servingToken)
+        }
+      })
+      throw new Error('Expected timeout rejection')
+    } catch (error: any) {
+      expect(stalledTokens).toEqual(['6:Tom'])
+      expect(error.servingToken).toBe('6:Tom')
+    }
+  })
 })

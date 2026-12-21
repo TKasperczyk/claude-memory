@@ -4,6 +4,7 @@ import {
   type Clock,
   type CoreToolDefinition,
   type LlmCompletionResponse,
+  type LlmResponseMeta,
   type LlmTransport,
   type TokenUsageRecorder
 } from './ports.js'
@@ -47,6 +48,7 @@ export interface CompleteWithToolRequest {
   tool: CoreToolDefinition
   signal?: AbortSignal
   stream?: boolean
+  onResponseMeta?: (meta: LlmResponseMeta) => void
   tokenUsage?: {
     recorder?: TokenUsageRecorder
     clock?: Clock
@@ -76,7 +78,8 @@ export async function completeWithTool(
     messages: [{ role: 'user', content: request.userPrompt }],
     tools: [request.tool],
     ...(request.signal ? { signal: request.signal } : {}),
-    ...(request.stream ? { stream: true } : {})
+    ...(request.stream ? { stream: true } : {}),
+    ...(request.onResponseMeta ? { onResponseMeta: request.onResponseMeta } : {})
   })
 
   if (request.tokenUsage) {

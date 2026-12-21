@@ -101,6 +101,7 @@ export {
   type IdGenerator,
   type LlmCompletionRequest,
   type LlmCompletionResponse,
+  type LlmResponseMeta,
   type LlmSystemBlock,
   type LlmTransport,
   type MemoryBm25Store,
@@ -513,11 +514,19 @@ export {
 } from './ranked-search.js'
 
 export {
+  MAX_RERANK_CONTEXT_TURNS,
+  MAX_RERANK_PROMPT_CHARS,
+  MAX_RERANK_TOOL_CANDIDATE_INDEX,
+  MAX_RERANK_TURN_CHARS,
   RERANK_SYSTEM_PROMPT,
+  buildRerankInputSnapshot,
   buildRerankTool,
+  formatRerankUserPrompt,
   rerankRetrievedCandidatesCore,
   type RerankCandidatesRequest,
-  type RerankCandidatesResult
+  type RerankCandidatesResult,
+  type RerankFailureMeta,
+  type RerankInputSnapshot
 } from './retrieval-reranker.js'
 
 export {
@@ -530,6 +539,8 @@ export {
   type CoreRetrievalDeps,
   type CoreRetrievalInput,
   type MMRDiagnosticResult,
+  type RerankCaptureCandidate,
+  type RerankCaptureData,
   type RetrievalDiagnostics,
   type RetrievalEmbedOutcome,
   type RetrievalRequest,
