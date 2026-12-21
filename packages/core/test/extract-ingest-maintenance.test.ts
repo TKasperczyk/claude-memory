@@ -9,6 +9,7 @@ import {
   coerceExtractionResult,
   compactToolResultForExtraction,
   deriveUserPartsView,
+  emptyTokenUsage,
   extractRecordsCore,
   formatTranscript,
   getRecordSchemaOneOf,
@@ -523,6 +524,45 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       { llm, model: 'claude-sonnet-5-5', maxTokens: 4000 }
     )
     expect(rated.helpfulIds).toEqual(['mem-1'])
+  })
+
+  it('sanitizes helpful summaries in both rating tools and requires a validated positive ID', async () => {
+    const memoryId = 'mem-1'
+    const prompt = 'What is the staging deploy port?'
+    const transcript = {
+      messages: [{ role: 'user' as const, text: prompt }],
+      events: [{ type: 'user' as const, text: prompt }],
+      toolCalls: [],
+      toolResults: [],
+      parseErrors: 0
+    }
+    const injectedMemories = [{ id: memoryId, snippet: 'Prior fact', injectedAt: 1000 }]
+    const context = { sessionId: 's-usefulness-summary', cwd: '/repo', injectedMemories }
+    const longWord = 'x'.repeat(158)
+    const plainSummary = 'Recalled the staging deploy port, avoiding a bad restart.'
+    const cases = [
+      { ids: [memoryId], raw: '  \x1b[32mRecalled\x1b[0m\r\n the\tstaging de\x00ploy \x1b]8;;https://example.test\x07port\x1b]8;;\x07, avoiding a bad restart.\x7f ', expected: plainSummary },
+      { ids: [memoryId], raw: `${longWord}🚀 tail`, expected: `${longWord}…` },
+      { ids: [memoryId], raw: ' \x1b[32m\r\n\x7f ', expected: undefined },
+      { ids: [memoryId], raw: 42, expected: undefined },
+      { ids: [], raw: plainSummary, expected: undefined },
+      { ids: ['unknown'], raw: plainSummary, expected: undefined }
+    ]
+    for (const { ids, raw, expected } of cases) {
+      const llm: LlmTransport = {
+        async complete(req) {
+          const tool = req.tools![0]
+          expect(tool.input_schema).toMatchObject({ properties: { helpfulSummary: { type: 'string', maxLength: 140 } } })
+          const input = tool.name === 'emit_records' ? { records: [], helpfulMemoryIds: ids } : { helpfulIds: ids }
+          return { toolUse: { name: tool.name, input: { ...input, helpfulSummary: raw } }, usage: emptyTokenUsage() }
+        }
+      }
+      const deps = { llm, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+      const extracted = await extractRecordsCore(transcript, context, deps)
+      const rated = await rateInjectedMemoriesCore(transcript, injectedMemories, deps)
+      expect(extracted.helpfulSummary).toBe(expected)
+      expect(rated.helpfulSummary).toBe(expected)
+    }
   })
 
   it('reconciles and ingests records through MemoryStore and EmbeddingClient', async () => {

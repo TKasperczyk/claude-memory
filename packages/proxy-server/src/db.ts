@@ -293,6 +293,7 @@ CREATE INDEX IF NOT EXISTS idx_session_injections_lookup
 CREATE TABLE IF NOT EXISTS active_sessions (
   session_id TEXT NOT NULL,
   provider TEXT NOT NULL DEFAULT 'anthropic',
+  user_id TEXT,
   project TEXT,
   cwd TEXT,
   created_at INTEGER NOT NULL DEFAULT 0,
@@ -655,7 +656,34 @@ function ensureRerankCapturesTable(db: Database): void {
   }
 }
 
-function ensureActiveSessionsResponseColumn(db: Database): void {
+const PENDING_HELPFUL_NOTICES_DDL = `
+CREATE TABLE IF NOT EXISTS pending_helpful_notices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  helpful_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  delivered_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_helpful_notices_user
+  ON pending_helpful_notices(user_id, delivered_at, created_at DESC);
+`
+
+function ensurePendingHelpfulNoticesTable(db: Database): void {
+  const existing = db
+    .query<{ name: string }, []>(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pending_helpful_notices'`
+    )
+    .get()
+  if (!existing) {
+    db.transaction(() => db.exec(PENDING_HELPFUL_NOTICES_DDL)).immediate()
+  }
+}
+
+function ensureActiveSessionsColumns(db: Database): void {
   const cols = new Set(
     db
       .query<{ name: string }, []>('PRAGMA table_info(active_sessions)')
@@ -664,6 +692,9 @@ function ensureActiveSessionsResponseColumn(db: Database): void {
   )
   if (cols.size > 0 && !cols.has('last_event_was_response')) {
     db.exec('ALTER TABLE active_sessions ADD COLUMN last_event_was_response INTEGER NOT NULL DEFAULT 0;')
+  }
+  if (cols.size > 0 && !cols.has('user_id')) {
+    db.exec('ALTER TABLE active_sessions ADD COLUMN user_id TEXT;')
   }
 }
 
@@ -687,8 +718,9 @@ function migrateSchema(db: Database, embeddingDim: number): void {
       throw new SchemaVersionMismatchError(SCHEMA_VERSION, currentMeta?.schemaVersion ?? 'unknown')
     }
     migrateV5ToV6Providers(db)
-    ensureActiveSessionsResponseColumn(db)
+    ensureActiveSessionsColumns(db)
     ensureRerankCapturesTable(db)
+    ensurePendingHelpfulNoticesTable(db)
 
     if (currentMeta?.embeddingDim === undefined) {
       db.run(
@@ -727,8 +759,9 @@ export function initializeNamespaceSchema(
     existingMeta?.schemaVersion === SCHEMA_VERSION
     && existingMeta.embeddingDim === String(embeddingDim)
   ) {
-    ensureActiveSessionsResponseColumn(db)
+    ensureActiveSessionsColumns(db)
     ensureRerankCapturesTable(db)
+    ensurePendingHelpfulNoticesTable(db)
     return
   }
   if (existingMeta?.schemaVersion === '3' || existingMeta?.schemaVersion === '4' || existingMeta?.schemaVersion === '5') {
@@ -740,8 +773,9 @@ export function initializeNamespaceSchema(
   }
 
   db.exec(SCHEMA_DDL)
-  ensureActiveSessionsResponseColumn(db)
+  ensureActiveSessionsColumns(db)
   ensureRerankCapturesTable(db)
+  ensurePendingHelpfulNoticesTable(db)
   ensureExtractionRunsV4Columns(db)
   db.exec(SCHEMA_V4_ADDITIVE_DDL)
   db.transaction(() => migrateV5ToV6Providers(db)).immediate()

@@ -36,6 +36,7 @@ import {
   parseJsonArraySafe,
   parseStringIdsArraySafe
 } from './sqlite-bm25.js'
+import { mergeSessionNoticeUserId } from './sqlite-helpful-notices.js'
 import { decodeFloat32Blob, encodeFloat32Blob } from './vector-index.js'
 import type { WireProvider } from './wire-types.js'
 
@@ -840,6 +841,7 @@ export class SqliteSessionSuppressionStore implements SessionSuppressionStore {
 export interface ObservedSessionState {
   sessionId: string
   provider: WireProvider
+  userId: string | null
   project: string | null
   cwd: string | null
   createdAt: number
@@ -888,6 +890,7 @@ export interface RecordExtractionFailureResult {
 interface ObservedSessionRow {
   session_id: string
   provider: string
+  user_id: string | null
   project: string | null
   cwd: string | null
   created_at: number
@@ -910,7 +913,7 @@ interface ObservedSessionRow {
   pruned_at: number | null
 }
 
-const OBSERVED_SESSION_SELECT_COLS = `session_id, provider, project, cwd, created_at, last_seen_at,
+const OBSERVED_SESSION_SELECT_COLS = `session_id, provider, user_id, project, cwd, created_at, last_seen_at,
   last_extracted_event_idx, extracted_high_water, last_ingested_msg_count, last_ingested_tail_hash,
   last_event_was_response, events_json, compaction_epoch, retrieval_state_version,
   injected_memories_json, rated_memory_ids_json, counted_memory_count, rated_memory_count,
@@ -960,6 +963,7 @@ export class SqliteSessionObserverStore {
     return {
       sessionId: row.session_id,
       provider: normalizeProvider(row.provider),
+      userId: row.user_id,
       project: row.project ?? null,
       cwd: row.cwd ?? null,
       createdAt: row.created_at,
@@ -1072,6 +1076,7 @@ export class SqliteSessionObserverStore {
   appendEvents(params: {
     sessionId: string
     provider: WireProvider
+    userId?: string
     project?: string | null
     cwd?: string | null
     events: CoreTranscriptEvent[]
@@ -1117,16 +1122,18 @@ export class SqliteSessionObserverStore {
             ? (lastAddedEvent.type === 'assistant' || lastAddedEvent.type === 'tool_call' ? 1 : 0)
             : (existing?.last_event_was_response ? 1 : 0)
       const nextProject = clearStaleProject ? null : (cleanProject ?? existing?.project ?? null)
+      const userId = mergeSessionNoticeUserId(existing?.user_id, params.userId)
 
       // Never reset extraction failure backoff columns (next_retry_at, retry_count, first_failure_at)
       // when appending turns — only clearExtractionFailure / advanceExtractedEventIdx / idle prune clear them.
       db.run(
         `INSERT INTO active_sessions (
-          session_id, provider, project, cwd, created_at, last_seen_at,
+          session_id, provider, user_id, project, cwd, created_at, last_seen_at,
           extracted_high_water, last_ingested_msg_count, last_ingested_tail_hash,
           last_event_was_response, events_json, pruned_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
         ON CONFLICT(session_id, provider) DO UPDATE SET
+          user_id = excluded.user_id,
           project = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(excluded.project, active_sessions.project) END,
           cwd = COALESCE(excluded.cwd, active_sessions.cwd),
           last_seen_at = excluded.last_seen_at,
@@ -1138,6 +1145,7 @@ export class SqliteSessionObserverStore {
           pruned_at = NULL`,
         params.sessionId,
         params.provider,
+        userId,
         cleanProject,
         cleanCwd,
         now,
@@ -1179,6 +1187,7 @@ export class SqliteSessionObserverStore {
         result = this.rowToObservedState(
           {
             ...existing,
+            user_id: userId,
             project: nextProject,
             cwd: cleanCwd ?? existing.cwd,
             last_seen_at: now,
@@ -1194,6 +1203,7 @@ export class SqliteSessionObserverStore {
         result = {
           sessionId: params.sessionId,
           provider: params.provider,
+          userId,
           project: nextProject,
           cwd: cleanCwd,
           createdAt: now,

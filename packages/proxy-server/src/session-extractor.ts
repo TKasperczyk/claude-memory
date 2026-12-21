@@ -38,6 +38,7 @@ import {
   recordExtractionInSessionHistory,
   upsertDailyStatsSnapshot
 } from './sqlite-analytics.js'
+import { CONFLICTED_NOTICE_USER_ID, enqueueHelpfulNotice, normalizeNoticeUserId } from './sqlite-helpful-notices.js'
 import type {
   RecordExtractionFailureOptions,
   RecordExtractionFailureResult
@@ -560,11 +561,13 @@ export async function extractSessionDelta(
     try {
       const allowedIds = new Set(unratedMemories.map(m => m.id))
       let rawHelpfulIds: string[] = []
+      let helpfulSummary: string | undefined
       let ratedSucceeded = false
       let hadUnknownIds = false
 
       if (extractResult.usefulnessRated === true) {
         rawHelpfulIds = extractResult.helpfulMemoryIds ?? []
+        helpfulSummary = extractResult.helpfulSummary
         ratedSucceeded = true
         hadUnknownIds = extractResult.usefulnessHadUnknownIds === true
       } else if (
@@ -588,6 +591,7 @@ export async function extractSessionDelta(
         totalTokenUsage = addTokenUsage(totalTokenUsage, rating.tokenUsage)
         if (rating.rated) {
           rawHelpfulIds = rating.helpfulIds
+          helpfulSummary = rating.helpfulSummary
           ratedSucceeded = true
           hadUnknownIds = rating.hadUnknownIds === true
         }
@@ -604,8 +608,9 @@ export async function extractSessionDelta(
           : unratedMemories.filter(m => helpfulIds.has(m.id))
 
         if (memoriesToRate.length > 0) {
+          const db = dbPool.getDb(namespace)
           applyAutoSessionVerdicts({
-            db: dbPool.getDb(namespace),
+            db,
             store: adapters.store,
             sessionId,
             provider: effectiveProvider,
@@ -615,6 +620,23 @@ export async function extractSessionDelta(
             helpfulIds,
             ratedAt
           })
+          if (helpfulIds.size > 0 && helpfulSummary && session.userId !== CONFLICTED_NOTICE_USER_ID) {
+            const userId = normalizeNoticeUserId(session.userId) ?? /^user_(\d+)$/.exec(namespace)?.[1]
+            if (userId) {
+              try {
+                enqueueHelpfulNotice(db, {
+                  userId,
+                  sessionId,
+                  provider: effectiveProvider,
+                  summary: helpfulSummary,
+                  helpfulIds,
+                  nowMs: ratedAt
+                })
+              } catch (error) {
+                logger.warn(`Failed to enqueue helpful memory notice: ${error instanceof Error ? error.message : String(error)}`)
+              }
+            }
+          }
           const nextRatedCount =
             allowNegatives || memoriesToRate.length === unratedMemories.length
               ? snapshotMemoryCount

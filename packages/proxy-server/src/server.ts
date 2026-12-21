@@ -41,6 +41,7 @@ import {
   resolveWireProvider
 } from './prepare-handler.js'
 import { SessionObserver, type ObserveToolCallInput } from './session-observer.js'
+import { ackHelpfulNotice, normalizeNoticeUserId } from './sqlite-helpful-notices.js'
 import { SessionInjectionStore } from './turn-injector.js'
 import { VectorIndexCache } from './vector-index.js'
 import { validSessionId } from './wire-utils.js'
@@ -519,10 +520,12 @@ export function createSidecarServer(
       return errorJson(403, 'Invalid internal secret')
     }
 
+    const isNoticeAck = pathname === '/v1/memory/notices/ack'
     const isKnownRoute =
       pathname === '/v1/memory/prepare'
       || pathname === '/v1/memory/observe'
       || pathname === '/v1/memory/mcp'
+      || isNoticeAck
       || isKnownMeRoute(pathname)
 
     if (!isKnownRoute) {
@@ -543,6 +546,30 @@ export function createSidecarServer(
 
     if (pathname === '/v1/memory/observe') {
       return handleObserve(req, namespace)
+    }
+
+    if (isNoticeAck) {
+      if (req.method !== 'POST') {
+        return errorJson(405, 'Method not allowed', { Allow: 'POST' })
+      }
+      const userId = normalizeNoticeUserId(req.headers.get('x-memory-user-id'))
+      if (!userId) {
+        return errorJson(400, 'Invalid or missing X-Memory-User-Id')
+      }
+
+      let body: unknown
+      try {
+        body = await req.json()
+      } catch {
+        return errorJson(400, 'Invalid JSON body')
+      }
+      const noticeId = isPlainObject(body) ? body.noticeId : undefined
+      if (typeof noticeId !== 'number' || !Number.isSafeInteger(noticeId) || noticeId <= 0) {
+        return errorJson(400, 'noticeId must be a positive safe integer')
+      }
+
+      ackHelpfulNotice(dbPool.getDb(namespace), userId, noticeId, clock.now())
+      return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } })
     }
 
     const resolvedKeys = resolveRequestOpenRouterKeys(req, namespace)

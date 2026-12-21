@@ -1090,6 +1090,7 @@ export class SessionObserver {
     return observerStore.appendEvents({
       sessionId: payload.sessionId,
       provider: payload.provider,
+      userId: payload.userId,
       project: delta.project,
       cwd: delta.cwd,
       events: delta.events,

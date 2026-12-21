@@ -23,6 +23,11 @@ import {
   type RecordSessionInjectionMatchInput
 } from './sqlite-analytics.js'
 import {
+  normalizeNoticeUserId,
+  peekPendingHelpfulNotice,
+  type PendingHelpfulNotice
+} from './sqlite-helpful-notices.js'
+import {
   SqliteSessionObserverStore,
   createNamespaceAdapters,
   type PersistedNamespaceSettings
@@ -48,7 +53,7 @@ const NOOP_PREPARE_RESULT: PrepareResult = Object.freeze({
 export interface HandlePrepareRouteContext {
   req: Request
   namespace: string
-  /** Authenticated proxy user ID (`X-Memory-User-Id`) for shared-namespace key scoping. */
+  /** Authenticated proxy user ID (`X-Memory-User-Id`). */
   userId?: string
   /** Pre-resolved call-time OpenRouter API key supplied by the dispatcher. */
   openRouterApiKey?: string
@@ -121,7 +126,11 @@ function parseNonNegativeIntHeader(raw: string | null): number | undefined {
   return Math.trunc(parsed)
 }
 
-function formatRawPrepareResponse(result: PrepareResult, snapshotId?: string): Response {
+function formatRawPrepareResponse(
+  result: PrepareResult,
+  snapshotId?: string,
+  pendingNotice?: PendingHelpfulNotice | null
+): Response {
   const hasModifiedBody = result.modified && typeof result.body === 'string'
   const rawHeaders: Record<string, string> = {
     'Cache-Control': 'no-store',
@@ -133,6 +142,10 @@ function formatRawPrepareResponse(result: PrepareResult, snapshotId?: string): R
   }
   if (snapshotId) {
     rawHeaders['X-Memory-Snapshot-Id'] = snapshotId
+  }
+  if (pendingNotice) {
+    rawHeaders['X-Memory-Helpful-Notice-Id'] = String(pendingNotice.id)
+    rawHeaders['X-Memory-Helpful-Notice-Text'] = Buffer.from(pendingNotice.summary, 'utf8').toString('base64url')
   }
   if (!hasModifiedBody) {
     return new Response(null, { status: 204, headers: rawHeaders })
@@ -195,7 +208,7 @@ function resolveEffectiveProjectContext(params: {
   return { effectiveCwd, effectiveProject, onlySharedScopes }
 }
 
-function commitFreshInjectionAndFormat(params: {
+function commitFreshInjection(params: {
   ctx: PrepareContext
   kind: 'prompt' | 'failure'
   injectedText: string
@@ -217,8 +230,7 @@ function commitFreshInjectionAndFormat(params: {
   injectionStore: SessionInjectionStore
   clock: Clock
   signal: AbortSignal
-  snapshotId?: string
-}): Response {
+}): PrepareResult {
   const {
     ctx,
     kind,
@@ -240,8 +252,7 @@ function commitFreshInjectionAndFormat(params: {
     vectorCache,
     injectionStore,
     clock,
-    signal,
-    snapshotId
+    signal
   } = params
 
   const scoredById = new Map<string, ScoredRecord>()
@@ -360,7 +371,7 @@ function commitFreshInjectionAndFormat(params: {
     }
   }
 
-  return formatRawPrepareResponse(commitRes, snapshotId)
+  return commitRes
 }
 
 export async function handlePrepareRoute(
@@ -435,8 +446,23 @@ export async function handlePrepareRoute(
     return errorJson(400, 'Failed to read request body')
   }
 
+  let snapshotId: string | undefined
+  let canPeekNotice = false
+  const noticeUserId = mode === 'full' ? normalizeNoticeUserId(userId) : undefined
+  const respond = (result: PrepareResult): Response => {
+    let pendingNotice: PendingHelpfulNotice | null = null
+    if (noticeUserId && canPeekNotice && !req.signal.aborted) {
+      try {
+        pendingNotice = peekPendingHelpfulNotice(dbPool.getDb(namespace), noticeUserId, clock.now())
+      } catch {
+        // Notice lookup is best-effort.
+      }
+    }
+    return formatRawPrepareResponse(result, snapshotId, pendingNotice)
+  }
+
   if (req.signal.aborted) {
-    return formatRawPrepareResponse(NOOP_PREPARE_RESULT)
+    return respond(NOOP_PREPARE_RESULT)
   }
 
   const ctx = await injectionStore.prepareTurn({
@@ -466,7 +492,6 @@ export async function handlePrepareRoute(
       })
   }
 
-  let snapshotId: string | undefined
   const isHeadCompaction =
     provider === 'anthropic'
     && mode === 'full'
@@ -501,16 +526,22 @@ export async function handlePrepareRoute(
   }
 
   if (ctx.invalidJson || req.signal.aborted) {
-    return formatRawPrepareResponse(NOOP_PREPARE_RESULT, snapshotId)
+    return respond(NOOP_PREPARE_RESULT)
   }
 
+  canPeekNotice =
+    mode === 'full'
+    && ctx.mode === 'full'
+    && ctx.eligible
+    && ctx.kind !== 'compaction'
+    && ctx.wire?.skipObserve !== true
+
   const respondNoopOrReplay = (): Response =>
-    formatRawPrepareResponse(
+    respond(
       injectionStore.recordNoopOrReplay({
         db: dbPool.getDb(namespace),
         ctx
-      }),
-      snapshotId
+      })
     )
 
   if (
@@ -562,7 +593,7 @@ export async function handlePrepareRoute(
     })
 
     if (req.signal.aborted) {
-      return formatRawPrepareResponse(NOOP_PREPARE_RESULT, snapshotId)
+      return respond(NOOP_PREPARE_RESULT)
     }
 
     const failureTriggerPreview = formatFailureTriggerPreview(
@@ -572,7 +603,7 @@ export async function handlePrepareRoute(
     )
 
     if (!failRes.aborted && failRes.context && failRes.matchedIds.length > 0) {
-      return commitFreshInjectionAndFormat({
+      return respond(commitFreshInjection({
         ctx,
         kind: 'failure',
         injectedText: failRes.context,
@@ -589,9 +620,8 @@ export async function handlePrepareRoute(
         vectorCache,
         injectionStore,
         clock,
-        signal: req.signal,
-        snapshotId
-      })
+        signal: req.signal
+      }))
     }
 
     if (!failRes.aborted && failRes.settings?.autoInject !== false) {
@@ -668,11 +698,11 @@ export async function handlePrepareRoute(
     })
 
     if (req.signal.aborted) {
-      return formatRawPrepareResponse(NOOP_PREPARE_RESULT, snapshotId)
+      return respond(NOOP_PREPARE_RESULT)
     }
 
     if (ret.status === 'injected' && ret.context && ret.injectedIds.length > 0) {
-      return commitFreshInjectionAndFormat({
+      return respond(commitFreshInjection({
         ctx,
         kind: 'prompt',
         injectedText: ret.context,
@@ -693,9 +723,8 @@ export async function handlePrepareRoute(
         vectorCache,
         injectionStore,
         clock,
-        signal: req.signal,
-        snapshotId
-      })
+        signal: req.signal
+      }))
     }
 
     if (ret.status !== 'disabled' && ret.status !== 'aborted') {

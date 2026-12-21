@@ -158,6 +158,8 @@ const MAX_TRUNCATED_OUTPUT_CHARS = 20000
 const MEMORY_WRITE_HINT_PAYLOAD_MAX_CHARS = 48_000
 const MEMORY_WRITE_HINT_MAX_COUNT = 100
 const USEFULNESS_MAX_TOKENS = 800
+const MAX_HELPFUL_SUMMARY_PROMPT_CHARS = 140
+const MAX_HELPFUL_SUMMARY_CHARS = 160
 const MAX_PROMPT_TOO_LONG_RETRIES = 2
 const PROMPT_RETRY_SAFETY = 0.85
 const MIN_RETRY_TRANSCRIPT_CHARS = 2000
@@ -278,6 +280,13 @@ Durability & Volatility:
 `
 }
 
+const HELPFUL_SUMMARY_INSTRUCTION = `When helpful IDs are present, set "helpfulSummary" to one concise, specific plain-text sentence (at most ${MAX_HELPFUL_SUMMARY_PROMPT_CHARS} characters, no Markdown or newlines) describing how the memories helped in this session. Example: "Recalled the staging deploy port, avoiding a bad restart." Omit it or use an empty string when none helped.`
+const HELPFUL_SUMMARY_SCHEMA = {
+  type: 'string',
+  maxLength: MAX_HELPFUL_SUMMARY_PROMPT_CHARS,
+  description: 'One plain-text sentence describing how the helpful memories contributed to this session.'
+}
+
 export const USEFULNESS_SYSTEM_PROMPT = `You evaluate which injected memories genuinely helped achieve a correct outcome in this session.
 
 Rules:
@@ -285,6 +294,7 @@ Rules:
 - Include a memory ONLY when it materially helped achieve a beneficial result (saved debugging time, prevented a real mistake, or supplied a needed fact/command).
 - Do NOT credit a memory merely because the assistant followed or mentioned it, because it caused an unnecessary override, or when the user corrected or rejected its advice.
 - If unsure, omit it.
+- ${HELPFUL_SUMMARY_INSTRUCTION}
 - Output ONLY via the tool call "${EMIT_USEFULNESS_TOOL_NAME}" exactly once.
 `
 
@@ -308,7 +318,8 @@ const recordsTool = (includeHistoryPreview: boolean): CoreToolDefinition => ({
         type: 'array',
         items: { type: 'string' },
         description: 'UUIDs from the Prior knowledge section (excluding entries marked already rated) that materially helped achieve a correct outcome in this session. Do NOT credit mere compliance, unnecessary overrides, or user-corrected obedience. Pass [] explicitly when evaluated and none genuinely helped.'
-      }
+      },
+      helpfulSummary: HELPFUL_SUMMARY_SCHEMA
     }
   }
 })
@@ -327,7 +338,8 @@ export const EMIT_USEFULNESS_TOOL: CoreToolDefinition = {
       helpfulIds: {
         type: 'array',
         items: { type: 'string' }
-      }
+      },
+      helpfulSummary: HELPFUL_SUMMARY_SCHEMA
     }
   }
 }
@@ -369,6 +381,7 @@ export interface ExtractRecordsDeps {
 export interface ExtractRecordsResult {
   records: MemoryRecord[]
   helpfulMemoryIds?: string[]
+  helpfulSummary?: string
   usefulnessRated?: boolean
   usefulnessHadUnknownIds?: boolean
   tokenUsage: TokenUsage
@@ -488,13 +501,14 @@ export async function extractRecordsCore(
         ? context.rateableMemoryIds.filter(id => injected.some(entry => entry.id === id))
         : injected.map(entry => entry.id)
     )
-    const rawHelpful = (toolInput as Record<string, unknown>).helpfulMemoryIds
+    const rawHelpful = toolInput.helpfulMemoryIds
     const validation =
       context.rateUsefulness !== false && allowedInjectedIds.size > 0 && !extractionError
         ? validateHelpfulIdsInput(rawHelpful, allowedInjectedIds)
         : null
     const hasMergedUsefulness = Boolean(validation?.valid)
     const helpfulMemoryIds = hasMergedUsefulness ? validation!.helpfulIds : undefined
+    const helpfulSummary = sanitizeHelpfulSummary(toolInput.helpfulSummary, helpfulMemoryIds?.length ?? 0)
     const invalidProjects: Array<string | undefined> = []
     const records = coerceExtractionResult(toolInput, resolvedContext, {
       ids,
@@ -512,6 +526,7 @@ export async function extractRecordsCore(
       ...(hasMergedUsefulness
         ? {
             helpfulMemoryIds,
+            ...(helpfulSummary ? { helpfulSummary } : {}),
             usefulnessRated: true,
             ...(validation!.hadUnknownIds ? { usefulnessHadUnknownIds: true } : {})
           }
@@ -558,7 +573,7 @@ export async function rateInjectedMemoriesCore(
   transcript: CoreTranscript,
   injectedMemories: InjectedMemoryEntry[],
   deps: RateInjectedMemoriesDeps
-): Promise<{ helpfulIds: string[]; rated: boolean; hadUnknownIds?: boolean; tokenUsage: TokenUsage }> {
+): Promise<{ helpfulIds: string[]; helpfulSummary?: string; rated: boolean; hadUnknownIds?: boolean; tokenUsage: TokenUsage }> {
   if (injectedMemories.length === 0) {
     return { helpfulIds: [], rated: false, tokenUsage: emptyTokenUsage() }
   }
@@ -616,16 +631,17 @@ export async function rateInjectedMemoriesCore(
     return { helpfulIds: [], rated: false, tokenUsage }
   }
   const allowedIds = new Set(injectedMemories.map(entry => entry.id))
-  const validation = toolInput && isPlainObject(toolInput)
-    ? validateHelpfulIdsInput((toolInput as Record<string, unknown>).helpfulIds, allowedIds)
-    : { valid: false, helpfulIds: [], hadUnknownIds: false }
+  const input = isPlainObject(toolInput) ? toolInput : undefined
+  const validation = validateHelpfulIdsInput(input?.helpfulIds, allowedIds)
   if (!validation.valid) {
     console.warn('[claude-memory] Usefulness tool call missing valid helpfulIds; leaving verdicts unset.')
     return { helpfulIds: [], rated: false, tokenUsage }
   }
 
+  const helpfulSummary = sanitizeHelpfulSummary(input?.helpfulSummary, validation.helpfulIds.length)
   return {
     helpfulIds: validation.helpfulIds,
+    ...(helpfulSummary ? { helpfulSummary } : {}),
     rated: true,
     ...(validation.hadUnknownIds ? { hadUnknownIds: true } : {}),
     tokenUsage
@@ -807,7 +823,8 @@ export function buildPriorKnowledgeSection(
 
   const usefulnessSection = hasAnyRateable
     ? `\nIMPORTANT - Usefulness rating:
-In the same "${EMIT_RECORDS_TOOL_NAME}" tool call, also populate "helpfulMemoryIds" with the exact full UUID(s) from the Prior knowledge list above${rateableIdSet !== null ? ' (excluding entries marked already rated)' : ''} that materially helped achieve a correct outcome in this session (saved debugging time, prevented a mistake, or supplied a needed fact/command). Do NOT credit a memory merely because the assistant followed or mentioned it, made an unnecessary override, or was corrected/rejected by the user. Explicitly pass "helpfulMemoryIds": [] if you evaluated them and none genuinely helped (do not omit the field).`
+In the same "${EMIT_RECORDS_TOOL_NAME}" tool call, also populate "helpfulMemoryIds" with the exact full UUID(s) from the Prior knowledge list above${rateableIdSet !== null ? ' (excluding entries marked already rated)' : ''} that materially helped achieve a correct outcome in this session (saved debugging time, prevented a mistake, or supplied a needed fact/command). Do NOT credit a memory merely because the assistant followed or mentioned it, made an unnecessary override, or was corrected/rejected by the user. Explicitly pass "helpfulMemoryIds": [] if you evaluated them and none genuinely helped (do not omit the field).
+${HELPFUL_SUMMARY_INSTRUCTION}`
     : ''
 
   return `
@@ -1769,6 +1786,23 @@ export function inferIntent(transcript: CoreTranscript): string | undefined {
 
 function cleanInline(value: string): string {
   return value.replace(/\s+/g, ' ').trim()
+}
+
+function sanitizeHelpfulSummary(value: unknown, helpfulCount: number): string | undefined {
+  if (helpfulCount === 0 || typeof value !== 'string') return undefined
+
+  const summary = cleanInline(value
+    // Strip ANSI string commands (OSC etc.), then CSI and other escape sequences.
+    .replace(/(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/g, '')
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]/g, '')
+    .replace(/[\x00-\x08\x0e-\x1f\x7f]/g, ''))
+  if (summary.length <= MAX_HELPFUL_SUMMARY_CHARS) return summary || undefined
+
+  const budget = MAX_HELPFUL_SUMMARY_CHARS - 1
+  const head = summary.slice(0, budget).replace(/[\ud800-\udbff]$/, '')
+  const lastSpace = head.lastIndexOf(' ')
+  const end = summary[budget] !== ' ' && lastSpace >= budget / 2 ? lastSpace : head.length
+  return `${head.slice(0, end).trimEnd()}…`
 }
 
 function truncateIntent(value: string): string {
