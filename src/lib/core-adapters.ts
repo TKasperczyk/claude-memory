@@ -173,7 +173,8 @@ export function createLanceDbMemoryStore(
         : undefined
       return lancedb.findSimilar(record, threshold, limit, config, extraFilter, {
         crossType: findOpts?.crossType,
-        includeSharedScopes: findOpts?.includeSharedScopes
+        includeSharedScopes: findOpts?.includeSharedScopes,
+        ...(findOpts?.sameScopeAndProject ? { sameScopeAndProject: true } : {})
       })
     },
     getById: (id, getOpts) => lancedb.getRecord(id, config, getOpts),

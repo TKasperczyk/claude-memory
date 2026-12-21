@@ -1,3 +1,4 @@
+import { DISCOVERY_REWRITE_GUIDANCE, MEMORY_MERGE_GUIDANCE } from './constants.js'
 import { formatRecordSnippet } from './context.js'
 import { completeWithTool } from './llm-helpers.js'
 import { asConfidence, asOutcome, asSeverity, asTrimmedString, isPlainObject } from './parsing.js'
@@ -10,6 +11,7 @@ import {
 } from './ports.js'
 import { getRecordSearchableTextParts } from './record-fields.js'
 import { asHistoryPreview, HISTORY_PREVIEW_SCHEMA } from './record-schema.js'
+import { validateDiscoveryContentUpdate } from './record-updates.js'
 import { truncateText, withTimeout } from './shared.js'
 import type { MemoryRecord, TokenUsage } from './types.js'
 
@@ -46,16 +48,18 @@ You will receive:
 
 Judge sameness and contradiction only. Scope changes (e.g. widening a repo-specific record that turns out to hold across projects) are handled by the system after your decision, so never choose an action just to change a record's scope.
 
+${MEMORY_MERGE_GUIDANCE}
+
 Choose EXACTLY ONE action:
 1. NOOP: An existing neighbor ALREADY captures the same technical fact/command/fix/warning accurately and completely. Do not insert a duplicate. Set targetIndex to that neighbor.
-2. UPDATE: An existing neighbor covers the SAME topic/fact/command/error, and INCOMING adds useful refinements, concrete details, or clearer resolution without contradicting it. Set targetIndex to that neighbor and provide mergedUpdates (only fields valid for the neighbor's type) if needed. Every field you include in mergedUpdates REPLACES the entire stored field verbatim: output complete, self-contained values preserving every existing step, command, CLI flag, env var, and path (never emit edit instructions like "Append to the existing text: ..." and never abbreviate or clip text/steps with "..."). Omit any field you do not need to change.
-3. SUPERSEDE: INCOMING contradicts a neighbor or makes it obsolete (e.g. architecture changed, setting default changed, new command replaced old one). Set targetIndex to the obsolete neighbor so it will be deprecated and replaced by INCOMING. Never use SUPERSEDE merely because INCOMING has a different scope or project than the neighbor.
+2. UPDATE: INCOMING adds compatible refinements, concrete details, or a clearer resolution to the same fact. Set targetIndex and provide effective mergedUpdates using only fields valid for the neighbor's type. Each field REPLACES the entire stored field verbatim: preserve existing steps, commands, flags, env vars, and paths. Omit unchanged fields except for the confidence required with a rewritten discovery claim. ${DISCOVERY_REWRITE_GUIDANCE}
+3. SUPERSEDE: INCOMING demonstrably corrects a neighbor or provides evidence that its claim is obsolete (e.g. architecture changed, setting default changed, new command replaced old one). Set targetIndex to the obsolete neighbor so it will be deprecated and replaced by INCOMING. Never use SUPERSEDE merely because INCOMING has a different scope or project than the neighbor.
 4. ADD: INCOMING is genuinely distinct knowledge (different root cause, different subsystem, different command/constraint) that should coexist alongside all neighbors.
 
 Rules:
 - Prefer NOOP when INCOMING is just a paraphrase of an existing neighbor with no durable new information.
 - Neighbors may have a different record type (e.g. discovery vs warning, error, or procedure). If INCOMING restates the same root cause, constraint, or fix already covered by a neighbor of ANY type with no durable new evidence, prefer NOOP (or UPDATE the existing neighbor with any missing concrete detail) rather than ADD.
-- Prefer SUPERSEDE over ADD whenever keeping both records would confuse future sessions with conflicting facts - especially when INCOMING brings stronger verified evidence (or a later finding from the same session, marked sameSession: true) that refutes or corrects an earlier inferred hypothesis neighbor.
+- Use SUPERSEDE when verified evidence refutes an earlier hypothesis under the same conditions. Choose ADD when the evidence leaves the contradiction unresolved.
 - Respect scope boundaries: a repo-specific exception should not supersede a cross-project environment or global fact that remains valid elsewhere.
 - When INCOMING states the same fact as a neighbor from a different scope, choose NOOP (or UPDATE for genuinely new detail); the system decides whether the neighbor's scope should widen.
 - Prefer UPDATE when enriching an existing record (keep neighbor's identity and usage history).
@@ -110,7 +114,7 @@ export function buildReconcileTool(maxNeighborIndex: number, includeHistoryPrevi
         } : {}),
         mergedUpdates: {
           type: 'object',
-          description: 'Optional full-field replacements for UPDATE (only fields belonging to the target neighbor record type, e.g. what/evidence, resolution/cause, steps, prerequisites, avoid/useInstead/reason). Each provided field replaces the stored field verbatim - output complete values without edit instructions or "..." clipping, and omit unchanged fields.'
+          description: 'Required for UPDATE. Provide complete replacement values for fields of the target record type, without edit instructions or "..." clipping. Include what, supporting evidence, and confidence together when rewriting a discovery claim.'
         }
       }
     }
@@ -362,13 +366,22 @@ function sanitizeMergedUpdatesDetailed(
     }
   }
 
+  const previous = target as unknown as Record<string, unknown>
+  const updates = Object.fromEntries(Object.entries(cleaned).filter(([key, value]) => {
+    const stored = previous[key]
+    return JSON.stringify(value) !== JSON.stringify(typeof stored === 'string' ? stored.trim() : stored)
+  }))
+
+  const discoveryError = validateDiscoveryContentUpdate(target, cleaned as Partial<MemoryRecord>)
+  if (discoveryError) corruptionReasons.push(discoveryError)
+
   // If any field triggered a content-preservation guard, reject the entire replacement payload
   // rather than applying a partial rewrite from a clipped or instruction-style LLM response.
   if (corruptionReasons.length > 0) {
     return { updates: undefined, corruptionReasons }
   }
   return {
-    updates: Object.keys(cleaned).length > 0 ? (cleaned as Partial<MemoryRecord>) : undefined,
+    updates: Object.keys(updates).length > 0 ? (updates as Partial<MemoryRecord>) : undefined,
     corruptionReasons
   }
 }
@@ -494,6 +507,9 @@ export async function reconcileIncomingRecordCore(
             tokenUsage,
             model
           }
+        }
+        if (!sanitized.updates) {
+          return { action: 'ADD' as const, reason: `${reason} (UPDATE made no content changes)`, tokenUsage, model }
         }
         mergedUpdates = sanitized.updates
         // Display copy alone must never turn a skipped write into a content update.

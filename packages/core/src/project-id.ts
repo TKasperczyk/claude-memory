@@ -85,6 +85,13 @@ function cleanPath(raw: string): string {
   return stack.join('/')
 }
 
+export function isPathWithin(location: string, directory: string): boolean {
+  const cwd = cleanPath(directory)
+  if (!cwd) return false
+  const path = cleanPath(location)
+  return path === cwd || path.startsWith(cwd.endsWith('/') ? cwd : `${cwd}/`)
+}
+
 export function isCatchAllDirectory(dirPath: string): boolean {
   if (typeof dirPath !== 'string') return true
   const trimmed = dirPath.trim()

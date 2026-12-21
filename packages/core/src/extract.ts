@@ -14,6 +14,7 @@ import {
   extractRepoProjectCandidates,
   isCatchAllDirectory,
   isEphemeralWorktreePath,
+  isPathWithin,
   resolveRepoProjectFromPath
 } from './project-id.js'
 import {
@@ -25,6 +26,7 @@ import {
   type TokenUsageRecorder
 } from './ports.js'
 import { asHistoryPreview, getRecordSchemaOneOf } from './record-schema.js'
+import { buildRecordSnippet, truncateSnippet } from './shared.js'
 import { emptyTokenUsage } from './token-usage.js'
 import type { CoreTranscript, CoreTranscriptEvent } from './transcript-types.js'
 import type {
@@ -49,6 +51,8 @@ export interface ExtractionContext {
   transcriptPath?: string
   intent?: string
   injectedMemories?: InjectedMemoryEntry[]
+  /** Active records created by earlier extraction runs of this session. */
+  earlierSessionRecords?: MemoryRecord[]
   /**
    * Optional subset of `injectedMemories` IDs still awaiting usefulness rating.
    * When provided, all `injectedMemories` stay visible for duplicate/amplification prevention,
@@ -67,6 +71,8 @@ export interface ExtractionContext {
    * `project` field. When omitted, only the session's own project is accepted.
    */
   allowedProjects?: string[]
+  /** Projects observed from the current session's CWD and tool inputs. */
+  observedProjects?: string[]
 }
 
 function defaultNextId(): string {
@@ -163,6 +169,8 @@ const MAX_HELPFUL_SUMMARY_CHARS = 160
 const MAX_PROMPT_TOO_LONG_RETRIES = 2
 const PROMPT_RETRY_SAFETY = 0.85
 const MIN_RETRY_TRANSCRIPT_CHARS = 2000
+export const MAX_EARLIER_SESSION_RECORDS = 8
+const EARLIER_SESSION_SUMMARY_CHARS = 300
 
 export interface ExtractionSystemPromptOptions {
   rememberMarker?: string
@@ -218,7 +226,8 @@ Warning severity criteria:
 
 Scope and project attribution:
 - scope "project" covers anything tied to a specific repo, app, or service, including its local config/state paths (e.g. ~/.local/state/<app>), its test commands, its localhost port, and its production deployment, cluster, or DB.
-- For a project-scoped record that belongs to a different repo than the session's open project, or when the session has no open project (catch-all cwd such as ~), set "project" to the matching slug from allowed_projects in the Context section. Omit "project" when the record belongs to the session's open project.
+- When multiple projects were observed, set "project" to the matching slug from allowed_projects on every project-scoped record, including those for the open project. Also set it when the record belongs to a different repo or the session has no open project.
+- observed_projects lists repos seen in this session's CWD and tool calls. known_projects lists other repos from memory history; that list alone is not evidence that the session worked in those repos.
 - Never invent a project outside allowed_projects. If a repo-specific record's repo is not listed, drop the record rather than widening it to environment.
 - scope "environment" is ONLY for cross-project host, OS, shell, workstation, or shared-infra facts that stay valid regardless of which repo is open.
 - scope "global" is only for third-party tool or API behavior true on any machine.
@@ -677,6 +686,11 @@ function buildUserPromptFromText(
   const allowedProjectsLine = context.allowedProjects && context.allowedProjects.length > 0
     ? `\n- allowed_projects: ${context.allowedProjects.join(', ')}`
     : ''
+  const observedProjects = context.observedProjects
+  const projectEvidence = observedProjects
+    ? `\n- observed_projects: ${observedProjects.join(', ') || '(none)'}`
+      + `\n- known_projects: ${getAllowedProjects(context).filter(project => !observedProjects.includes(project)).join(', ') || '(none)'}`
+    : ''
   const priorKnowledgeSection = buildPriorKnowledgeSection(
     context.injectedMemories,
     {
@@ -684,6 +698,15 @@ function buildUserPromptFromText(
       rateableMemoryIds: context.rateableMemoryIds
     }
   )
+  const earlierRecords = getEarlierSessionRecords(context)
+  const earlierSessionSection = earlierRecords.length === 0 ? '' : `
+Earlier extractions from this same session (available for correction or supersession):
+${earlierRecords.map(record => `- [${record.id}] ${truncateSnippet(
+    [record.project, buildRecordSnippet(record)].filter(Boolean).join(' | '),
+    EARLIER_SESSION_SUMMARY_CHARS
+  )}`).join('\n')}
+Skip repeats of these records. If new transcript evidence corrects an earlier claim, emit the current finding and set "supersedes" to the earlier record's full ID. These records are outside usefulness rating.
+`
   const memoryWriteHintSection = buildMemoryWriteHintSection(context.memoryWriteHints)
   const staticDocsSection = context.staticDocsDigest?.trim()
     ? `\nTier-0 static docs (already always loaded in CLAUDE.md / AGENTS.md — DO NOT re-extract facts already covered here):\n${context.staticDocsDigest.trim()}\n`
@@ -697,11 +720,11 @@ function buildUserPromptFromText(
 
   return `Context:
 - session_id: ${context.sessionId}
-- project: ${project}${allowedProjectsLine}
+- project: ${project}${allowedProjectsLine}${projectEvidence}
 - cwd: ${cwd}
 - transcript_path: ${context.transcriptPath ?? 'unknown'}
 - intent: ${context.intent ?? 'unknown'}
-${priorKnowledgeSection}${staticDocsSection}${incrementalNote}${memoryWriteHintSection}
+${priorKnowledgeSection}${earlierSessionSection}${staticDocsSection}${incrementalNote}${memoryWriteHintSection}
 Extraction guidance:
 Apply the admission test strictly to every candidate — returning [] is the normal outcome for most windows. Emit at most 4 records.
 1) CommandRecord: non-obvious shell commands with special flags/options whose outcome solved a recurring problem (skip routine build/test/git/read commands).
@@ -1437,6 +1460,15 @@ export interface CoerceExtractionOptions {
   onInvalidProject?: (requestedProject: string | undefined) => void
 }
 
+export function getEarlierSessionRecords(
+  context: Pick<ExtractionContext, 'earlierSessionRecords' | 'injectedMemories'>
+): MemoryRecord[] {
+  const injectedIds = new Set(context.injectedMemories?.map(record => record.id))
+  return (context.earlierSessionRecords ?? [])
+    .filter(record => !record.deprecated && !injectedIds.has(record.id))
+    .slice(0, MAX_EARLIER_SESSION_RECORDS)
+}
+
 export function coerceExtractionResult(
   input: unknown,
   context: ExtractionContext,
@@ -1448,12 +1480,17 @@ export function coerceExtractionResult(
   const ids = options.ids ?? defaultIdGenerator
   const clock = options.clock ?? systemClock
   const isCatchAllProject = options.isCatchAllProject ?? isCatchAllDirectory
+  const supersedesCandidates = new Set([
+    ...(context.injectedMemories ?? []).map(entry => entry.id),
+    ...getEarlierSessionRecords(context).map(record => record.id)
+  ])
 
   for (const item of rawRecords) {
     if (!isPlainObject(item)) continue
     const record = coerceRecordFields(item, context, ids, clock)
     if (!record) continue
-    const attribution = resolveRecordAttribution(item, context, isCatchAllProject)
+    if (record.supersedes && !supersedesCandidates.has(record.supersedes)) delete record.supersedes
+    const attribution = resolveRecordAttribution(item, record, context, isCatchAllProject)
     if (attribution.kind === 'drop') {
       if (attribution.reason !== 'unresolved_worktree') options.onInvalidProject?.(attribution.requested)
       continue
@@ -1706,6 +1743,7 @@ type RecordAttribution =
  */
 function resolveRecordAttribution(
   input: Record<string, unknown>,
+  record: MemoryRecord,
   context: ExtractionContext,
   isCatchAllProject: (projectPath: string) => boolean
 ): RecordAttribution {
@@ -1720,6 +1758,15 @@ function resolveRecordAttribution(
   }
   if (explicit.status === 'valid') return { kind: 'keep', scope: 'project', project: explicit.project }
   if (explicit.status === 'invalid') return { kind: 'drop', reason: 'off_list', requested: explicit.requested }
+
+  const location = record.type === 'discovery' ? record.where : record.type === 'error' ? record.context.file : undefined
+  if (location && context.observedProjects?.length && !(sessionProject && isPathWithin(location, context.cwd))) {
+    const candidates = extractRepoProjectCandidates(location, { limit: 2 })
+    if (candidates.length === 1) {
+      const observed = context.observedProjects.find(project => project.toLowerCase() === candidates[0].toLowerCase())
+      if (observed) return { kind: 'keep', scope: 'project', project: observed }
+    }
+  }
 
   // Never promote a repo-specific candidate from an unresolved ephemeral swarm worktree
   // into namespace-wide `environment` scope; omit it unless its repo was resolved.

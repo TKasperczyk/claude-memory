@@ -13,6 +13,7 @@ import {
   coerceCompactionEpoch,
   getRecordCreatedTimestamp,
   getRecordEvidenceTimestamp,
+  mergeRecords,
   resolveProject
 } from './records.js'
 import { offsetSimilarityThreshold } from './settings-schema.js'
@@ -47,6 +48,8 @@ export interface IngestExtractedRecordsInput {
    * touched. Empty or omitted for a catch-all session that touched no repo.
    */
   observedProjects?: string[]
+  /** Creation IDs shown in the extraction prompt's earlier same-session section. */
+  earlierSessionRecordIds?: readonly string[]
   settings: IngestExtractedRecordsSettings
   initialTokenUsage?: TokenUsage
 }
@@ -133,7 +136,7 @@ export function hasIdenticalCoreStatement(existing: MemoryRecord, incoming: Memo
   }
 }
 
-/** Deterministic dedup shortcuts may only fold records that share both scope and project. */
+/** Requires matching normalized scopes and resolved projects. */
 export function isSameScopeAndProject(a: MemoryRecord, b: MemoryRecord): boolean {
   return normalizeScope(a.scope) === normalizeScope(b.scope)
     && (resolveProject(a) ?? '') === (resolveProject(b) ?? '')
@@ -354,7 +357,7 @@ export async function applySupersedesDeprecation(
   })
   if (applied) return 0
 
-  console.error(`[claude-memory] supersedes target missing: ${record.supersedes}`)
+  console.error(`[claude-memory] supersedes target unavailable: ${record.supersedes}`)
   return 1
 }
 
@@ -374,10 +377,25 @@ export async function ingestExtractedRecords(
   )
   let unembeddedFailureCause = embeddingResult.error
 
-  const markDeprecatedFn = (
-    id: string,
-    options: { supersedingRecordId?: string; reason?: string }
-  ) => markDeprecatedCore(id, deps.store, options, clock)
+  const isEligibleSupersedesTarget = (
+    survivor: MemoryRecord,
+    target: MemoryRecord,
+    allowSameSessionCrossRepo: boolean
+  ): boolean => {
+    if (survivor.deprecated || target.deprecated || target.id === survivor.id) return false
+    if (isSameScopeAndProject(survivor, target)) return true
+    if (!allowSameSessionCrossRepo || !input.earlierSessionRecordIds?.includes(target.id)
+      || normalizeScope(survivor.scope) !== 'project' || normalizeScope(target.scope) !== 'project') return false
+    const survivorProject = resolveProject(survivor)
+    const targetProject = resolveProject(target)
+    return Boolean(survivorProject && targetProject && input.observedProjects?.includes(survivorProject)
+        && input.observedProjects?.includes(targetProject))
+  }
+
+  const canSupersede = async (survivor: MemoryRecord, targetId: string, allowSameSessionCrossRepo: boolean): Promise<boolean> => {
+    const target = await deps.store.getById(targetId, { includeEmbedding: false })
+    return Boolean(target && isEligibleSupersedesTarget(survivor, target, allowSameSessionCrossRepo))
+  }
 
   const findSimilarFn = (
     record: MemoryRecord,
@@ -405,22 +423,6 @@ export async function ingestExtractedRecords(
   const widenScopeFn = async (id: string, scope: 'environment' | 'global'): Promise<boolean> =>
     (await deps.store.patchMany([id], { scope, project: '' })) > 0
 
-  const applySupersedesWithOutcome = async (
-    outcome: PostSessionRecordOutcome,
-    record: MemoryRecord,
-    storedId: string,
-    addMissing: (count: number) => void,
-    incFailed: () => void
-  ): Promise<void> => {
-    try {
-      addMissing(await applySupersedesDeprecation(record, storedId, markDeprecatedFn))
-    } catch (error) {
-      incFailed()
-      outcome.storeError = sanitizeStoreError(error)
-      console.error(`[claude-memory] Failed to store record ${record.id ?? record.type}:`, error)
-    }
-  }
-
   let inserted = 0
   let updated = 0
   let skipped = 0
@@ -430,13 +432,36 @@ export async function ingestExtractedRecords(
   const insertedIds: string[] = []
   const updatedIds: string[] = []
 
+  const applySupersedesWithOutcome = async (
+    outcome: PostSessionRecordOutcome,
+    record: MemoryRecord,
+    storedId: string,
+    allowSameSessionCrossRepo: boolean
+  ): Promise<void> => {
+    try {
+      supersedesMissing += await applySupersedesDeprecation(record, storedId, (id, options) =>
+        markDeprecatedCore(id, deps.store, {
+          ...options,
+          shouldDeprecate: (target, survivor) => Boolean(
+            survivor && isEligibleSupersedesTarget(survivor, target, allowSameSessionCrossRepo)
+          )
+        }, clock)
+      )
+    } catch (error) {
+      failed += 1
+      outcome.storeError = sanitizeStoreError(error)
+      console.error(`[claude-memory] Failed to store record ${record.id ?? record.type}:`, error)
+    }
+  }
+
   const storeStart = clock.now()
   let totalTokenUsage = input.initialTokenUsage ?? emptyTokenUsage()
   const useWriteReconciliation = settings.enableWriteReconciliation !== false
   const reconcileThreshold = settings.writeReconciliationThreshold ?? 0.70
   const crossScopeReconcileThreshold = offsetSimilarityThreshold(reconcileThreshold, 0.10)
 
-  for (const record of records) {
+  for (const incoming of records) {
+    let record = incoming
     if (skipUnembeddedRecords && (!record.embedding || record.embedding.length === 0)) {
       failed += 1
       recordOutcomes.push(buildRecordOutcome(record, 'failed', {
@@ -452,6 +477,13 @@ export async function ingestExtractedRecords(
         continue
       }
 
+      if (record.supersedes && !(await canSupersede(record, record.supersedes, true))) {
+        record = { ...record }
+        delete record.supersedes
+      }
+
+      const explicitSupersedes = record.supersedes
+      let supersedeSimilarity: number | undefined
       const searchThreshold = useWriteReconciliation
         ? Math.min(reconcileThreshold, settings.extractionDedupThreshold)
         : settings.extractionDedupThreshold
@@ -490,7 +522,7 @@ export async function ingestExtractedRecords(
             dedupSimilarity: sameTypeMatch.similarity
           })
           recordOutcomes.push(outcome)
-          await applySupersedesWithOutcome(outcome, record, sameTypeMatch.record.id, c => { supersedesMissing += c }, () => { failed += 1 })
+          await applySupersedesWithOutcome(outcome, record, sameTypeMatch.record.id, true)
           continue
         }
 
@@ -502,110 +534,28 @@ export async function ingestExtractedRecords(
           && Object.keys(deterministicUpdates).length > 0
         )
 
-        if (!isPureEnrichment && useWriteReconciliation) {
-          const decision = await reconcileFn(record, matches)
+        const decision = !isPureEnrichment && useWriteReconciliation ? await reconcileFn(record, matches) : null
+        if (decision?.tokenUsage) totalTokenUsage = addTokenUsage(totalTokenUsage, decision.tokenUsage)
 
-          if (decision) {
-            if (decision.tokenUsage) {
-              totalTokenUsage = addTokenUsage(totalTokenUsage, decision.tokenUsage)
-            }
-
-            // NOOP carries no content edits, so it either skips or only widens the target's scope.
-            if ((decision.action === 'UPDATE' || decision.action === 'NOOP') && decision.targetRecord) {
-              const target = decision.targetRecord
-              const widenTo = shouldWidenTargetToSharedScope(record, target, input.observedProjects)
-              // Deterministic field copies (project, context.cwd/intent, ...) only make sense within
-              // one scope; a cross-scope UPDATE applies just the LLM's merged text.
-              const baseUpdates = decision.action === 'UPDATE'
-                && target.type === record.type
-                && isSameScopeAndProject(target, record)
-                ? buildUpdates(target, record, clock.now())
-                : {}
-              const substantiveUpdates = {
-                ...baseUpdates,
-                ...(decision.mergedUpdates ?? {})
-              } as Partial<MemoryRecord>
-              const hasContentUpdates = Object.keys(substantiveUpdates).length > 0
-              if (!hasContentUpdates && !widenTo) {
-                skipped += 1
-                const outcome = buildRecordOutcome(record, 'skipped', {
-                  storedRecordId: target.id,
-                  dedupSimilarity: decision.targetSimilarity
-                })
-                recordOutcomes.push(outcome)
-                await applySupersedesWithOutcome(outcome, record, target.id, c => { supersedesMissing += c }, () => { failed += 1 })
-                continue
-              }
-              if (hasContentUpdates) {
-                const nowMs = clock.now()
-                const hasMergedContent = Boolean(decision.mergedUpdates && Object.keys(decision.mergedUpdates).length > 0)
-                const stored = await updateFn(
-                  target.id,
-                  withIngestProvenance(target, substantiveUpdates, nowMs, {
-                    advancesEvidence: supportsRetainedRecord(target, record, hasMergedContent),
-                    touchLastUsed: true
-                  })
-                )
-                if (!stored) {
-                  failed += 1
-                  recordOutcomes.push({ id: record.id, outcome: 'failed', storeError: 'record disappeared during update' })
-                  continue
-                }
-              }
-              if (widenTo && !(await widenScopeFn(target.id, widenTo))) {
-                failed += 1
-                recordOutcomes.push({ id: record.id, outcome: 'failed', storeError: 'record disappeared during scope widening' })
-                continue
-              }
-              updated += 1
-              updatedIds.push(target.id)
-              const outcome = buildRecordOutcome(record, 'updated', {
-                storedRecordId: target.id,
-                dedupSimilarity: decision.targetSimilarity
-              })
-              recordOutcomes.push(outcome)
-              await applySupersedesWithOutcome(outcome, record, target.id, c => { supersedesMissing += c }, () => { failed += 1 })
-              continue
-            }
-
-            if (decision.action === 'SUPERSEDE' && decision.targetRecord) {
-              const prepared = applyUsageCounters({
-                ...record,
-                supersedes: record.supersedes ?? decision.targetRecord.id
-              }, clock.now())
-              await insertFn(prepared)
-              inserted += 1
-              insertedIds.push(prepared.id)
-              const outcome = buildRecordOutcome(prepared, 'inserted', {
-                storedRecordId: prepared.id,
-                dedupSimilarity: decision.targetSimilarity
-              })
-              recordOutcomes.push(outcome)
-              await applySupersedesWithOutcome(outcome, prepared, prepared.id, c => { supersedesMissing += c }, () => { failed += 1 })
-              if (record.supersedes && record.supersedes !== decision.targetRecord.id) {
-                try {
-                  const deprecatedNeighbor = await markDeprecatedFn(decision.targetRecord.id, {
-                    supersedingRecordId: prepared.id,
-                    reason: `write-reconcile:superseded-by:${prepared.id}`
-                  })
-                  if (!deprecatedNeighbor) {
-                    supersedesMissing += 1
-                  }
-                } catch (deprecateError) {
-                  console.error(`[claude-memory] Failed to deprecate reconciled neighbor ${decision.targetRecord.id}:`, deprecateError)
-                }
-              }
-              continue
-            }
-          } else if (sameTypeMatch && sameTypeMatch.similarity >= settings.extractionDedupThreshold) {
-            const existing = sameTypeMatch.record
-            const updates = buildUpdates(existing, record, clock.now())
-            if (Object.keys(updates).length > 0) {
-              const nowMs = clock.now()
+        if ((decision?.action === 'UPDATE' || decision?.action === 'NOOP') && decision.targetRecord) {
+          const target = decision.targetRecord
+          const widenTo = shouldWidenTargetToSharedScope(record, target, input.observedProjects)
+          const survivor = widenTo ? mergeRecords(target, { scope: widenTo, project: '' }) : target
+          // Keep the correction as its own record when the merge would leave an incompatible survivor.
+          if (!explicitSupersedes || await canSupersede(survivor, explicitSupersedes, true)) {
+            const baseUpdates = decision.action === 'UPDATE'
+              && target.type === record.type
+              && isSameScopeAndProject(target, record)
+              ? buildUpdates(target, record, clock.now())
+              : {}
+            const substantiveUpdates = { ...baseUpdates, ...decision.mergedUpdates } as Partial<MemoryRecord>
+            const hasContentUpdates = Object.keys(substantiveUpdates).length > 0
+            if (hasContentUpdates) {
               const stored = await updateFn(
-                existing.id,
-                withIngestProvenance(existing, updates, nowMs, {
-                  advancesEvidence: supportsRetainedRecord(existing, record)
+                target.id,
+                withIngestProvenance(target, substantiveUpdates, clock.now(), {
+                  advancesEvidence: supportsRetainedRecord(target, record, Boolean(decision.mergedUpdates)),
+                  touchLastUsed: true
                 })
               )
               if (!stored) {
@@ -613,68 +563,69 @@ export async function ingestExtractedRecords(
                 recordOutcomes.push({ id: record.id, outcome: 'failed', storeError: 'record disappeared during update' })
                 continue
               }
-              updated += 1
-              updatedIds.push(existing.id)
-              const outcome = buildRecordOutcome(record, 'updated', {
-                storedRecordId: existing.id,
-                dedupSimilarity: sameTypeMatch.similarity
-              })
-              recordOutcomes.push(outcome)
-              await applySupersedesWithOutcome(outcome, record, existing.id, c => { supersedesMissing += c }, () => { failed += 1 })
+            }
+            if (widenTo && !(await widenScopeFn(target.id, widenTo))) {
+              failed += 1
+              recordOutcomes.push({ id: record.id, outcome: 'failed', storeError: 'record disappeared during scope widening' })
               continue
             }
-            skipped += 1
-            const outcome = buildRecordOutcome(record, 'skipped', {
-              storedRecordId: existing.id,
-              dedupSimilarity: sameTypeMatch.similarity
+            const didUpdate = hasContentUpdates || Boolean(widenTo)
+            if (didUpdate) {
+              updated += 1
+              updatedIds.push(target.id)
+            } else {
+              skipped += 1
+            }
+            const outcome = buildRecordOutcome(record, didUpdate ? 'updated' : 'skipped', {
+              storedRecordId: target.id,
+              dedupSimilarity: decision.targetSimilarity
             })
             recordOutcomes.push(outcome)
-            await applySupersedesWithOutcome(outcome, record, existing.id, c => { supersedesMissing += c }, () => { failed += 1 })
+            await applySupersedesWithOutcome(outcome, record, target.id, true)
             continue
           }
-        } else if (sameTypeMatch && (isPureEnrichment || !useWriteReconciliation)) {
+        }
+
+        if (decision?.action === 'SUPERSEDE' && decision.targetRecord
+          && !explicitSupersedes && await canSupersede(record, decision.targetRecord.id, false)) {
+          record = { ...record, supersedes: decision.targetRecord.id }
+          supersedeSimilarity = decision.targetSimilarity
+        }
+
+        if (sameTypeMatch && deterministicUpdates && (!explicitSupersedes || coreIdentical)
+          && (isPureEnrichment || !useWriteReconciliation
+            || (!decision && sameTypeMatch.similarity >= settings.extractionDedupThreshold))) {
           const existing = sameTypeMatch.record
-          const updates = buildUpdates(existing, record, clock.now())
-          if (Object.keys(updates).length > 0) {
-            const nowMs = clock.now()
+          const didUpdate = Object.keys(deterministicUpdates).length > 0
+          if (didUpdate) {
             const stored = await updateFn(
               existing.id,
-              withIngestProvenance(existing, updates, nowMs, {
+              withIngestProvenance(existing, deterministicUpdates, clock.now(), {
                 advancesEvidence: supportsRetainedRecord(existing, record)
               })
             )
             if (!stored) {
               failed += 1
-              recordOutcomes.push({
-                id: record.id,
-                outcome: 'failed',
-                storeError: 'record disappeared during update'
-              })
-              console.error(`[claude-memory] Failed to store record ${record.id ?? record.type}: record disappeared during update`)
+              recordOutcomes.push({ id: record.id, outcome: 'failed', storeError: 'record disappeared during update' })
               continue
             }
             updated += 1
             updatedIds.push(existing.id)
-            const outcome = buildRecordOutcome(record, 'updated', {
-              storedRecordId: existing.id,
-              dedupSimilarity: sameTypeMatch.similarity
-            })
-            recordOutcomes.push(outcome)
-            await applySupersedesWithOutcome(outcome, record, existing.id, c => { supersedesMissing += c }, () => { failed += 1 })
           } else {
             skipped += 1
-            const outcome = buildRecordOutcome(record, 'skipped', {
-              storedRecordId: existing.id,
-              dedupSimilarity: sameTypeMatch.similarity
-            })
-            recordOutcomes.push(outcome)
-            await applySupersedesWithOutcome(outcome, record, existing.id, c => { supersedesMissing += c }, () => { failed += 1 })
           }
+          const outcome = buildRecordOutcome(record, didUpdate ? 'updated' : 'skipped', {
+            storedRecordId: existing.id,
+            dedupSimilarity: sameTypeMatch.similarity
+          })
+          recordOutcomes.push(outcome)
+          await applySupersedesWithOutcome(outcome, record, existing.id, true)
           continue
         }
 
         if (
           !useWriteReconciliation
+          && !record.supersedes
           && topScopedMatch
           && topScopedMatch.similarity >= settings.extractionDedupThreshold
         ) {
@@ -691,9 +642,12 @@ export async function ingestExtractedRecords(
       await insertFn(prepared)
       inserted += 1
       insertedIds.push(prepared.id)
-      const outcome = buildRecordOutcome(prepared, 'inserted', { storedRecordId: prepared.id })
+      const outcome = buildRecordOutcome(prepared, 'inserted', {
+        storedRecordId: prepared.id,
+        dedupSimilarity: supersedeSimilarity
+      })
       recordOutcomes.push(outcome)
-      await applySupersedesWithOutcome(outcome, prepared, prepared.id, c => { supersedesMissing += c }, () => { failed += 1 })
+      await applySupersedesWithOutcome(outcome, prepared, prepared.id, Boolean(explicitSupersedes))
     } catch (error) {
       const storeError = sanitizeStoreError(error)
       failed += 1

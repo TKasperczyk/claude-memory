@@ -180,6 +180,8 @@ export interface MemoryStore {
        */
       includeSharedScopes?: boolean
       crossScopeThreshold?: number
+      /** Apply exact scope and project matching before limiting conflict candidates. */
+      sameScopeAndProject?: boolean
     }
   ): Promise<Array<{ record: MemoryRecord; similarity: number }>>
 

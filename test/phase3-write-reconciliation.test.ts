@@ -87,7 +87,7 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
   beforeEach(() => {
     vi.clearAllMocks()
     mockedInsert.mockResolvedValue(undefined)
-    mockedGetRecord.mockImplementation(async (id: string) => createMockDiscoveryRecord({ id }))
+    mockedGetRecord.mockImplementation(async (id: string) => createMockDiscoveryRecord({ id, project: '/srv/demo' }))
     mockedUpdate.mockResolvedValue(true)
     mockedPatch.mockResolvedValue(1)
     mockedMessagesCreate.mockReset()
@@ -189,7 +189,11 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
       .mockResolvedValueOnce(makeReconcileToolResponse({
         action: 'UPDATE',
         targetIndex: 0,
-        mergedUpdates: { what: 'LanceDB compaction merges fragments, prunes versions >24h, and rebuilds FTS index' },
+        mergedUpdates: {
+          what: 'LanceDB compaction merges fragments, prunes versions >24h, and rebuilds FTS index',
+          evidence: `${neighborUpdate.evidence}; ${incomingUpdate.evidence}`,
+          confidence: incomingUpdate.confidence
+        },
         reason: 'adds FTS rebuild detail'
       }))
       .mockResolvedValueOnce(makeReconcileToolResponse({
@@ -324,7 +328,7 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
     expect(buildUpdates(envTarget, projIncoming).project).toBeUndefined()
   })
 
-  it('deprecates both explicit record.supersedes and a different reconciled SUPERSEDE target', async () => {
+  it('deprecates only the explicit record.supersedes when reconciliation picks a different target', async () => {
     const incoming = createMockDiscoveryRecord({
       id: 'inc-dual',
       what: 'API runs on port 5000',
@@ -364,10 +368,10 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
     }, DEFAULT_CONFIG)
 
     expect(mockedPatch).toHaveBeenCalledWith(['old-explicit-id'], expect.objectContaining({ deprecated: true }), DEFAULT_CONFIG)
-    expect(mockedPatch).toHaveBeenCalledWith(['old-neighbor-id'], expect.objectContaining({ deprecated: true }), DEFAULT_CONFIG)
+    expect(mockedPatch).toHaveBeenCalledTimes(1)
   })
 
-  it('treats an UPDATE verdict with no substantive field changes as skipped instead of polluting updatedIds', async () => {
+  it('inserts a distinct record when an UPDATE verdict has no substantive field changes', async () => {
     const incoming = createMockDiscoveryRecord({
       id: 'inc-empty-update',
       what: 'Existing fact paraphrased',
@@ -411,6 +415,7 @@ describe('Phase 3: Write-time reconciliation (ADD / NOOP / UPDATE / SUPERSEDE)',
     expect(mockedUpdate).not.toHaveBeenCalled()
     expect(res.updated).toBe(0)
     expect(res.updatedIds).toEqual([])
-    expect(res.skipped).toBe(1)
+    expect(res.insertedIds).toEqual([incoming.id])
+    expect(res.skipped).toBe(0)
   })
 })

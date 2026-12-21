@@ -20,6 +20,7 @@ import {
   needsEmbeddingRefresh,
   normalizeMemoryFilter,
   normalizeRecord,
+  normalizeScope,
   parseRecordFromRow,
   resolveHybridSearchConfig,
   resolveProject,
@@ -69,6 +70,7 @@ import {
   type VectorIndexCache,
   type VectorRecordMetadata
 } from './vector-index.js'
+import type { WireProvider } from './wire-types.js'
 
 export type { MemoryRecordResolution }
 
@@ -1528,6 +1530,21 @@ export class SqliteMemoryStore implements MemoryStore {
       .filter((record): record is MemoryRecord => Boolean(record))
   }
 
+  listEarlierSessionRecords(sessionId: string, provider: WireProvider, limit: number): Promise<MemoryRecord[]> {
+    // Dedup can attach source_session_id to a pre-existing record. Only creation IDs
+    // from this provider's runs prove that the record originated in this session.
+    const rows = this.getDb().query<{ id: string }, [string, WireProvider, number]>(
+      `SELECT m.id
+       FROM extraction_runs AS r
+       JOIN json_each(r.payload_json, '$.extractedRecordIds') AS created
+       JOIN memories AS m ON m.id = created.value AND m.source_session_id = r.session_id
+       WHERE r.session_id = ? AND r.provider = ? AND m.deprecated = 0
+       ORDER BY r.timestamp DESC, r.rowid DESC, created.key DESC
+       LIMIT ?`
+    ).all(sessionId, provider, limit)
+    return this.getByIds(rows.map(row => row.id))
+  }
+
   async resolveRecordByIdOrPrefix(identifier: string): Promise<MemoryRecordResolution> {
     const normalized = identifier.trim()
     if (!normalized) {
@@ -1756,6 +1773,7 @@ export class SqliteMemoryStore implements MemoryStore {
       vectorWeight?: number
       usageRatioWeight?: number
       project?: string
+      exactProject?: string
       ancestorProjects?: string[]
       linkedWorkspaces?: string[]
       includeGlobal?: boolean
@@ -1784,6 +1802,7 @@ export class SqliteMemoryStore implements MemoryStore {
       vectorWeight: options.vectorWeight,
       usageRatioWeight: options.usageRatioWeight,
       project: options.project,
+      exactProject: options.exactProject,
       ancestorProjects: options.ancestorProjects,
       linkedWorkspaces: options.linkedWorkspaces,
       includeGlobal: options.includeGlobal,
@@ -1811,7 +1830,8 @@ export class SqliteMemoryStore implements MemoryStore {
 
   private async searchSimilarRecords(
     query: VectorSimilarQuery,
-    scopes?: RecordScope[]
+    scopes?: RecordScope[],
+    exactProject?: string
   ): Promise<Array<{ record: MemoryRecord; similarity: number }>> {
     const limit = clampSafeNonNegativeInt(query.limit, 0)
     if (limit === 0) return []
@@ -1827,6 +1847,7 @@ export class SqliteMemoryStore implements MemoryStore {
       limit,
       similarityThreshold: query.similarityThreshold,
       project: query.project,
+      exactProject,
       includeGlobal,
       includeEnvironment,
       onlySharedScopes,
@@ -1855,12 +1876,7 @@ export class SqliteMemoryStore implements MemoryStore {
     record: MemoryRecord,
     threshold: number,
     limit: number,
-    options?: {
-      excludeId?: string
-      crossType?: boolean
-      includeSharedScopes?: boolean
-      crossScopeThreshold?: number
-    }
+    options?: Parameters<MemoryStore['findSimilarToRecord']>[3]
   ): Promise<Array<{ record: MemoryRecord; similarity: number }>> {
     let embedding: EmbeddingVector | undefined = record.embedding
     if (!embedding || embedding.length === 0) {
@@ -1872,7 +1888,7 @@ export class SqliteMemoryStore implements MemoryStore {
     }
 
     const project = resolveProject(record)
-    const includeSharedScopes = options?.includeSharedScopes === true
+    const includeSharedScopes = options?.includeSharedScopes === true && !options.sameScopeAndProject
     const query: VectorSimilarQuery = {
       embedding,
       limit,
@@ -1884,6 +1900,9 @@ export class SqliteMemoryStore implements MemoryStore {
       includeSharedScopes,
       crossType: options?.crossType,
       excludeDeprecated: true
+    }
+    if (options?.sameScopeAndProject) {
+      return this.searchSimilarRecords(query, [normalizeScope(record.scope)], project ?? '')
     }
     const sameScope = await this.searchSimilarRecords(query)
     // Only a project-less (environment/global) record looks across project scopes, and at a

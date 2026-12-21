@@ -277,13 +277,18 @@ describe('consolidation runner no-merge verdict cache and atomic patches', () =>
     mockState.matchesBySeed = new Map([
       [keeper.id, [{ record: dup, similarity: 0.92 }]]
     ])
+    const synthesizedFields = {
+      what: 'Synthesized merged fact',
+      evidence: 'Combined observations from the keeper and duplicate',
+      confidence: 'verified'
+    }
     mockState.llmCreate.mockReset()
     mockVerificationResponse({
       mergeGroups: [{
         keptId: 'keeper',
         mergedIds: ['dup'],
         reason: 'Exact duplicates',
-        synthesizedFields: { what: 'Synthesized merged fact' }
+        synthesizedFields
       }],
       reason: 'Exact duplicates'
     })
@@ -293,7 +298,7 @@ describe('consolidation runner no-merge verdict cache and atomic patches', () =>
     expect(result.summary).toMatchObject({ merged: 1, deprecated: 1, errors: 0 })
     expect(updateRecord).toHaveBeenCalledWith(
       'keeper',
-      expect.objectContaining({ what: 'Synthesized merged fact' }),
+      expect.objectContaining(synthesizedFields),
       TEST_CONFIG,
       expect.anything()
     )

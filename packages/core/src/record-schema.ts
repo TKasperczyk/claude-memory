@@ -33,7 +33,7 @@ const COMMON_OPTIONAL_PROPERTIES = {
   },
   project: {
     type: 'string',
-    description: 'Only with scope=project: the slug from allowed_projects that this record belongs to, when that differs from the session\'s open project or the session has no open project. Omit when the record belongs to the open project. Never use a value outside allowed_projects.'
+    description: 'Only with scope=project: the slug from allowed_projects that this record belongs to. Set for every project-scoped record when multiple projects were observed, or when the record belongs to a different project or the session has no open project.'
   },
   volatility: {
     type: 'string',
@@ -48,7 +48,7 @@ const COMMON_OPTIONAL_PROPERTIES = {
   },
   supersedes: {
     type: 'string',
-    description: 'Full UUID of a prior knowledge memory that this record supersedes/invalidates. Only set when this extraction corrects outdated information from an injected memory.'
+    description: 'Full ID shown under Prior knowledge or Earlier extractions from this same session. Only set when this record corrects the earlier claim.'
   },
   entities: {
     type: 'array',

@@ -1,3 +1,4 @@
+import { DISCOVERY_REWRITE_GUIDANCE, MEMORY_MERGE_GUIDANCE } from '../constants.js'
 import type { CoreToolDefinition } from '../ports.js'
 import type { MemoryRecord } from '../types.js'
 
@@ -72,11 +73,11 @@ export const CONSOLIDATION_VERIFICATION_PROMPT = `Verify if a cluster of similar
 
 First, determine if these records are TRUE DUPLICATES vs RELATED BUT DISTINCT.
 
+${MEMORY_MERGE_GUIDANCE} Leave corrections out of merge groups so conflict resolution can adjudicate them.
+
 MERGE if:
 - Records describe the same fact, error, or procedure with minor wording differences
 - Records are redundant — one subsumes the other completely
-- Records describe the same system/API/environment with different levels of detail
-- Multiple records store the same credential, token, URL, or identifier — even if each adds minor surrounding context (e.g., one has curl examples, another has a file path). Keep the most comprehensive record.
 - Multiple records describe the same procedure or workflow with different levels of completeness
 
 DO NOT MERGE if:
@@ -86,7 +87,7 @@ DO NOT MERGE if:
 - Records cover genuinely different topics that happen to mention the same system
 - Records describe different procedures that use the same tool (e.g., "how to query X" vs "how to configure X")
 
-NOTE: "Complementary details" (e.g., one record has a token + curl example, another has the same token + project IDs) is NOT a reason to keep both. That is redundancy with minor variation. Merge and keep the most complete record.
+Compatible details about the same fact can be combined in the keeper.
 
 You can merge a SUBSET of the cluster — you don't have to merge all or nothing.
 Return one or more merge groups, where each group has a keptId (best representative) and mergedIds (redundant records to deprecate into it). Records not in any group are left as-is.
@@ -102,7 +103,8 @@ When selecting the best representative for each group:
 - Prefer records that provide concrete steps or actionable fixes
 
 CONTENT SYNTHESIS: When merged records contain unique details not in the keeper, provide synthesizedFields to combine them into the keeper. This preserves all useful information in one record.
-- Only include content fields valid for the keeper's type (discoveries: what, where, evidence; procedures: name, steps [array of strings], prerequisites [array of strings], verification; warnings: avoid, useInstead, reason; errors: errorText, cause, resolution; commands: command, resolution). Never put rationale or notes into procedure context (context only holds project metadata); fold rationale and caveats into steps or verification.
+- Only include content fields valid for the keeper's type (discoveries: what, where, evidence, confidence; procedures: name, steps [array of strings], prerequisites [array of strings], verification; warnings: avoid, useInstead, reason; errors: errorText, cause, resolution; commands: command, resolution). Never put rationale or notes into procedure context (context only holds project metadata); fold rationale and caveats into steps or verification.
+- ${DISCOVERY_REWRITE_GUIDANCE}
 - Preserve every concrete command, CLI flag, env var (e.g. FOO=1), file path, and non-obvious rationale from merged records — do not drop or paraphrase them away.
 - Only use information explicitly present in the cluster records — do not invent details
 - Keep the keeper's tone and structure, just incorporate missing details from the merged records

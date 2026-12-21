@@ -251,7 +251,8 @@ describe('runConsolidationCore check stamping after synthesis', () => {
     return { store: store as unknown as MemoryStore, checkStamps, updates, ops }
   }
 
-  const verifyLlm: LlmTransport = {
+  const synthesizedDiscovery = { what: 'Synthesized fact', evidence: 'Both independent observations', confidence: 'verified' }
+  const verificationWithSynthesis = (synthesizedFields: Record<string, string>): LlmTransport => ({
     complete: async () => ({
       toolUse: {
         name: CONSOLIDATION_VERIFICATION_TOOL_NAME,
@@ -260,14 +261,15 @@ describe('runConsolidationCore check stamping after synthesis', () => {
             keptId: 'keeper',
             mergedIds: ['dup'],
             reason: 'duplicates',
-            synthesizedFields: { what: 'Synthesized fact' }
+            synthesizedFields
           }],
           reason: 'duplicates'
         }
       },
       usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
     })
-  }
+  })
+  const verifyLlm = verificationWithSynthesis(synthesizedDiscovery)
   const runnerSettings = settings({ enableConsolidationLlmVerification: true })
   const keeper: DiscoveryRecord = rec('keeper') as DiscoveryRecord
   const records = [keeper, rec('dup'), rec('lonely')]
@@ -278,12 +280,28 @@ describe('runConsolidationCore check stamping after synthesis', () => {
       store, embedder, llm: verifyLlm, model: 'm', maxTokens: 1000, clock
     })
     expect(result.summary).toMatchObject({ merged: 1, deprecated: 1, errors: 0 })
-    expect(updates).toContainEqual({ id: 'keeper', updates: { what: 'Synthesized fact' } })
+    expect(updates).toContainEqual({ id: 'keeper', updates: synthesizedDiscovery })
     const synthIdx = ops.indexOf('synth:keeper')
     const depIdx = ops.indexOf('dep:dup')
     expect(synthIdx).toBeGreaterThanOrEqual(0)
     expect(depIdx).toBeGreaterThan(synthIdx)
     expect(checkStamps).toEqual([['dup'], ['lonely']])
+  })
+
+  it.each([
+    { what: synthesizedDiscovery.what },
+    { what: synthesizedDiscovery.what, evidence: synthesizedDiscovery.evidence },
+    { confidence: synthesizedDiscovery.confidence, evidence: keeper.evidence! }
+  ])('keeps both sources when discovery synthesis would leave stale or incomplete evidence (%j)', async fields => {
+    for (const dryRun of [false, true]) {
+      const { store, checkStamps, ops } = createRunnerStore([{ ...keeper, confidence: 'inferred' }, ...records.slice(1)])
+      const result = await runConsolidationCore(dryRun, runnerSettings, {
+        store, embedder, llm: verificationWithSynthesis(fields as Record<string, string>), model: 'm', maxTokens: 1000, clock
+      })
+      expect(result.summary).toMatchObject({ merged: 0, deprecated: 0, errors: 1 })
+      expect(ops).toEqual([])
+      expect(checkStamps.flat()).not.toContain('dup')
+    }
   })
 
   it('stamps both keeper and duplicate normally when no synthesis is requested (pure duplicate)', async () => {

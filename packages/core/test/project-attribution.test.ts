@@ -5,11 +5,12 @@ import {
   extractRecordsCore,
   extractRepoProjectCandidates,
   resolveRepoProjectFromPath,
+  type DiscoveryRecord,
   type ExtractionContext,
   type LlmCompletionRequest,
   type LlmTransport
 } from '../src/index.js'
-import { EMIT_RECORDS_TOOL, buildUserPrompt } from '../src/extract.js'
+import { EMIT_RECORDS_TOOL, MAX_EARLIER_SESSION_RECORDS, buildUserPrompt } from '../src/extract.js'
 
 const SESSION_PROJECT = 'repo:claude-memory'
 const OTHER_PROJECT = 'repo:kira-runtime'
@@ -146,6 +147,36 @@ describe('explicit project attribution against the closed allowlist', () => {
     expect(command?.type === 'command' && command.context.project).toBe(OTHER_PROJECT)
   })
 
+  it('attributes omitted projects from unambiguous workspace paths in strong location fields', () => {
+    const where = '/mnt/Programming/kira-runtime/.claude/worktrees/hotfix/state'
+    const context = repoContext({ observedProjects: [SESSION_PROJECT, OTHER_PROJECT] })
+    const [located, error, explicit, ambiguous, knownOnly, bareMention, global, environment] =
+      coerceExtractionResult({ records: [
+        discovery({ scope: 'project', where }),
+        {
+          type: 'error',
+          errorType: 'runtime',
+          errorText: 'State directory locked',
+          resolution: 'Remove the stale lock',
+          sourceExcerpt: 'State directory locked',
+          context: { file: where },
+          scope: 'project'
+        },
+        discovery({ scope: 'project', where, project: SESSION_PROJECT }),
+        discovery({ scope: 'project', where: `${where} and /mnt/Programming/mic_atlas/state` }),
+        discovery({ scope: 'project', where: '/mnt/Programming/mic_atlas/state' }),
+        discovery({ scope: 'project', where: OTHER_PROJECT }),
+        discovery({ scope: 'global', where }),
+        discovery({ scope: 'environment', where })
+      ] }, context)
+    expect([located.project, error.project]).toEqual([OTHER_PROJECT, OTHER_PROJECT])
+    expect(error.type === 'error' && error.context.project).toBe(OTHER_PROJECT)
+    expect([explicit, ambiguous, knownOnly, bareMention].map(record => record.project))
+      .toEqual(Array(4).fill(SESSION_PROJECT))
+    expect([global, environment].map(record => [record.scope, record.project]))
+      .toEqual([['global', ''], ['environment', '']])
+  })
+
   it('narrows a shared-scope record only to an allowlisted non-session repo', () => {
     const invalid: Array<string | undefined> = []
     const records = coerceExtractionResult({
@@ -159,6 +190,27 @@ describe('explicit project attribution against the closed allowlist', () => {
       ['project', OTHER_PROJECT]
     ])
     expect(invalid).toEqual([])
+  })
+
+  it('keeps normalized CWD locations on the open nested worktree project', () => {
+    const cwd = '/mnt/Programming/varde-worktrees/codex-exec-steer'
+    const project = 'repo:varde'
+    const container = 'repo:varde-worktrees'
+    const within = `${cwd}/src/../tool.ts`
+    const records = coerceExtractionResult({ records: [
+      discovery({ scope: 'project', where: `${cwd}/.` }),
+      {
+        type: 'error',
+        errorType: 'runtime',
+        errorText: 'Cannot resolve local tool',
+        resolution: 'Load the worktree configuration',
+        sourceExcerpt: 'Cannot resolve local tool',
+        context: { file: within },
+        scope: 'project'
+      },
+      discovery({ scope: 'project', where: `${cwd}-other/tool.ts` })
+    ] }, repoContext({ cwd: `${cwd}/`, project, allowedProjects: [project, container], observedProjects: [project, container] }))
+    expect(records.map(record => record.project)).toEqual([project, project, container])
   })
 
   it('keeps shared scope when project echoes the session repo, a sentinel, or an off-list label', () => {
@@ -245,6 +297,20 @@ describe('explicit project attribution against the closed allowlist', () => {
     const [record] = coerceExtractionResult({ records: [discovery({ scope: 'project', project: 'kira-runtime' })] }, swarmContext)
     expect(record?.project).toBe(OTHER_PROJECT)
   })
+
+  it('infers observed repo from discovery where when cwd is a catch-all workspace root', () => {
+    const workspaceRootCtx = catchAllContext({
+      cwd: '/mnt/Programming',
+      observedProjects: [OTHER_PROJECT],
+      allowedProjects: [OTHER_PROJECT]
+    })
+    const [record] = coerceExtractionResult(
+      { records: [discovery({ scope: 'project', where: '/mnt/Programming/kira-runtime/src/worker.ts' })] },
+      workspaceRootCtx
+    )
+    expect(record?.scope).toBe('project')
+    expect(record?.project).toBe(OTHER_PROJECT)
+  })
 })
 
 describe('extraction prompts and cache-stable tool schema', () => {
@@ -257,6 +323,47 @@ describe('extraction prompts and cache-stable tool schema', () => {
     parseErrors: 0
   }
 
+  it('only accepts supersedes IDs actually listed in the extraction prompt', async () => {
+    const injectedId = 'c0d0ffa2-0fc0-4b76-9f75-921e156afabe'
+    const unseenId = '1043269b-0e91-4bc9-999d-45a6f69c4e7a'
+    const earlier = Array.from({ length: MAX_EARLIER_SESSION_RECORDS + 1 }, (_, i) => ({
+      ...discovery(),
+      id: `earlier-${i}`,
+      what: 'long finding '.repeat(60)
+    }) as DiscoveryRecord)
+    const shownId = earlier[0].id
+    const cappedId = earlier[MAX_EARLIER_SESSION_RECORDS].id
+    const requestedIds = [injectedId, shownId, unseenId, cappedId]
+    const result = await extractRecordsCore(transcript, repoContext({
+      injectedMemories: [{ id: injectedId, type: 'discovery', snippet: 'old injected fact', injectedAt: 1000 }],
+      earlierSessionRecords: earlier
+    }), {
+      model: 'test-model',
+      maxTokens: 4000,
+      llm: {
+        complete: async req => {
+          expect(req.messages[0].content).toContain(`[${injectedId}]`)
+          expect(req.messages[0].content).toContain(`[${shownId}]`)
+          expect(req.messages[0].content).not.toContain(`[${cappedId}]`)
+          expect(req.messages[0].content).not.toContain(earlier[0].what)
+          return {
+            toolUse: {
+              name: 'emit_records',
+              input: {
+                records: requestedIds.map(supersedes => discovery({ supersedes })),
+                helpfulMemoryIds: [injectedId, shownId]
+              }
+            },
+            usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+          }
+        }
+      }
+    })
+    expect(result.records.map(record => record.supersedes)).toEqual([injectedId, shownId, undefined, undefined])
+    expect(result.helpfulMemoryIds).toEqual([injectedId])
+    expect(result.usefulnessHadUnknownIds).toBe(true)
+  })
+
   it('renders allowed_projects in the user prompt only when non-empty', () => {
     const withList = buildUserPrompt(transcript, repoContext())
     expect(withList).toContain(`- allowed_projects: ${ALLOWED_PROJECTS.join(', ')}`)
@@ -266,6 +373,21 @@ describe('extraction prompts and cache-stable tool schema', () => {
     expect(catchAll).not.toContain('allowed_projects')
     expect(catchAll).toContain('- project: (catch-all directory, no open repo)')
     expect(catchAll).not.toContain('project: none')
+  })
+
+  it('lists a reinjected earlier extraction only under injected prior knowledge', () => {
+    const id = 'reinjected-record'
+    const injectedSnippet = 'Previously injected claim'
+    const earlierSnippet = 'Earlier extraction copy of that claim'
+    const earlier = { ...discovery(), id, what: earlierSnippet } as DiscoveryRecord
+    const prompt = buildUserPrompt(transcript, repoContext({
+      injectedMemories: [{ id, type: 'discovery', snippet: injectedSnippet, injectedAt: 1000 }],
+      earlierSessionRecords: [earlier, { ...earlier, id: 'earlier-only', what: 'Another finding' }]
+    }))
+    expect(prompt.split(`[${id}]`)).toHaveLength(2)
+    expect(prompt).toContain(injectedSnippet)
+    expect(prompt).toContain('[earlier-only]')
+    expect(prompt).not.toContain(earlierSnippet)
   })
 
   it('keeps the system prompt and emit_records tool identical across sessions and drops off-list records', async () => {
@@ -313,7 +435,8 @@ describe('extraction prompts and cache-stable tool schema', () => {
     expect(prompt).not.toContain('Project attribution is assigned automatically')
     expect(prompt).toContain('~/.local/state/<app>')
     expect(prompt).toContain('set "project" to the matching slug from allowed_projects')
-    expect(prompt).toContain('Omit "project" when the record belongs to the session\'s open project')
+    expect(prompt).toContain('on every project-scoped record, including those for the open project')
+    expect(JSON.stringify(EMIT_RECORDS_TOOL.input_schema)).toContain('Set for every project-scoped record when multiple projects were observed')
     expect(prompt).toContain('Never invent a project outside allowed_projects')
     expect(prompt).toMatch(/scope "environment" is ONLY for cross-project host, OS, shell, workstation, or shared-infra facts/)
   })

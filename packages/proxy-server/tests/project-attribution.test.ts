@@ -2,12 +2,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'bun:test'
-import type {
-  CoreTranscriptEvent,
-  DiscoveryRecord,
-  EmbeddingClient,
-  LlmCompletionRequest,
-  LlmTransport
+import {
+  MAX_EARLIER_SESSION_RECORDS,
+  type CoreTranscriptEvent,
+  type DiscoveryRecord,
+  type EmbeddingClient,
+  type ExtractionFlushReason,
+  type LlmCompletionRequest,
+  type LlmTransport
 } from '@claude-memory/core'
 import { loadProxyServerConfig } from '../src/config.js'
 import { NamespaceDbPool } from '../src/db.js'
@@ -20,12 +22,14 @@ import {
   collectToolInputRepoProjects,
   extractSessionDelta
 } from '../src/session-extractor.js'
-import { SqliteSessionObserverStore, createNamespaceAdapters } from '../src/store-adapter.js'
+import { SqliteExtractionRunStore, SqliteSessionObserverStore, createNamespaceAdapters } from '../src/store-adapter.js'
+import type { WireProvider } from '../src/wire-types.js'
 import { VectorIndexCache } from '../src/vector-index.js'
 
 const DIM = 1024
 const SESSION_ID = 'sess-attr'
 const SESSION_PROJECT = 'repo:claude-memory'
+const SESSION_CWD = '/mnt/Programming/claude-memory'
 const KIRA = 'repo:kira-runtime'
 const HOME_CWD = '/home/luthriel'
 const INTERNAL_SECRET = 'attr-test-secret'
@@ -171,7 +175,7 @@ describe('extractSessionDelta project attribution and cross-scope reconciliation
       new SqliteSessionObserverStore({ namespace, dbPool: pool, clock }).appendEvents({
         sessionId: SESSION_ID,
         provider: 'anthropic',
-        cwd: '/mnt/Programming/claude-memory',
+        cwd: SESSION_CWD,
         events: [
           { type: 'user', text: 'Why does state sync need a lock file cleanup again?' },
           { type: 'tool_call', name: 'Bash', input: { command: toolCommand } },
@@ -210,6 +214,7 @@ describe('extractSessionDelta project attribution and cross-scope reconciliation
   it('does not widen a repo memory re-observed by a session whose tool calls touched that repo', async () => {
     const { extractionPrompt, reconcilePrompt, kiraFact } = await extractWithToolCall('cd /mnt/Programming/kira-runtime && ls state')
     expect(extractionPrompt).toContain(`- allowed_projects: ${SESSION_PROJECT}, ${KIRA}, repo:known-only`)
+    expect(extractionPrompt).toContain(`- observed_projects: ${SESSION_PROJECT}, ${KIRA}\n- known_projects: repo:known-only`)
     expect(extractionPrompt).not.toContain('repo:from-result-only')
     expect(reconcilePrompt).toContain(`"observedIn":"${SESSION_PROJECT}, ${KIRA}"`)
     expect(kiraFact?.scope).toBe('project')
@@ -219,9 +224,289 @@ describe('extractSessionDelta project attribution and cross-scope reconciliation
   it('widens a repo memory re-observed by a session that never touched that repo', async () => {
     const { extractionPrompt, reconcilePrompt, kiraFact } = await extractWithToolCall('ls /mnt/Programming/claude-memory/state')
     expect(extractionPrompt).toContain(`- allowed_projects: ${SESSION_PROJECT}, ${KIRA}, repo:known-only`)
+    expect(extractionPrompt).toContain(`- observed_projects: ${SESSION_PROJECT}\n- known_projects: ${KIRA}, repo:known-only`)
     expect(reconcilePrompt).toContain(`"observedIn":"${SESSION_PROJECT}"`)
     expect(kiraFact?.scope).toBe('environment')
     expect(kiraFact?.project).toBe('')
+  })
+})
+
+describe('same-session extraction continuity', () => {
+  async function seedIncrementalSession(namespace: string) {
+    const { pool, vectorCache, adapters, clock } = setup(namespace)
+    const provider = 'anthropic' as const
+    const observer = new SqliteSessionObserverStore({ namespace, dbPool: pool, clock })
+    const append = (events: CoreTranscriptEvent[]) =>
+      observer.appendEvents({ sessionId: SESSION_ID, provider, cwd: SESSION_CWD, events })
+    const prior = discovery('earlier-claim', SESSION_PROJECT, { sourceSessionId: SESSION_ID })
+    await adapters.store.insert(prior)
+    new SqliteExtractionRunStore({ namespace, dbPool: pool, clock }).saveRun({
+      runId: 'earlier-run',
+      sessionId: SESSION_ID,
+      timestamp: clock.now(),
+      transcriptPath: '',
+      recordCount: 1,
+      parseErrorCount: 0,
+      duration: 1,
+      extractedRecordIds: [prior.id]
+    }, { provider })
+    append([{ type: 'user', text: 'The previous extraction already analysed the lock.' }])
+    observer.advanceExtractedEventIdx(SESSION_ID, 1, provider, { overlapTurns: 0 })
+    adapters.settingsStore.saveSettings({ extractionMinTokens: 100 })
+    const extract = (llm: LlmTransport) => extractSessionDelta({
+      namespace, sessionId: SESSION_ID, provider, reason: 'idle', dbPool: pool,
+      vectorCache, embedder, llm, clock, ids: { nextId: () => crypto.randomUUID() },
+      isAborted: () => false, logger: silentLogger
+    })
+    return { pool, adapters, clock, observer, prior, provider, append, extract }
+  }
+
+  for (const { text, assistantText, toolCall, expectedCalls } of [
+    { text: 'Okay, thanks!', assistantText: 'OK.', toolCall: false, expectedCalls: 0 },
+    { text: 'Thanks!', assistantText: 'Correction: the state lock is actually owned by kira-runtime, not the sidecar.', toolCall: false, expectedCalls: 1 },
+    { text: 'No.', assistantText: undefined, toolCall: false, expectedCalls: 1 },
+    { text: 'Stop.', assistantText: undefined, toolCall: false, expectedCalls: 1 },
+    { text: 'Got it.', assistantText: undefined, toolCall: true, expectedCalls: 1 }
+  ]) {
+    it(`handles short "${text}" continuations (assistant=${Boolean(assistantText)}, toolCall=${toolCall})`, async () => {
+      const { pool, append, extract } = await seedIncrementalSession('ack_continuity')
+      try {
+        append([
+          ...(assistantText ? [{ type: 'assistant' as const, text: assistantText }] : []),
+          { type: 'user', text },
+          ...(toolCall ? [{ type: 'tool_call' as const, name: 'Read' }] : [])
+        ])
+        const requests: LlmCompletionRequest[] = []
+        await extract({
+          async complete(req) {
+            requests.push(req)
+            return { toolUse: { name: 'emit_records', input: { records: [] } }, usage }
+          }
+        })
+        expect(requests).toHaveLength(expectedCalls)
+      } finally {
+        pool.closeAll()
+      }
+    })
+  }
+
+  it('preserves same-session cross-repo supersession provenance when an earlier record was reinjected', async () => {
+    const namespace = 'reinjected_cross_repo'
+    const { pool, adapters, clock, prior, provider, append, extract } = await seedIncrementalSession(namespace)
+    const correctionWhat = 'Verified: the runtime lock belongs to kira-runtime.'
+    try {
+      pool.getDb(namespace).run(
+        'UPDATE active_sessions SET injected_memories_json = ? WHERE session_id = ? AND provider = ?',
+        JSON.stringify([{ id: prior.id, type: prior.type, snippet: prior.what, injectedAt: clock.now() }]),
+        SESSION_ID,
+        provider
+      )
+      append([
+        { type: 'tool_call', name: 'Read', input: { file_path: '/mnt/Programming/kira-runtime/src/worker.ts' } },
+        { type: 'assistant', text: correctionWhat }
+      ])
+      const requests: LlmCompletionRequest[] = []
+      expect(await extract({
+        async complete(req) {
+          requests.push(req)
+          return {
+            toolUse: {
+              name: 'emit_records',
+              input: {
+                records: [{
+                  type: 'discovery',
+                  scope: 'project',
+                  project: KIRA,
+                  what: correctionWhat,
+                  where: '/mnt/Programming/kira-runtime/src/worker.ts',
+                  evidence: 'Observed lock ownership in worker.ts',
+                  confidence: 'verified',
+                  sourceExcerpt: correctionWhat,
+                  supersedes: prior.id
+                }]
+              }
+            },
+            usage
+          }
+        }
+      })).toMatchObject({ ok: true })
+      expect(requests).toHaveLength(1)
+      expect(requests[0].messages[0].content.split(`[${prior.id}]`)).toHaveLength(2)
+      expect(await adapters.store.getById(prior.id)).toMatchObject({ deprecated: true })
+    } finally {
+      pool.closeAll()
+    }
+  })
+
+  for (const includeInjected of [false, true]) {
+    it(`removes earlier candidates on refusal retry with injected memories=${includeInjected}`, async () => {
+      const namespace = 'refusal_continuity'
+      const { pool, adapters, clock, observer, prior, provider, append, extract } = await seedIncrementalSession(namespace)
+      const injected = discovery('injected-prior', SESSION_PROJECT)
+      const correctionWhat = 'The lock cleared after the Kira worker restarted.'
+      try {
+        append([
+          { type: 'user', text: correctionWhat },
+          { type: 'tool_call', name: 'Read', input: { file_path: '/mnt/Programming/kira-runtime/src/worker.ts' } }
+        ])
+        if (includeInjected) {
+          await adapters.store.insert(injected)
+          pool.getDb(namespace).run(
+            'UPDATE active_sessions SET injected_memories_json = ? WHERE session_id = ? AND provider = ?',
+            JSON.stringify([{ id: injected.id, type: injected.type, snippet: injected.what, injectedAt: clock.now() }]),
+            SESSION_ID,
+            provider
+          )
+        }
+        const requests: LlmCompletionRequest[] = []
+        expect(await extract({
+          async complete(req) {
+            requests.push(req)
+            if (requests.length === 1) return { stopReason: 'refusal', usage }
+            return { toolUse: { name: 'emit_records', input: { records: [
+              {
+                type: 'discovery', what: correctionWhat, where: 'runtime lock', scope: 'project', project: KIRA,
+                confidence: 'verified', evidence: correctionWhat, sourceExcerpt: correctionWhat, supersedes: prior.id
+              }
+            ] } }, usage }
+          }
+        })).toMatchObject({ ok: true })
+        expect(requests).toHaveLength(2)
+        const [first, retry] = requests.map(req => req.messages[0].content)
+        expect(first).toContain(`[${prior.id}]`)
+        if (includeInjected) expect(first).toContain(`[${injected.id}]`)
+        expect(retry).not.toContain(`[${prior.id}]`)
+        expect(retry).not.toContain(`[${injected.id}]`)
+        expect(await adapters.store.getById(prior.id)).toMatchObject({ deprecated: false })
+        const [correction] = await adapters.store.listEarlierSessionRecords(SESSION_ID, provider, 1)
+        expect(correction).toMatchObject({ what: correctionWhat })
+        expect(correction.supersedes).toBeUndefined()
+        const session = observer.loadSession(SESSION_ID, provider)
+        expect(session?.ratedMemoryCount).toBe(0)
+        expect(session?.injectedMemories.some(memory => memory.refusalExcluded)).toBe(false)
+      } finally {
+        pool.closeAll()
+      }
+    })
+  }
+
+  it('uses the bounded creation history to correct a record across repos after idle pruning', async () => {
+    const namespace = 'attr_continuity'
+    const { pool, vectorCache, adapters, clock } = setup(namespace)
+    const observer = new SqliteSessionObserverStore({ namespace, dbPool: pool, clock })
+    const runs = new SqliteExtractionRunStore({ namespace, dbPool: pool, clock })
+    const provider = 'anthropic'
+    const correction = 'Verified: the runtime lock was held by a stale Kira worker.'
+    const correctionFile = '/mnt/Programming/kira-runtime/src/worker.ts'
+    const earlierWhat = 'The state sync lock appears to be held by the local memory sidecar.'
+    const earlierId = crypto.randomUUID()
+    const newerId = crypto.randomUUID()
+    const record = {
+      type: 'discovery',
+      scope: 'project',
+      what: earlierWhat,
+      evidence: 'The PID file contained a stale value.',
+      confidence: 'inferred',
+      where: 'sync state',
+      sourceExcerpt: earlierWhat
+    }
+    const requests: LlmCompletionRequest[] = []
+    const llm: LlmTransport = {
+      async complete(req) {
+        requests.push(req)
+        const emitted = requests.length === 1 ? record : {
+          ...record,
+          what: correction,
+          evidence: 'The lock was released after the Kira worker stopped.',
+          confidence: 'verified',
+          where: correctionFile,
+          sourceExcerpt: correction,
+          supersedes: earlierId
+        }
+        return {
+          toolUse: { name: 'emit_records', input: { records: [emitted], helpfulMemoryIds: [earlierId] } },
+          usage
+        }
+      }
+    }
+    const outputIds = [crypto.randomUUID(), earlierId, crypto.randomUUID(), newerId]
+    const append = (events: CoreTranscriptEvent[]) =>
+      observer.appendEvents({ sessionId: SESSION_ID, provider, cwd: SESSION_CWD, events })
+    const extract = (reason: ExtractionFlushReason = 'idle') => extractSessionDelta({
+      namespace,
+      sessionId: SESSION_ID,
+      provider,
+      reason,
+      dbPool: pool,
+      vectorCache,
+      embedder,
+      llm,
+      clock,
+      ids: { nextId: () => outputIds.shift()! },
+      isAborted: () => false,
+      logger: silentLogger
+    })
+
+    try {
+      adapters.settingsStore.saveSettings({ extractionMinTokens: 100 })
+      append([{ type: 'user', text: 'Can you check sync?' }])
+      expect(await extract()).toMatchObject({ skipped: true })
+      expect(requests).toHaveLength(0)
+      append([{ type: 'assistant', text: (earlierWhat + ' Reviewing the sync logs and lock state. ').repeat(5) }])
+      expect(await extract()).toMatchObject({ ok: true })
+      expect((await adapters.store.getById(earlierId))?.project).toBe(SESSION_PROJECT)
+      expect(observer.pruneIdleSessionRetainingWatermark(SESSION_ID, clock.now(), provider)).toBe(true)
+      expect(observer.loadSession(SESSION_ID, provider)).toBeNull()
+
+      const historicalIds = Array.from({ length: MAX_EARLIER_SESSION_RECORDS }, (_, i) => `historical-${i}`)
+      const deprecatedId = 'deprecated-record'
+      const foreignProviderId = 'other-provider-record'
+      const updatedOnlyId = 'updated-only-record'
+      const otherSessionId = 'elsewhere-record'
+      for (const id of [...historicalIds, deprecatedId, foreignProviderId, updatedOnlyId, otherSessionId]) {
+        await adapters.store.insert(discovery(id, SESSION_PROJECT, {
+          sourceSessionId: id === otherSessionId ? 'elsewhere' : SESSION_ID,
+          deprecated: id === deprecatedId
+        }))
+      }
+      const saveRun = (runProvider: WireProvider, extractedRecordIds: string[], updatedRecordIds: string[] = []) => {
+        runs.saveRun({
+          runId: crypto.randomUUID(),
+          sessionId: SESSION_ID,
+          timestamp: clock.now() - 1,
+          transcriptPath: '',
+          recordCount: extractedRecordIds.length + updatedRecordIds.length,
+          parseErrorCount: 0,
+          duration: 1,
+          extractedRecordIds,
+          updatedRecordIds
+        }, { provider: runProvider })
+      }
+      saveRun(provider, [...historicalIds, deprecatedId, otherSessionId], [updatedOnlyId])
+      saveRun('openai', [foreignProviderId])
+
+      append([
+        { type: 'tool_call', name: 'Read', input: { file_path: correctionFile } },
+        { type: 'assistant', text: correction }
+      ])
+      expect(await extract('marathon')).toMatchObject({ skipped: true })
+      expect(requests).toHaveLength(1)
+      expect(await extract()).toMatchObject({ ok: true })
+      expect(requests.map(req => req.tools?.[0]?.name)).toEqual(['emit_records', 'emit_records'])
+      const prompt = requests[1].messages[0].content
+      expect(prompt).toContain('Earlier extractions from this same session')
+      expect(prompt).toContain(`[${earlierId}]`)
+      expect(prompt).toContain(`[${historicalIds.at(-1)}]`)
+      for (const excluded of [historicalIds[0], deprecatedId, foreignProviderId, updatedOnlyId, otherSessionId]) {
+        expect(prompt).not.toContain(`[${excluded}]`)
+      }
+      expect(prompt).not.toContain('Prior knowledge (memories injected during this session)')
+      expect(await adapters.store.getById(earlierId)).toMatchObject({ deprecated: true, supersedingRecordId: newerId, usageCount: 0 })
+      expect(await adapters.store.getById(newerId)).toMatchObject({ project: KIRA, supersedes: earlierId })
+      expect(observer.loadSession(SESSION_ID, provider)?.ratedMemoryIds).toEqual([])
+    } finally {
+      pool.closeAll()
+    }
   })
 })
 

@@ -3,11 +3,13 @@ import {
   escapeFilterValue,
   fuseHybridSearchCandidates,
   normalizeMemoryFilter,
+  normalizeScope,
   parseRecordFromRow,
   resolveHybridSearchConfig,
   resolveProject,
   type HybridKeywordCandidate,
   type HybridVectorCandidate,
+  type MemoryStore,
   type UnifiedMemoryFilterInput
 } from '@claude-memory/core'
 import { embed, ensureEmbeddingDim } from './embed.js'
@@ -203,7 +205,7 @@ export async function findSimilar(
   limit: number = 5,
   config: Config = DEFAULT_CONFIG,
   extraFilter?: string,
-  options?: { crossType?: boolean; includeSharedScopes?: boolean }
+  options?: Parameters<MemoryStore['findSimilarToRecord']>[3]
 ): Promise<Array<{ record: MemoryRecord; similarity: number }>> {
   try {
     const { table } = await ensureClient(config)
@@ -212,15 +214,19 @@ export async function findSimilar(
     ensureEmbeddingDim(vector, config.embeddings.dimensions ?? EMBEDDING_DIM)
 
     const project = resolveProject(record)
+    const includeSharedScopes = options?.includeSharedScopes === true && !options.sameScopeAndProject
     const baseFilter = buildFilter({
       project,
-      includeGlobal: options?.includeSharedScopes === true,
-      onlySharedScopes: options?.includeSharedScopes === true && !project,
+      includeGlobal: includeSharedScopes,
+      onlySharedScopes: includeSharedScopes && !project,
       type: options?.crossType === true ? undefined : record.type,
       excludeId: record.id,
       excludeDeprecated: true
     })
-    const filterParts = [baseFilter, extraFilter]
+    const scope = normalizeScope(record.scope)
+    const exactScope = scope === 'project' ? "(scope = 'project' OR scope IS NULL)" : `scope = '${scope}'`
+    const exactProject = project ? `project = '${escapeFilterValue(project)}'` : "(project = '' OR project IS NULL)"
+    const filterParts = [baseFilter, extraFilter, ...(options?.sameScopeAndProject ? [exactScope, exactProject] : [])]
       .filter((part): part is string => Boolean(part && part.trim()))
     const filter = filterParts.length > 0 ? filterParts.join(' AND ') : undefined
 

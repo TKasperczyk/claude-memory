@@ -94,7 +94,7 @@ describe('conflict resolution verdict actions', () => {
     mockState.verdictInput = {
       verdict: 'deprecate_candidate',
       reason: 'The existing record is the later resolved state for the same quality-debt topic.',
-      supersedingRecordId: existing.id
+      supersedingRecordId: 'record-outside-the-adjudicated-pair'
     }
 
     const result = await runConflictResolution(false, DEFAULT_CONFIG)

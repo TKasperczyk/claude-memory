@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'bun:test'
-import type { DiscoveryRecord, EmbeddingClient, MemoryRecord } from '@claude-memory/core'
+import { DEFAULT_MAINTENANCE_SETTINGS, findNewConflictsCore, type DiscoveryRecord, type EmbeddingClient, type MemoryRecord } from '@claude-memory/core'
 import { NamespaceDbPool } from '../src/db.js'
 import { createNamespaceAdapters } from '../src/store-adapter.js'
 import { VectorIndexCache } from '../src/vector-index.js'
@@ -145,6 +145,19 @@ describe('SqliteMemoryStore.findSimilarToRecord cross-scope neighbors (RC1)', ()
       'env-near',
       'global-near'
     ])
+  })
+
+  it('finds a compatible conflict even when five incompatible neighbors have higher similarity', async () => {
+    await withStore(async store => {
+      for (let i = 0; i < 5; i += 1) await store.insert(discovery(`nearer-project-${i}`))
+      const eligible = 'eligible-environment'
+      await store.insert(discovery(eligible, { scope: 'environment', project: '', embedding: vectorAt(0.9) }))
+      const pairs = await findNewConflictsCore([envIncoming], store, {
+        ...DEFAULT_MAINTENANCE_SETTINGS,
+        conflictSimilarityThreshold: 0.8
+      })
+      expect(pairs.map(pair => pair.existingRecord.id)).toEqual([eligible])
+    })
   })
 })
 

@@ -11,7 +11,7 @@ import {
 import { isSameScopeAndProject } from '../../ingest.js'
 import { asStringArray } from '../../parsing.js'
 import { getRecordCreatedTimestamp, getRecordEvidenceTimestamp } from '../../records.js'
-import { isAbsolutePath } from '../../record-updates.js'
+import { isAbsolutePath, validateDiscoveryContentUpdate } from '../../record-updates.js'
 import { buildCandidateRecord, buildRecordSnippet, truncateSnippet } from '../../shared.js'
 import type { MaintenanceAction, MaintenanceCandidateGroup, MaintenanceSettings, MemoryRecord } from '../../types.js'
 import {
@@ -426,6 +426,8 @@ async function runConsolidationInternal(
     if (Object.keys(typedFields).length === 0) {
       return { ok: false, reason: 'no valid content fields to apply' }
     }
+    const discoveryError = validateDiscoveryContentUpdate(keeperRecord, typedFields)
+    if (discoveryError) return { ok: false, reason: discoveryError }
     return { ok: true, typedFields }
   }
 

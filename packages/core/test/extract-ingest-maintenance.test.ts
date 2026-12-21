@@ -579,6 +579,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       id: 'incoming-1',
       type: 'discovery',
       what: 'Dashboard API listens on port 3001 with Express',
+      evidence: 'The Express startup log reports port 3001.',
       historyPreview: { topic: 'Express service', detail: 'The service uses port 3001.' },
       confidence: 'verified',
       project: '/repo',
@@ -610,7 +611,11 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
           input: {
             action: 'UPDATE',
             targetIndex: 0,
-            mergedUpdates: { what: 'Dashboard API listens on port 3001 via Express' },
+            mergedUpdates: {
+              what: 'Dashboard API listens on port 3001 via Express',
+              evidence: incoming.evidence,
+              confidence: incoming.confidence
+            },
             historyPreview: mergedPreview,
             reason: 'adds Express detail'
           }

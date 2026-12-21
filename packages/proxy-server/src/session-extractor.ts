@@ -1,4 +1,5 @@
 import {
+  MAX_EARLIER_SESSION_RECORDS,
   addTokenUsage,
   buildExtractionRecordSummaries,
   clampModelMaxTokens,
@@ -8,6 +9,7 @@ import {
   emptyTokenUsage,
   extractRecordsCore,
   extractRepoProjectCandidates,
+  getEarlierSessionRecords,
   hasTokenUsage,
   ingestExtractedRecords,
   isCatchAllDirectory,
@@ -16,6 +18,7 @@ import {
   normalizePortableProject,
   rateInjectedMemoriesCore,
   sanitizeExtractionFailure,
+  stripStandaloneWrappersForView,
   type Clock,
   type CoreTranscriptEvent,
   type EmbeddingClient,
@@ -64,6 +67,7 @@ export const MAX_INCREMENTAL_OVERLAP_CHARS = 12_000
 export const MAX_EXTRACTION_ALLOWED_PROJECTS = 48
 const MAX_TOKEN_SPLIT_RETRIES = 2
 const MAX_TOOL_INPUT_STRING_DEPTH = 6
+const ACKNOWLEDGMENT = /^(?:thanks|thank you|thx|ty|cheers|ok|okay|k|kk|got it|understood|sounds good|looks good(?: to me)?|makes sense|cool|good|great|nice|awesome|perfect|sweet|lgtm|you'?re welcome|welcome|no problem|np|happy to help|anytime|sure thing)$/i
 
 export type FlushReason = ExtractionFlushReason
 
@@ -389,8 +393,34 @@ export async function extractSessionDelta(
   }
 
   let transcriptEvents = session.events.slice(startIdx, windowEndIdx)
+  const isIncremental = lastExtractedIdx > 0 || session.extractedHighWater > 0
+  const earlierSessionRecords = isIncremental
+    ? await adapters.store.listEarlierSessionRecords(sessionId, effectiveProvider, MAX_EARLIER_SESSION_RECORDS)
+    : []
+  const windowNewEvents = session.events.slice(lastExtractedIdx, windowEndIdx)
+  const isShortContinuation = isTerminalReason
+    && earlierSessionRecords.length > 0
+    && countSubstantiveEvents(windowNewEvents) > 0
   const minChars = Math.max(0, persisted.settings.extractionMinTokens) * 4
-  if (minChars > 0 && measureEventsChars(transcriptEvents) < minChars) {
+  const isAcknowledgmentText = (text: string): boolean => {
+    const phrases = text.split(/[,.!]+/).map(part => part.trim().replace(/\s+/g, ' ')).filter(Boolean)
+    return phrases.length > 0 && phrases.every(phrase => ACKNOWLEDGMENT.test(phrase))
+  }
+  const shortWindowTextEvents = isShortContinuation && measureEventsChars(windowNewEvents) < minChars
+    && !windowNewEvents.some(event => event.type === 'tool_call' || event.type === 'tool_result')
+    ? windowNewEvents.flatMap(event =>
+        event.type === 'user' || event.type === 'assistant'
+          ? [{
+              role: event.type,
+              text: (event.type === 'user' ? stripStandaloneWrappersForView(event.text) : event.text).trim()
+            }]
+          : []
+      ).filter(event => event.text.length > 0)
+    : []
+  const acknowledgmentOnly = shortWindowTextEvents.length > 0
+    && shortWindowTextEvents.some(event => event.role === 'user')
+    && shortWindowTextEvents.every(event => isAcknowledgmentText(event.text))
+  if (acknowledgmentOnly || (minChars > 0 && measureEventsChars(transcriptEvents) < minChars && !isShortContinuation)) {
     await reconcileRetrievalCount().catch(error => {
       logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
     })
@@ -408,7 +438,6 @@ export async function extractSessionDelta(
   let transcript = buildCoreTranscript(transcriptEvents)
   const runId = ids.nextId()
   const runStartedAt = clock.now()
-  const isIncremental = lastExtractedIdx > 0 || session.extractedHighWater > 0
   const normalizedSessionProject =
     session.cwd && isCatchAllDirectory(session.cwd)
       ? ''
@@ -425,15 +454,16 @@ export async function extractSessionDelta(
   let accumulatedExtractUsage = emptyTokenUsage()
   let ingestResult: Awaited<ReturnType<typeof ingestExtractedRecords>> | null = null
   let augmented: MemoryRecord[] = []
-  let includeInjectedMemories = allInjectedMemories.length > 0
-  let retriedWithoutInjected = false
+  const visibleEarlierRecords = getEarlierSessionRecords({ earlierSessionRecords, injectedMemories: allInjectedMemories })
+  let memoryContext = { injectedMemories: allInjectedMemories, earlierSessionRecords: visibleEarlierRecords }
+  let retriedWithoutMemoryContext = false
   let skippedPoisonedInjectedMemories = false
 
   try {
     let tokenSplitRetries = 0
     for (;;) {
       const overlapEventCount = Math.max(0, lastExtractedIdx - startIdx)
-      observedProjects = collectObservedProjects(normalizedSessionProject, transcript.events)
+      observedProjects = collectObservedProjects(normalizedSessionProject, session.events.slice(0, windowEndIdx))
       extractResult = await extractRecordsCore(
         transcript,
         {
@@ -441,13 +471,14 @@ export async function extractSessionDelta(
           runId,
           cwd: session.cwd ?? '',
           project: normalizedSessionProject || undefined,
-          injectedMemories: includeInjectedMemories ? allInjectedMemories : [],
-          rateableMemoryIds: includeInjectedMemories ? unratedMemories.map(m => m.id) : [],
-          rateUsefulness: includeInjectedMemories && unratedMemories.length > 0,
+          ...memoryContext,
+          rateableMemoryIds: retriedWithoutMemoryContext ? [] : unratedMemories.map(m => m.id),
+          rateUsefulness: !retriedWithoutMemoryContext && unratedMemories.length > 0,
           isIncremental,
           overlapEventCount,
           maxTranscriptChars: persisted.settings.maxTranscriptChars,
-          allowedProjects: buildExtractionAllowedProjects(observedProjects, knownRepoProjects)
+          allowedProjects: buildExtractionAllowedProjects(observedProjects, knownRepoProjects),
+          observedProjects
         },
         {
           llm,
@@ -472,14 +503,13 @@ export async function extractSessionDelta(
       if (
         extractResult.error?.kind === 'api_error'
         && extractResult.error.code === 'refusal'
-        && includeInjectedMemories
-        && !retriedWithoutInjected
+        && (memoryContext.injectedMemories.length > 0 || memoryContext.earlierSessionRecords.length > 0)
       ) {
         logger.warn(
-          `Extraction refused with ${allInjectedMemories.length} injected memory snippet(s) on ${namespace}/${sessionId}; retrying once without injected memories`
+          `Extraction refused with memory context on ${namespace}/${sessionId}; retrying once without it`
         )
-        includeInjectedMemories = false
-        retriedWithoutInjected = true
+        memoryContext = { injectedMemories: [], earlierSessionRecords: [] }
+        retriedWithoutMemoryContext = true
         continue
       }
 
@@ -523,7 +553,7 @@ export async function extractSessionDelta(
       break
     }
 
-    if (retriedWithoutInjected && !extractResult.error) {
+    if (retriedWithoutMemoryContext && visibleEarlierRecords.length === 0 && !extractResult.error) {
       skippedPoisonedInjectedMemories = true
     }
 
@@ -536,6 +566,16 @@ export async function extractSessionDelta(
       timestamp: record.timestamp ?? now
     }))
 
+    const injectedIds = new Set(allInjectedMemories.map(entry => entry.id))
+    const visibleEarlierSessionRecordIds = retriedWithoutMemoryContext
+      ? []
+      : [
+          ...memoryContext.earlierSessionRecords.map(record => record.id),
+          ...earlierSessionRecords
+            .filter(record => !record.deprecated && injectedIds.has(record.id))
+            .map(record => record.id)
+        ]
+
     ingestResult = augmented.length > 0
       ? await ingestExtractedRecords(
           {
@@ -543,6 +583,7 @@ export async function extractSessionDelta(
             sessionId,
             runId,
             observedProjects,
+            earlierSessionRecordIds: visibleEarlierSessionRecordIds,
             settings: {
               enableWriteReconciliation: persisted.settings.enableWriteReconciliation,
               writeReconciliationThreshold: persisted.settings.writeReconciliationThreshold,
@@ -609,7 +650,7 @@ export async function extractSessionDelta(
     )
   }
 
-  if (unratedMemories.length > 0 && !skippedPoisonedInjectedMemories && !isAborted()) {
+  if (unratedMemories.length > 0 && !retriedWithoutMemoryContext && !isAborted()) {
     try {
       const allowedIds = new Set(unratedMemories.map(m => m.id))
       let rawHelpfulIds: string[] = []

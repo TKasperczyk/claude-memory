@@ -78,7 +78,8 @@ describe('supersedes wiring', () => {
     expect(buildUpdates(existing, incoming).supersedes).toBeUndefined()
   })
 
-  it('coerces extracted supersedes fields onto records', () => {
+  it('coerces supersedes when the target was shown in prior knowledge', () => {
+    const targetId = 'old-memory-id'
     const records = coerceExtractionResult({
       records: [{
         type: 'discovery',
@@ -87,16 +88,17 @@ describe('supersedes wiring', () => {
         evidence: 'The newer endpoint replaces the old behavior.',
         confidence: 'verified',
         sourceExcerpt: 'SDK docs discussion',
-        supersedes: 'old-memory-id'
+        supersedes: targetId
       }]
     }, {
       sessionId: 'coerce-session',
       cwd: TEST_PROJECT,
-      project: TEST_PROJECT
+      project: TEST_PROJECT,
+      injectedMemories: [{ id: targetId, type: 'discovery', snippet: 'Old API behavior', injectedAt: 1000 }]
     })
 
     expect(records).toHaveLength(1)
-    expect(records[0].supersedes).toBe('old-memory-id')
+    expect(records[0].supersedes).toBe(targetId)
   })
 
   it('marks superseded records deprecated after extracted replacement is stored', async () => {

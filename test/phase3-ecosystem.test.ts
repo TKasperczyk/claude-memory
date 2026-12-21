@@ -585,7 +585,7 @@ describe('Phase 3: Scoping, Durability/TTL, Static Docs, PostToolUseFailure, & W
       id: 'd-enum', type: 'discovery', what: 'old', where: 'w', evidence: 'e', confidence: 'verified'
     }
     const sanitized = sanitizeMergedUpdates(discTarget, { what: 'new', confidence: 'super-high' })
-    expect(sanitized).toEqual({ what: 'new' })
+    expect(sanitized).toBeUndefined()
 
     // selectReconcileTarget must reject missing/out-of-bounds indices when multiple neighbors exist
     const n0 = { record: discTarget, similarity: 0.85 }

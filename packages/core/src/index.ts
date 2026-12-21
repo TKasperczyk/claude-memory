@@ -552,6 +552,7 @@ export {
 } from './retrieval.js'
 
 export {
+  MAX_EARLIER_SESSION_RECORDS,
   MAX_ERROR_TOOL_RESULT_CHARS,
   MAX_TOOL_INPUT_CHARS,
   MAX_TOOL_RESULT_CHARS,
@@ -561,6 +562,7 @@ export {
   coerceExtractionResult,
   compactToolResultForExtraction,
   extractRecordsCore,
+  getEarlierSessionRecords,
   formatTranscript,
   deriveUserPartsView,
   isStandaloneVardePeerMessage,

@@ -71,7 +71,11 @@ export type WarningSynthesisAction = {
 export async function markDeprecatedCore(
   id: string,
   store: MemoryDeprecationStore,
-  options: { supersedingRecordId?: string; reason?: string } = {},
+  options: {
+    supersedingRecordId?: string
+    reason?: string
+    shouldDeprecate?: (record: MemoryRecord, survivor: MemoryRecord | null) => boolean
+  } = {},
   clock: Clock = systemClock
 ): Promise<boolean> {
   const deprecatedRecord = await store.getById(id, { includeEmbedding: false })
@@ -84,6 +88,7 @@ export async function markDeprecatedCore(
       throw new Error(`Superseding record not found: ${options.supersedingRecordId}`)
     }
   }
+  if (options.shouldDeprecate && !options.shouldDeprecate(deprecatedRecord, supersedingRecord)) return false
 
   const now = clock.now()
   const wasDeprecated = Boolean(deprecatedRecord.deprecated)

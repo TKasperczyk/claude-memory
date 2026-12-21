@@ -219,11 +219,7 @@ class YieldingMaintenanceStore implements MemoryStore {
     record: MemoryRecord,
     threshold: number,
     limit: number,
-    options?: {
-      excludeId?: string
-      crossType?: boolean
-      includeSharedScopes?: boolean
-    }
+    options?: Parameters<MemoryStore['findSimilarToRecord']>[3]
   ): Promise<Array<{ record: MemoryRecord; similarity: number }>> {
     await this.maybeYield()
     const result = await this.inner.findSimilarToRecord(record, threshold, limit, options)

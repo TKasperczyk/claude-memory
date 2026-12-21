@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
   CROSS_SCOPE_RECONCILE_THRESHOLD,
+  CONSOLIDATION_VERIFICATION_PROMPT,
+  DEFAULT_MAINTENANCE_SETTINGS,
   RECONCILE_SYSTEM_PROMPT,
   describeRecordForReconcile,
+  findNewConflictsCore,
   ingestExtractedRecords,
   reconcileIncomingRecordCore,
   sanitizeMergedUpdates,
@@ -48,33 +51,43 @@ const reconcileSettings: IngestExtractedRecordsSettings = {
   extractionDedupThreshold: 0.85
 }
 
-function createStore(neighbors: MemoryRecord[], patchResult = 1) {
+function createStore(neighbors: MemoryRecord[], patchResult = 1, otherRecords: MemoryRecord[] = []) {
   const calls: Array<
     | { op: 'find'; options: unknown }
     | { op: 'insert'; id: string }
     | { op: 'update'; id: string; updates: Partial<MemoryRecord> }
     | { op: 'patch'; ids: string[]; patch: MemoryScalarPatch }
   > = []
+  const byId = new Map([...neighbors, ...otherRecords].map(record => [record.id, record]))
   const store = {
     findSimilarToRecord: async (_record: MemoryRecord, _threshold: number, _limit: number, options: unknown) => {
       calls.push({ op: 'find', options })
       return neighbors.map(record => ({ record, similarity: SIMILARITY }))
     },
-    getById: async (id: string) => neighbors.find(n => n.id === id) ?? null,
-    insert: async (record: MemoryRecord) => { calls.push({ op: 'insert', id: record.id }) },
+    getById: async (id: string) => byId.get(id) ?? null,
+    insert: async (record: MemoryRecord) => {
+      byId.set(record.id, record)
+      calls.push({ op: 'insert', id: record.id })
+    },
     update: async (id: string, updates: Partial<MemoryRecord>) => {
       calls.push({ op: 'update', id, updates })
       return true
     },
     patchMany: async (ids: string[], patch: MemoryScalarPatch) => {
       calls.push({ op: 'patch', ids, patch })
+      if (patchResult > 0) {
+        for (const id of ids) {
+          const record = byId.get(id)
+          if (record) byId.set(id, { ...record, ...patch } as MemoryRecord)
+        }
+      }
       return patchResult
     }
   }
-  return { store: store as unknown as MemoryStore, calls }
+  return { store: store as unknown as MemoryStore, calls, byId }
 }
 
-function createLlm(action: WriteReconciliationAction, mergedUpdates?: Record<string, unknown>) {
+function createLlm(action: WriteReconciliationAction | 'malformed', mergedUpdates?: Record<string, unknown>) {
   const requests: LlmCompletionRequest[] = []
   const llm: LlmTransport = {
     complete: async req => {
@@ -94,15 +107,28 @@ function createLlm(action: WriteReconciliationAction, mergedUpdates?: Record<str
 async function ingest(
   incoming: MemoryRecord,
   neighbors: MemoryRecord[],
-  options: { action?: WriteReconciliationAction; mergedUpdates?: Record<string, unknown>; observedProjects?: string[]; settings?: IngestExtractedRecordsSettings; patchResult?: number } = {}
+  options: {
+    action?: WriteReconciliationAction | 'malformed'
+    mergedUpdates?: Record<string, unknown>
+    observedProjects?: string[]
+    earlierSessionRecordIds?: string[]
+    otherRecords?: MemoryRecord[]
+    settings?: IngestExtractedRecordsSettings
+    patchResult?: number
+  } = {}
 ) {
-  const { store, calls } = createStore(neighbors, options.patchResult)
+  const { store, calls, byId } = createStore(neighbors, options.patchResult, options.otherRecords)
   const reconciler = options.action ? createLlm(options.action, options.mergedUpdates) : undefined
   const result = await ingestExtractedRecords(
-    { records: [incoming], observedProjects: options.observedProjects, settings: options.settings ?? reconcileSettings },
+    {
+      records: [incoming],
+      observedProjects: options.observedProjects,
+      earlierSessionRecordIds: options.earlierSessionRecordIds,
+      settings: options.settings ?? reconcileSettings
+    },
     { store, embedder, llm: reconciler?.llm, clock: { now: () => 5000 } }
   )
-  return { result, calls, requests: reconciler?.requests ?? [] }
+  return { result, calls, byId, requests: reconciler?.requests ?? [] }
 }
 
 const widenPatch = (scope: 'environment' | 'global') => ({ op: 'patch', ids: ['target'], patch: { scope, project: '' } })
@@ -127,6 +153,129 @@ describe('scope helpers', () => {
     expect(shouldWidenTargetToSharedScope(env, target)).toBeNull()
     expect(shouldWidenTargetToSharedScope(discovery('in', 'project', REPO_B), target, [REPO_B])).toBeNull()
     expect(shouldWidenTargetToSharedScope(env, discovery('t', 'global'), [REPO_B])).toBeNull()
+  })
+})
+
+describe('destructive scope boundaries', () => {
+  const targetId = 'prior-target'
+  const incoming = discovery('incoming', 'project', REPO_A, {
+    what: 'The registry mirror uses local artifacts when the network is down',
+    supersedes: targetId
+  })
+
+  it('only uses the validated explicit supersedes when reconciliation picks a different target', async () => {
+    const neighbor = discovery('other-neighbor', 'project', REPO_A)
+    const { calls, byId, requests } = await ingest(incoming, [neighbor], {
+      action: 'SUPERSEDE',
+      otherRecords: [discovery(targetId, 'project', REPO_A)]
+    })
+    expect(requests).toHaveLength(1)
+    expect(calls.filter(call => call.op === 'patch')).toEqual([
+      expect.objectContaining({ ids: [targetId], patch: expect.objectContaining({ deprecated: true }) })
+    ])
+    expect(byId.get(incoming.id)?.supersedes).toBe(targetId)
+  })
+
+  it.each([
+    { name: 'deprecated target', project: REPO_A, deprecated: true, earlier: true },
+    { name: 'different project', project: REPO_B, deprecated: false, earlier: false },
+    { name: 'unobserved earlier target', project: 'repo:unobserved', deprecated: false, earlier: true }
+  ])('strips supersedes for a $name before similarity search and storage', async ({ project, deprecated, earlier }) => {
+    const { calls, byId } = await ingest(incoming, [], {
+      observedProjects: [REPO_A, REPO_B],
+      earlierSessionRecordIds: earlier ? [targetId] : [],
+      otherRecords: [discovery(targetId, 'project', project, { deprecated })]
+    })
+    expect(calls[0]).toMatchObject({ op: 'find', options: { excludeId: undefined } })
+    expect(calls.some(call => call.op === 'patch')).toBe(false)
+    expect(byId.get(incoming.id)?.supersedes).toBeUndefined()
+  })
+
+  it('keeps both records when reconciliation attempts cross-scope supersession', async () => {
+    const shared = discovery('shared', 'environment')
+    const { result, calls } = await ingest({ ...incoming, supersedes: undefined }, [shared], {
+      action: 'SUPERSEDE'
+    })
+    expect(result.inserted).toBe(1)
+    expect(calls.some(call => call.op === 'patch')).toBe(false)
+  })
+
+  it.each([
+    { scope: 'environment' as const, project: '' },
+    { scope: 'project' as const, project: 'repo:unobserved' }
+  ])('blocks cross-repo explicit supersession from $scope / $project', async ({ scope, project }) => {
+    const { byId } = await ingest({ ...incoming, scope, project }, [], {
+      earlierSessionRecordIds: [targetId],
+      observedProjects: [REPO_A, REPO_B],
+      otherRecords: [discovery(targetId, 'project', REPO_B)]
+    })
+    expect(byId.get(targetId)?.deprecated).toBeFalsy()
+    expect(byId.get(incoming.id)?.supersedes).toBeUndefined()
+  })
+
+  it('reserves the observed cross-repo exception for explicit corrections', async () => {
+    const { byId } = await ingest({ ...incoming, supersedes: undefined }, [discovery(targetId, 'project', REPO_B)], {
+      action: 'SUPERSEDE',
+      earlierSessionRecordIds: [targetId],
+      observedProjects: [REPO_A, REPO_B]
+    })
+    expect(byId.get(targetId)?.deprecated).toBeFalsy()
+    expect(byId.get(incoming.id)?.supersedes).toBeUndefined()
+  })
+
+  it.each(['NOOP', 'UPDATE'] as const)('inserts a correction if %s would keep a project-only survivor', async action => {
+    const projectNeighbor = discovery('project-neighbor', 'project', REPO_A)
+    const { byId, result } = await ingest({ ...incoming, scope: 'environment', project: '' }, [projectNeighbor], {
+      action,
+      mergedUpdates: { evidence: 'more corroboration' },
+      observedProjects: [REPO_A],
+      otherRecords: [discovery(targetId, 'environment')]
+    })
+    expect(result.insertedIds).toEqual([incoming.id])
+    expect(byId.get(targetId)?.supersedingRecordId).toBe(incoming.id)
+  })
+
+  it('uses the post-widening scope when the reconciled survivor supports the correction', async () => {
+    const projectNeighbor = discovery('project-neighbor', 'project', REPO_A)
+    const { byId, result } = await ingest({ ...incoming, scope: 'environment', project: '' }, [projectNeighbor], {
+      action: 'NOOP',
+      observedProjects: [REPO_B],
+      otherRecords: [discovery(targetId, 'environment')]
+    })
+    expect(result.updatedIds).toEqual([projectNeighbor.id])
+    expect(byId.get(targetId)?.supersedingRecordId).toBe(projectNeighbor.id)
+  })
+
+  it.each([false, true])('preserves a distinct correction through the threshold fallback (reconciliation enabled: %s)', async enabled => {
+    const neighbor = discovery('similar-neighbor', 'project', REPO_A)
+    const { byId, result, requests } = await ingest(incoming, [neighbor], {
+      action: 'malformed',
+      settings: { ...reconcileSettings, enableWriteReconciliation: enabled },
+      otherRecords: [discovery(targetId, 'project', REPO_A)]
+    })
+    expect(requests).toHaveLength(enabled ? 1 : 0)
+    expect(result.insertedIds).toEqual([incoming.id])
+    expect(byId.get(incoming.id)).toMatchObject({ what: incoming.what, supersedes: targetId })
+    expect(byId.get(targetId)?.supersedingRecordId).toBe(incoming.id)
+  })
+
+  it('can retain an identical existing statement as the correction', async () => {
+    const identical = { ...incoming, id: 'existing-correction', supersedes: undefined }
+    const { byId, result } = await ingest(incoming, [identical], {
+      settings: { ...reconcileSettings, enableWriteReconciliation: false },
+      otherRecords: [discovery(targetId, 'project', REPO_A)]
+    })
+    expect(result.updatedIds).toEqual([identical.id])
+    expect(byId.get(targetId)?.supersedingRecordId).toBe(identical.id)
+  })
+
+  it('only proposes maintenance conflicts between records with compatible scope and project', async () => {
+    const shared = discovery('shared', 'environment')
+    const project = discovery('project', 'project', REPO_A)
+    const { store } = createStore([project, shared])
+    const candidate = discovery('candidate', 'environment')
+    expect(await findNewConflictsCore([candidate], store, DEFAULT_MAINTENANCE_SETTINGS))
+      .toEqual([{ newRecord: candidate, existingRecord: shared }])
   })
 })
 
@@ -288,6 +437,65 @@ describe('reconcile prompt', () => {
 })
 
 describe('write reconciliation content preservation', () => {
+  it('uses the same claim and evidence criteria in reconciliation and consolidation', () => {
+    for (const prompt of [RECONCILE_SYSTEM_PROMPT, CONSOLIDATION_VERIFICATION_PROMPT]) {
+      expect(prompt).toContain('Merge only compatible claims about the same fact under the same applicable conditions')
+      expect(prompt).toContain('Preserve qualifications, uncertainty, and supporting evidence')
+      expect(prompt).toContain('distinct conditions, competing explanations, or unresolved contradictions separate')
+    }
+  })
+
+  it.each([undefined, {}, { project: REPO_B }, { what: WHAT }])(
+    'adds a distinct candidate when UPDATE has no effective content changes (%j)',
+    async mergedUpdates => {
+      const target = discovery('target', 'project', REPO_A)
+      const incoming = discovery('incoming', 'project', REPO_A, {
+        what: 'The registry mirror is required only on isolated runners',
+        sourceExcerpt: 'isolated runners only'
+      })
+      const { result, calls } = await ingest(incoming, [target], { action: 'UPDATE', mergedUpdates })
+      expect(result).toMatchObject({ inserted: 1, updated: 0, skipped: 0 })
+      expect(calls.some(call => call.op === 'update')).toBe(false)
+    }
+  )
+
+  it('enriches an identical candidate deterministically', async () => {
+    const target = discovery('target', 'project', REPO_A)
+    const sourceExcerpt = 'confirmed from the lock file'
+    const { result, calls, requests } = await ingest(
+      { ...target, id: 'incoming', sourceExcerpt }, [target], { action: 'UPDATE' }
+    )
+    expect(requests).toHaveLength(0)
+    expect(result.updated).toBe(1)
+    expect(calls).toContainEqual(expect.objectContaining({ op: 'update', updates: expect.objectContaining({ sourceExcerpt }) }))
+  })
+
+  it('requires fresh evidence and an explicit confidence when rewriting a discovery', async () => {
+    const target = discovery('target', 'project', REPO_A, { confidence: 'inferred' })
+    const incoming = discovery('incoming', 'project', REPO_A, {
+      what: 'The registry mirror requires network access on cache misses',
+      evidence: 'A cold cache caused a registry request. A warm cache avoided it.'
+    })
+    const { what, evidence, confidence } = incoming
+    for (const mergedUpdates of [
+      { confidence },
+      { what, confidence, evidence: target.evidence },
+      { what, evidence }
+    ]) {
+      const { result } = await ingest(incoming, [target], { action: 'UPDATE', mergedUpdates })
+      expect(result).toMatchObject({ inserted: 1, updated: 0 })
+    }
+    const { result, calls } = await ingest(incoming, [target], {
+      action: 'UPDATE',
+      mergedUpdates: { what, evidence, confidence }
+    })
+    expect(result.updated).toBe(1)
+    expect(calls).toContainEqual(expect.objectContaining({
+      op: 'update',
+      updates: expect.objectContaining({ what, evidence, confidence })
+    }))
+  })
+
   const longProc: ProcedureRecord = {
     id: '43b048d3-proc',
     type: 'procedure',

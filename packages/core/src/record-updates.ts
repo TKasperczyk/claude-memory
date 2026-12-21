@@ -11,7 +11,20 @@ import {
   isPlainObject
 } from './parsing.js'
 import { resolveProject } from './records.js'
-import type { MemoryRecord, RecordScope } from './types.js'
+import type { DiscoveryRecord, MemoryRecord, RecordScope } from './types.js'
+
+/** Checks a discovery replacement after its content fields have been sanitized. */
+export function validateDiscoveryContentUpdate(target: MemoryRecord, updates: Partial<MemoryRecord>): string | undefined {
+  if (target.type !== 'discovery') return
+  const { what, evidence, confidence } = updates as Partial<DiscoveryRecord>
+  const hasUpdatedEvidence = Boolean(evidence?.trim() && evidence.trim() !== target.evidence?.trim())
+  if (what !== undefined && what.trim() !== target.what.trim() && (!hasUpdatedEvidence || confidence === undefined)) {
+    return 'what:missing_updated_evidence_or_confidence'
+  }
+  if (confidence === 'verified' && target.confidence !== confidence && !hasUpdatedEvidence) {
+    return 'confidence:missing_updated_evidence'
+  }
+}
 
 export interface SanitizeRecordUpdatesOptions {
   allowDeprecated?: boolean

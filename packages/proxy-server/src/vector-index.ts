@@ -37,6 +37,7 @@ export interface VectorSearchOptions {
   vectorWeight?: number
   usageRatioWeight?: number
   project?: string
+  exactProject?: string
   ancestorProjects?: string[]
   linkedWorkspaces?: string[]
   includeGlobal?: boolean
@@ -605,6 +606,7 @@ export class VectorIndexCache {
 
       const scope = buf.scopes[slot]
       if (scopeSet && !scopeSet.has(scope)) continue
+      if (options.exactProject !== undefined && buf.projects[slot] !== options.exactProject) continue
       if (projectSet) {
         const matchesProject = projectSet.has(buf.projects[slot])
         const matchesShared = (includeGlobal && scope === 'global') || (includeEnv && scope === 'environment')

@@ -1,3 +1,4 @@
+import { isSameScopeAndProject } from '../ingest.js'
 import { completeWithTool } from '../llm-helpers.js'
 import { isPlainObject } from '../parsing.js'
 import {
@@ -41,12 +42,10 @@ export type ConflictMaintenanceAction = {
 
 export function resolveConflictSupersedingRecordId(
   verdict: ConflictAdjudicationVerdict,
-  deprecatedId: string,
-  defaultSupersedingId: string
+  pair: ConflictPair
 ): string | undefined {
-  const candidate = verdict.supersedingRecordId?.trim()
-  if (candidate && candidate !== deprecatedId) return candidate
-  return defaultSupersedingId
+  if (verdict.verdict === 'deprecate_existing') return pair.newRecord.id
+  if (verdict.verdict === 'deprecate_candidate') return pair.existingRecord.id
 }
 
 export function normalizeConflictVerdictForPair(
@@ -115,8 +114,11 @@ export async function findNewConflictsCore(
   const seenPairs = new Set<string>()
 
   for (const record of unchecked) {
-    const matches = await store.findSimilarToRecord(record, maintenance.conflictSimilarityThreshold, 5)
+    const matches = await store.findSimilarToRecord(record, maintenance.conflictSimilarityThreshold, 5, {
+      sameScopeAndProject: true
+    })
     for (const match of matches) {
+      if (!isSameScopeAndProject(record, match.record)) continue
       const pairKey = [record.id, match.record.id].sort().join(':')
       if (seenPairs.has(pairKey)) continue
       seenPairs.add(pairKey)
@@ -359,12 +361,8 @@ export async function runConflictResolutionCore(
             log.info(`Adjudicated ${checked}/${pairs} pairs (${avgMs}ms/pair, ~${etaSec}s remaining)`)
           }
 
+          const supersedingRecordId = resolveConflictSupersedingRecordId(verdict, pair)
           if (verdict.verdict === 'deprecate_existing') {
-            const supersedingRecordId = resolveConflictSupersedingRecordId(
-              verdict,
-              pair.existingRecord.id,
-              pair.newRecord.id
-            )
             const action: ConflictMaintenanceAction = {
               type: 'deprecate',
               recordId: pair.existingRecord.id,
@@ -379,11 +377,6 @@ export async function runConflictResolutionCore(
             }
             pendingActions.push(action)
           } else if (verdict.verdict === 'deprecate_candidate') {
-            const supersedingRecordId = resolveConflictSupersedingRecordId(
-              verdict,
-              pair.newRecord.id,
-              pair.existingRecord.id
-            )
             const action: ConflictMaintenanceAction = {
               type: 'deprecate',
               recordId: newId,
