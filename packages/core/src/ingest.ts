@@ -409,7 +409,7 @@ export async function ingestExtractedRecords(
     ? async (incoming: MemoryRecord, neighbors: NeighborCandidate[]) =>
         reconcileIncomingRecordCore(incoming, neighbors, {
           llm: deps.llm!,
-          model: settings.maintenanceModel ?? 'claude-sonnet-5-5',
+          model: settings.maintenanceModel ?? 'claude-sonnet-5-6',
           clock,
           tokenUsage: deps.tokenUsage,
           sessionId: input.sessionId,

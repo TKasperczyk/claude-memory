@@ -8,12 +8,12 @@ export interface ModelCapabilities {
 }
 
 export const MODEL_CAPABILITIES: Record<string, ModelCapabilities> = {
-  'claude-opus-5-5': {
+  'claude-opus-5-6': {
     maxOutputTokens: 128000,
     thinkingStyle: 'adaptive',
     rejectsForcedToolChoice: true
   },
-  'claude-sonnet-5-5': {
+  'claude-sonnet-5-6': {
     maxOutputTokens: 128000,
     thinkingStyle: 'adaptive',
     rejectsForcedToolChoice: true

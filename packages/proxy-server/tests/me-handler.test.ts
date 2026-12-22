@@ -749,8 +749,8 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
 
     // 1. Disallowed model / maintenance / batch / unbounded timeout / key settings rejected with 400
     for (const disallowedPayload of [
-      { extractionModel: 'claude-opus-5-5' },
-      { maintenanceModel: 'claude-opus-5-5' },
+      { extractionModel: 'claude-opus-5-6' },
+      { maintenanceModel: 'claude-opus-5-6' },
       { autoMaintenanceIntervalHours: 1 },
       { enableHaikuRetrieval: true },
       { maxTranscriptChars: 10_000_000 },
@@ -768,7 +768,7 @@ describe('me-handler.ts — namespace-scoped /v1/memory/me/* routes', () => {
 
     // Persisted settings remain untouched at defaults
     const currentSettings = adapters.settingsStore.loadSettings().settings
-    expect(currentSettings.extractionModel).toBe('claude-sonnet-5-5')
+    expect(currentSettings.extractionModel).toBe('claude-sonnet-5-6')
     expect(currentSettings.autoMaintenanceIntervalHours).toBe(24)
 
     // 2. PATCH error responses redact secrets and filesystem paths

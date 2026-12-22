@@ -415,7 +415,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       context,
       {
         llm,
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         maxTokens: 4000,
         clock: { now: () => 5000 },
         ids: { nextId: () => `id-${++idSeq}` },
@@ -521,7 +521,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     const rated = await rateInjectedMemoriesCore(
       transcript,
       [{ id: 'mem-1', snippet: 'Prior fact', injectedAt: 1000 }],
-      { llm, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+      { llm, model: 'claude-sonnet-5-6', maxTokens: 4000 }
     )
     expect(rated.helpfulIds).toEqual(['mem-1'])
   })
@@ -557,7 +557,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
           return { toolUse: { name: tool.name, input: { ...input, helpfulSummary: raw } }, usage: emptyTokenUsage() }
         }
       }
-      const deps = { llm, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+      const deps = { llm, model: 'claude-sonnet-5-6', maxTokens: 4000 }
       const extracted = await extractRecordsCore(transcript, context, deps)
       const rated = await rateInjectedMemoriesCore(transcript, injectedMemories, deps)
       expect(extracted.helpfulSummary).toBe(expected)
@@ -627,7 +627,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     const decision = await reconcileIncomingRecordCore(
       incoming,
       [{ record: existing, similarity: 0.85 }],
-      { llm, model: 'claude-sonnet-5-5' }
+      { llm, model: 'claude-sonnet-5-6' }
     )
     expect(decision?.action).toBe('UPDATE')
 
@@ -711,7 +711,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       const extractRes = await extractRecordsCore(
         twoEventTranscript,
         { sessionId: 's-ptl-two', cwd: '/repo', project: '/repo' },
-        { llm: extractLlm, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+        { llm: extractLlm, model: 'claude-sonnet-5-6', maxTokens: 4000 }
       )
       expect(extractRes.error).toBeUndefined()
       expect(extractRes.records).toHaveLength(1)
@@ -741,7 +741,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       const singleRes = await extractRecordsCore(
         singleBlockTranscript,
         { sessionId: 's-ptl-one', cwd: '/repo', project: '/repo' },
-        { llm: singleLlm, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+        { llm: singleLlm, model: 'claude-sonnet-5-6', maxTokens: 4000 }
       )
       expect(singleRes.error).toBeUndefined()
       expect(singlePrompts).toHaveLength(2)
@@ -765,7 +765,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       const rateRes = await rateInjectedMemoriesCore(
         twoEventTranscript,
         [{ id: 'mem-ptl-1', snippet: 'Helpful memory snippet', injectedAt: 1000 }],
-        { llm: rateLlm, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+        { llm: rateLlm, model: 'claude-sonnet-5-6', maxTokens: 4000 }
       )
       expect(rateRes.helpfulIds).toEqual(['mem-ptl-1'])
       expect(rateUserPrompts).toHaveLength(2)
@@ -1037,7 +1037,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
         parseErrors: 0
       },
       { sessionId: 's-omit', cwd: '/srv/app', project: 'repo:app', injectedMemories: [{ id: 'm1', snippet: 'tip', injectedAt: 10 }] },
-      { llm: llmOmitsHelpful, model: 'claude-sonnet-5-5', maxTokens: 4000 }
+      { llm: llmOmitsHelpful, model: 'claude-sonnet-5-6', maxTokens: 4000 }
     )
     expect(omitted.usefulnessRated).toBeUndefined()
     // inferIntent skipped standalone AGENTS.md message and kept real user message
@@ -1057,7 +1057,7 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
             }
           }
         },
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         maxTokens: 1000
       }
     )

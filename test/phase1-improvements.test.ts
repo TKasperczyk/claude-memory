@@ -51,7 +51,7 @@ describe('Phase 1 architectural improvements', () => {
     expect(defaults.topicChangeThreshold).toBe(0)
     expect(defaults.recentlyInjectedWindow).toBe(200)
     expect(defaults.usageRatioWeight).toBeLessThanOrEqual(0.1)
-    expect(defaults.maintenanceModel).toBe('claude-sonnet-5-5')
+    expect(defaults.maintenanceModel).toBe('claude-sonnet-5-6')
     expect(defaults.currentnessNoChangeBackoffDays).toBe(90)
     expect(defaults.idleSessionSweepHours).toBe(6)
   })
@@ -161,9 +161,9 @@ describe('Phase 1 architectural improvements', () => {
         what: 'Uses pnpm 10', where: 'package.json', evidence: 'packageManager', confidence: 'verified'
       }
       expect(loadCurrentnessNoChangeVerdict([r1, r2], { baseDir: tmpDir, backoffDays: 90 })).toBeNull()
-      saveCurrentnessNoChangeVerdict([r1, r2], 'claude-sonnet-5-5', { baseDir: tmpDir, now: 5000 })
+      saveCurrentnessNoChangeVerdict([r1, r2], 'claude-sonnet-5-6', { baseDir: tmpDir, now: 5000 })
       const hit = loadCurrentnessNoChangeVerdict([r2, r1], { baseDir: tmpDir, backoffDays: 90, now: 6000 })
-      expect(hit?.model).toBe('claude-sonnet-5-5')
+      expect(hit?.model).toBe('claude-sonnet-5-6')
 
       // Content edit invalidates cache immediately
       const edited = { ...r2, what: 'Uses pnpm 11' }

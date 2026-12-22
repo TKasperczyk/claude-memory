@@ -8,14 +8,14 @@ import { validateSettingValue } from '../src/lib/settings.js'
 describe('model settings', () => {
   it('uses the current default models and keeps legacy options selectable', () => {
     expect(DEFAULT_MODEL_SETTINGS).toEqual({
-      extractionModel: 'claude-sonnet-5-5',
-      maintenanceModel: 'claude-sonnet-5-5',
-      reviewModel: 'claude-opus-5-5',
-      chatModel: 'claude-opus-5-5'
+      extractionModel: 'claude-sonnet-5-6',
+      maintenanceModel: 'claude-sonnet-5-6',
+      reviewModel: 'claude-opus-5-6',
+      chatModel: 'claude-opus-5-6'
     })
     expect(MODEL_OPTIONS.map(option => option.value)).toEqual([
-      'claude-opus-5-5',
-      'claude-sonnet-5-5',
+      'claude-opus-5-6',
+      'claude-sonnet-5-6',
       'claude-opus-5',
       'claude-sonnet-5',
       'claude-fable-5-2',

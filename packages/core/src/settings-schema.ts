@@ -877,8 +877,8 @@ const MODEL_GROUPS_META = {
 } as const satisfies Record<string, SettingsGroupMeta>
 
 export const MODEL_OPTIONS: TextOption[] = [
-  { value: 'claude-opus-5-5', label: 'Opus 5.5' },
-  { value: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
+  { value: 'claude-opus-5-6', label: 'Opus 5.6' },
+  { value: 'claude-sonnet-5-6', label: 'Sonnet 5.6' },
   { value: 'claude-opus-5', label: 'Opus 5' },
   { value: 'claude-sonnet-5', label: 'Sonnet 5' },
   { value: 'claude-fable-5-2', label: 'Fable 5.2' },
@@ -899,7 +899,7 @@ export const MODEL_FIELDS: SettingsFieldDefinition<keyof ModelSettings>[] = [
     label: 'Extraction model',
     description: 'Model used for transcript extraction and usefulness rating.',
     kind: 'text',
-    default: 'claude-sonnet-5-5',
+    default: 'claude-sonnet-5-6',
     group: MODEL_GROUPS_META.models,
     options: MODEL_OPTIONS,
     allowCustom: true
@@ -909,7 +909,7 @@ export const MODEL_FIELDS: SettingsFieldDefinition<keyof ModelSettings>[] = [
     label: 'Maintenance model',
     description: 'Model used for maintenance operations (consolidation, conflicts, currentness, global promotion, warning synthesis).',
     kind: 'text',
-    default: 'claude-sonnet-5-5',
+    default: 'claude-sonnet-5-6',
     group: MODEL_GROUPS_META.models,
     options: MODEL_OPTIONS,
     allowCustom: true
@@ -919,7 +919,7 @@ export const MODEL_FIELDS: SettingsFieldDefinition<keyof ModelSettings>[] = [
     label: 'Review model',
     description: 'Model used for injection, extraction, and maintenance reviews.',
     kind: 'text',
-    default: 'claude-opus-5-5',
+    default: 'claude-opus-5-6',
     group: MODEL_GROUPS_META.models,
     options: MODEL_OPTIONS,
     allowCustom: true
@@ -929,7 +929,7 @@ export const MODEL_FIELDS: SettingsFieldDefinition<keyof ModelSettings>[] = [
     label: 'Chat model',
     description: 'Model used for the dashboard chat assistant.',
     kind: 'text',
-    default: 'claude-opus-5-5',
+    default: 'claude-opus-5-6',
     group: MODEL_GROUPS_META.models,
     options: MODEL_OPTIONS,
     allowCustom: true

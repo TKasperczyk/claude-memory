@@ -69,7 +69,7 @@ describe('model capabilities', () => {
       tool_choice: { type: 'tool', name: 'emit' },
       max_tokens: 1200
     })
-    for (const model of ['claude-opus-5-5', 'claude-sonnet-5-5']) {
+    for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
       expect(buildToolCallParams(model, 'emit', 1200)).toEqual({
         tool_choice: { type: 'auto' },
         max_tokens: 17200
@@ -79,7 +79,7 @@ describe('model capabilities', () => {
   })
 
   it('sends effort to adaptive models and the one budget model that accepts it', () => {
-    for (const model of ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-4-5-20251101']) {
+    for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-4-5-20251101']) {
       expect(supportsEffort(model)).toBe(true)
     }
     for (const model of ['claude-haiku-4-5-20251001', 'claude-sonnet-4-5-20250929']) {
