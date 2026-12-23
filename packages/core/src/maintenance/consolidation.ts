@@ -14,6 +14,7 @@ import {
 import { resolveProject } from '../records.js'
 import { buildRecordSnippet } from '../shared.js'
 import type { MaintenanceSettings, MemoryRecord, RecordType } from '../types.js'
+import { validateMaintenanceCompletion } from './completion.js'
 import { markDeprecatedCore } from './operations.js'
 import {
   CONSOLIDATION_VERIFICATION_MAX_TOKENS,
@@ -394,7 +395,7 @@ export async function consolidateClusterCore(
     || delta.usageDelta > 0
     || delta.lastUsed > (keeper.lastUsed ?? 0)
   ) {
-    await store.incrementCounters([{
+    const updated = await store.incrementCounters([{
       id: keeper.id,
       ...(delta.successDelta > 0 ? { successDelta: delta.successDelta } : {}),
       ...(delta.failureDelta > 0 ? { failureDelta: delta.failureDelta } : {}),
@@ -402,15 +403,17 @@ export async function consolidateClusterCore(
       ...(delta.usageDelta > 0 ? { usageDelta: delta.usageDelta } : {}),
       ...(delta.lastUsed > 0 ? { lastUsed: delta.lastUsed } : {})
     }])
+    if (!updated) throw new Error(`Failed to persist consolidation counters for ${keeper.id}`)
   }
 
   const deprecatedIds: string[] = []
   const reasonPrefix = options.deprecationReasonPrefix ?? 'consolidation'
   for (const record of others) {
-    await markDeprecatedCore(record.id, store, {
+    const updated = await markDeprecatedCore(record.id, store, {
       supersedingRecordId: keeper.id,
       reason: `${reasonPrefix}:merged-into:${keeper.id}`
     }, options.clock)
+    if (!updated) throw new Error(`Consolidation member no longer exists: ${record.id}`)
     deprecatedIds.push(record.id)
   }
 
@@ -433,6 +436,9 @@ export function getUsageRatio(record: MemoryRecord): number {
 }
 
 export function pickConsolidationFallback(cluster: MemoryRecord[]): ConsolidationVerificationResult {
+  const reason = 'fallback: best by type, usage, and recency'
+  if (cluster.length < 2) return { shouldMerge: false, reason }
+
   const sorted = [...cluster].sort((a, b) => {
     const typeDiff = (CROSS_TYPE_PRIORITY[b.type] ?? 0) - (CROSS_TYPE_PRIORITY[a.type] ?? 0)
     if (typeDiff !== 0) return typeDiff
@@ -447,8 +453,9 @@ export function pickConsolidationFallback(cluster: MemoryRecord[]): Consolidatio
     return (b.timestamp ?? 0) - (a.timestamp ?? 0)
   })
 
-  const keeper = sorted[0]
-  return { shouldMerge: true, keptId: keeper.id, reason: 'fallback: best by type, usage, and recency' }
+  const keptId = sorted[0].id
+  const mergedIds = cluster.filter(record => record.id !== keptId).map(record => record.id)
+  return { shouldMerge: true, keptId, reason, mergeGroups: [{ keptId, mergedIds, reason }] }
 }
 
 export function buildConsolidationVerificationInput(
@@ -477,98 +484,74 @@ export function buildConsolidationVerificationInput(
 }
 
 export function coerceConsolidationVerification(value: unknown): ConsolidationVerificationResult | null {
-  if (!isPlainObject(value)) return null
+  if (!isPlainObject(value) || !Array.isArray(value.mergeGroups)) return null
   const reason = typeof value.reason === 'string' ? value.reason.trim() : ''
   if (!reason) return null
 
-  if (Array.isArray(value.mergeGroups)) {
-    const mergeGroups: ConsolidationMergeGroup[] = []
-    for (const group of value.mergeGroups) {
-      if (!isPlainObject(group)) continue
-      const keptId = typeof group.keptId === 'string' ? group.keptId.trim() : ''
-      const mergedIds = Array.isArray(group.mergedIds)
-        ? (group.mergedIds as unknown[])
-            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-            .map(id => id.trim())
-        : []
-      const groupReason = typeof group.reason === 'string' ? group.reason.trim() : reason
+  const mergeGroups: ConsolidationMergeGroup[] = []
+  const claimed = new Set<string>()
+  for (const group of value.mergeGroups) {
+    if (!isPlainObject(group)) return null
+    const keptId = typeof group.keptId === 'string' ? group.keptId.trim() : ''
+    const groupReason = typeof group.reason === 'string' ? group.reason.trim() : ''
+    const mergedIds = asStringArray(group.mergedIds, { trim: true, filterEmpty: true })
+    if (!keptId || !groupReason || !Array.isArray(group.mergedIds)
+      || mergedIds.length === 0 || mergedIds.length !== group.mergedIds.length) {
+      return null
+    }
+    const ids = new Set([keptId, ...mergedIds])
+    if (ids.size !== mergedIds.length + 1) return null
+    for (const id of ids) {
+      if (claimed.has(id)) return null
+      claimed.add(id)
+    }
 
-      let synthesizedFields: Record<string, SynthesizedFieldValue> | undefined
-      let synthesisRequested = false
-      const droppedSynthesisFields: string[] = []
-      if (isPlainObject(group.synthesizedFields)) {
-        const rawEntries = Object.entries(group.synthesizedFields as Record<string, unknown>)
-        if (rawEntries.length > 0) synthesisRequested = true
-        const fields: Record<string, SynthesizedFieldValue> = {}
-        for (const [key, val] of rawEntries) {
-          if (typeof val === 'string' && val.trim().length > 0) {
-            fields[key] = val.trim()
-          } else if (Array.isArray(val)) {
-            const cleaned = asStringArray(val, { trim: true, filterEmpty: true })
-            if (cleaned.length > 0 && cleaned.length === val.length) {
-              fields[key] = cleaned
-            } else {
-              droppedSynthesisFields.push(key)
-            }
+    let synthesizedFields: Record<string, SynthesizedFieldValue> | undefined
+    let synthesisRequested = false
+    const droppedSynthesisFields: string[] = []
+    if (group.synthesizedFields !== undefined) {
+      if (!isPlainObject(group.synthesizedFields)) return null
+      const rawEntries = Object.entries(group.synthesizedFields)
+      if (rawEntries.length > 0) synthesisRequested = true
+      const fields: Record<string, SynthesizedFieldValue> = {}
+      for (const [key, val] of rawEntries) {
+        if (typeof val === 'string' && val.trim().length > 0) {
+          fields[key] = val.trim()
+        } else if (Array.isArray(val)) {
+          const cleaned = asStringArray(val, { trim: true, filterEmpty: true })
+          if (cleaned.length > 0 && cleaned.length === val.length) {
+            fields[key] = cleaned
           } else {
             droppedSynthesisFields.push(key)
           }
+        } else {
+          droppedSynthesisFields.push(key)
         }
-        if (Object.keys(fields).length > 0) synthesizedFields = fields
       }
-
-      const cleanMergedIds = [...new Set(mergedIds.filter(id => id !== keptId))]
-      if (keptId && cleanMergedIds.length > 0) {
-        mergeGroups.push({
-          keptId,
-          mergedIds: cleanMergedIds,
-          reason: groupReason,
-          synthesizedFields,
-          ...(synthesisRequested ? { synthesisRequested: true } : {}),
-          ...(droppedSynthesisFields.length > 0 ? { droppedSynthesisFields } : {})
-        })
-      }
+      if (Object.keys(fields).length > 0) synthesizedFields = fields
     }
 
-    const claimed = new Set<string>()
-    const validGroups = mergeGroups.filter(group => {
-      const ids = [group.keptId, ...group.mergedIds]
-      if (ids.some(id => claimed.has(id))) return false
-      for (const id of ids) claimed.add(id)
-      return true
+    mergeGroups.push({
+      keptId,
+      mergedIds,
+      reason: groupReason,
+      synthesizedFields,
+      ...(synthesisRequested ? { synthesisRequested: true } : {}),
+      ...(droppedSynthesisFields.length > 0 ? { droppedSynthesisFields } : {})
     })
-
-    const shouldMerge = validGroups.length > 0
-    return {
-      shouldMerge,
-      keptId: validGroups[0]?.keptId,
-      reason,
-      mergeGroups: shouldMerge ? validGroups : undefined
-    }
   }
 
-  const shouldMerge = typeof value.shouldMerge === 'boolean' ? value.shouldMerge : null
-  const keptId = typeof value.keptId === 'string' ? value.keptId.trim() : ''
-  if (shouldMerge === null) return null
-  if (shouldMerge && !keptId) return null
-  return { shouldMerge, keptId: keptId || undefined, reason }
+  const shouldMerge = mergeGroups.length > 0
+  return {
+    shouldMerge,
+    keptId: mergeGroups[0]?.keptId,
+    reason,
+    mergeGroups: shouldMerge ? mergeGroups : undefined
+  }
 }
 
-export function resolveMergeGroups(
-  verification: ConsolidationVerificationResult,
-  clusterRecords: MemoryRecord[]
-): ConsolidationMergeGroup[] {
-  if (verification.mergeGroups && verification.mergeGroups.length > 0) {
-    return verification.mergeGroups
-  }
-  if (verification.keptId) {
-    return [{
-      keptId: verification.keptId,
-      mergedIds: clusterRecords.filter(r => r.id !== verification.keptId).map(r => r.id),
-      reason: verification.reason
-    }]
-  }
-  return []
+export function resolveMergeGroups(verification: ConsolidationVerificationResult): ConsolidationMergeGroup[] {
+  return verification.mergeGroups ?? []
 }
 
 export async function llmVerifyConsolidationCore(
@@ -585,7 +568,7 @@ export async function llmVerifyConsolidationCore(
   const clock = options.clock ?? systemClock
   const crossType = options.crossType ?? false
   const payload = JSON.stringify(buildConsolidationVerificationInput(cluster, crossType), null, 2)
-  const { toolInput } = await completeWithTool({
+  const { response, toolInput } = await completeWithTool({
     llm,
     model: options.model,
     maxTokens: Math.min(CONSOLIDATION_VERIFICATION_MAX_TOKENS, options.maxTokens),
@@ -600,23 +583,18 @@ export async function llmVerifyConsolidationCore(
     }
   })
 
-  if (!toolInput) {
-    throw new Error('Consolidation verification tool call missing in response.')
-  }
-
-  const parsed = coerceConsolidationVerification(toolInput)
-  if (!parsed) {
-    throw new Error('Consolidation verification response invalid or incomplete.')
-  }
+  const parsed = validateMaintenanceCompletion(response, {
+    operation: crossType ? 'cross-type-consolidation' : 'consolidation',
+    model: options.model,
+    records: cluster
+  }, toolInput, coerceConsolidationVerification)
 
   if (parsed.shouldMerge) {
     const validIds = new Set(cluster.map(record => record.id))
-    const allReferencedIds = parsed.mergeGroups
-      ? parsed.mergeGroups.flatMap(g => [g.keptId, ...g.mergedIds])
-      : parsed.keptId ? [parsed.keptId] : []
+    const allReferencedIds = resolveMergeGroups(parsed).flatMap(group => [group.keptId, ...group.mergedIds])
     for (const id of allReferencedIds) {
       if (!validIds.has(id)) {
-        throw new Error(`Consolidation verification response referenced an unknown record: ${id}`)
+        throw new Error(`Consolidation verification response referenced an unknown record: ${id} (stopReason=${response.stopReason ?? 'unknown'})`)
       }
     }
   }

@@ -12,6 +12,7 @@ import {
 import { getRecordEvidenceTimestamp } from '../records.js'
 import { buildCandidateRecord, buildRecordSnippet, truncateSnippet } from '../shared.js'
 import type { MaintenanceCandidateGroup, MaintenanceSettings, MemoryRecord } from '../types.js'
+import { MaintenanceRefusal, validateMaintenanceCompletion } from './completion.js'
 import { markDeprecatedCore } from './operations.js'
 import {
   CONFLICT_ADJUDICATION_MAX_TOKENS,
@@ -20,6 +21,7 @@ import {
   buildGeneralizationInput
 } from './prompts.js'
 import { fetchRecordsFromStore } from './scans.js'
+import { toErrorMessage } from './runners/shared.js'
 
 export interface ConflictPair {
   newRecord: MemoryRecord
@@ -141,7 +143,7 @@ export async function resolveConflictWithLLMCore(
 ): Promise<ConflictAdjudicationVerdict> {
   const clock = options.clock ?? systemClock
   const payload = JSON.stringify(buildConflictAdjudicationInput(pair), null, 2)
-  const { toolInput } = await completeWithTool({
+  const { response, toolInput } = await completeWithTool({
     llm,
     model: options.model,
     maxTokens: Math.min(CONFLICT_ADJUDICATION_MAX_TOKENS, options.maxTokens),
@@ -156,16 +158,11 @@ export async function resolveConflictWithLLMCore(
     }
   })
 
-  if (!toolInput) {
-    throw new Error('Conflict adjudication tool call missing in response.')
-  }
-
-  const verdict = coerceConflictVerdict(toolInput)
-  if (!verdict) {
-    throw new Error('Conflict adjudication response invalid or incomplete.')
-  }
-
-  return verdict
+  return validateMaintenanceCompletion(response, {
+    operation: 'conflict-resolution',
+    model: options.model,
+    records: [pair.newRecord, pair.existingRecord]
+  }, toolInput, coerceConflictVerdict)
 }
 
 export interface RunConflictResolutionDeps {
@@ -207,6 +204,7 @@ export async function runConflictResolutionCore(
   let deprecatedNew = 0
   let keptBoth = 0
   let processed = 0
+  let refused = 0
   let errors = 0
 
   try {
@@ -284,30 +282,27 @@ export async function runConflictResolutionCore(
         const reason = supersedingRecordId
           ? `conflict-resolution:superseded-by:${supersedingRecordId}`
           : `conflict-resolution:${String(action.details?.verdict ?? 'deprecate')}`
-        let updatedRecord = false
         try {
-          updatedRecord = await markDeprecatedCore(
+          const updatedRecord = await markDeprecatedCore(
             action.recordId,
             deps.store,
             supersedingRecordId ? { supersedingRecordId, reason } : { reason },
             clock
           )
+          if (!updatedRecord) throw new Error('Record no longer exists')
         } catch (error) {
           errors += 1
           failedNewIds.add(currentNewId)
-          const message = error instanceof Error ? error.message : String(error)
-          log.warn(`Skipping conflict action for ${action.recordId}: ${message}`)
+          log.warn(`Skipping conflict action for ${action.recordId}: ${toErrorMessage(error)}`)
           writeFailed = true
           break
         }
-        if (updatedRecord) {
-          actions.push(action)
-          deprecatedIds.add(action.recordId)
-          if (action.recordId === currentNewId) {
-            deprecatedNew += 1
-          } else {
-            deprecatedExisting += 1
-          }
+        actions.push(action)
+        deprecatedIds.add(action.recordId)
+        if (action.recordId === currentNewId) {
+          deprecatedNew += 1
+        } else {
+          deprecatedExisting += 1
         }
       }
       if (!writeFailed) {
@@ -395,8 +390,14 @@ export async function runConflictResolutionCore(
           } else {
             pendingKeptBoth += 1
           }
-        } catch {
+        } catch (error) {
+          if (error instanceof MaintenanceRefusal) {
+            refused += 1
+            log.warn(error.message)
+            continue
+          }
           errors += 1
+          log.warn(`Conflict pair ${newId}/${pair.existingRecord.id} failed: ${toErrorMessage(error)}`)
           failedNewIds.add(newId)
           pendingActions = []
           pendingKeptBoth = 0
@@ -424,6 +425,7 @@ export async function runConflictResolutionCore(
         processed = await deps.store.patchMany(idsToMark, { lastConflictCheck: checkedAt })
         const failed = Math.max(0, idsToMark.length - processed)
         if (failed > 0) {
+          errors += failed
           log.warn(`Failed to mark ${failed} records`)
         }
       }
@@ -431,19 +433,19 @@ export async function runConflictResolutionCore(
 
     log.info(`Conflict resolution complete: ${processed} records processed, ${errors} errors`)
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
+    errors += 1
     log.error('Conflict resolution failed', error)
     return {
       actions,
-      summary: { candidates, pairs, checked, deprecatedExisting, deprecatedNew, keptBoth, processed, errors },
+      summary: { candidates, pairs, checked, deprecatedExisting, deprecatedNew, keptBoth, processed, refused, errors },
       candidates: candidateGroups,
-      error: message
+      error: toErrorMessage(error)
     }
   }
 
   return {
     actions,
-    summary: { candidates, pairs, checked, deprecatedExisting, deprecatedNew, keptBoth, processed, errors },
+    summary: { candidates, pairs, checked, deprecatedExisting, deprecatedNew, keptBoth, processed, refused, errors },
     candidates: candidateGroups
   }
 }

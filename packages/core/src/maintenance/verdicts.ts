@@ -118,7 +118,7 @@ export interface CurrentnessNoChangeVerdict {
 }
 
 export const CONSOLIDATION_VERIFIER_POLICY_VERSION = 'consolidation-verifier-v1'
-export const CURRENTNESS_VERIFIER_POLICY_VERSION = 'currentness-verifier-v1'
+export const CURRENTNESS_VERIFIER_POLICY_VERSION = 'currentness-verifier-v2'
 
 const ORDER_INSENSITIVE_ID_ARRAY_KEYS = new Set(['sourceRecordIds'])
 

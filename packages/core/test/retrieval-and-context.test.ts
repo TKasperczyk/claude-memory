@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   CONTEXT_PREAMBLE,
   DEFAULT_RETRIEVAL_SETTINGS,
@@ -868,6 +868,10 @@ describe('retrieval scoring, MMR, suppression & context', () => {
     expect(tool1).toEqual(tool5)
     expect(tool5).toEqual(tool18)
     const props = (tool18.input_schema.properties as Record<string, any>)
+    expect(Object.keys(props)).toEqual(['briefCheck', 'selectedIndices'])
+    expect(props.briefCheck.description).toBe(
+      'Terse check (<=12 words): USER_PROMPT target + new-value/already-in-prompt/mismatch/bare-followup/runtime-setting reason.'
+    )
     expect(props.abstainReason).toBeUndefined()
     expect(props.selectedIndices.items.maximum).toBe(MAX_RERANK_TOOL_CANDIDATE_INDEX)
     expect(buildRerankTool(150, 3).input_schema.properties).toMatchObject({
@@ -886,8 +890,8 @@ describe('retrieval scoring, MMR, suppression & context', () => {
       }
     } as unknown as MemoryStore
 
-    const llm: LlmTransport = {
-      complete: async () => ({
+    const llm = {
+      complete: vi.fn<LlmTransport['complete']>(async () => ({
         toolUse: {
           name: 'emit_reranked_memories',
           // Index 50 is within tool schema maximum (99) but out of pool bounds -> locally ignored
@@ -895,7 +899,7 @@ describe('retrieval scoring, MMR, suppression & context', () => {
         },
         servingToken: 'fallback-pool',
         usage: { inputTokens: 120, outputTokens: 28, cacheCreationInputTokens: 0, cacheReadInputTokens: 90 }
-      })
+      }))
     }
 
     const res = await retrieveContextCore(
@@ -919,6 +923,17 @@ describe('retrieval scoring, MMR, suppression & context', () => {
       }
     )
 
+    expect(llm.complete).toHaveBeenCalledTimes(1)
+    const [[request]] = llm.complete.mock.calls
+    const prompt = Array.isArray(request.system) ? request.system[0].text : request.system
+    expect(request.maxTokens).toBe(256)
+    const rule4 = prompt.slice(prompt.indexOf('4. Strict entity'), prompt.indexOf('5. Hard rule'))
+    expect(rule4).toContain('information ALREADY stated in USER_PROMPT')
+    expect(rule4).toContain('a selected memory must add concrete NEW information not already in the prompt')
+    expect(rule4).toContain('keep applicable operational/safety warnings even if the prompt names the action')
+    expect(prompt).not.toMatch(/Incremental value:|Conditional warnings:/)
+    expect(prompt).toContain('6. Never pad results')
+    expect(prompt).toContain('7. Output ONLY via the tool')
     expect(res.results.map(r => r.record.id)).toEqual(['r0'])
     expect(res.telemetry?.servingToken).toBe('fallback-pool')
     expect(res.telemetry?.remainingBudgetMs).toBe(2500)

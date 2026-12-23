@@ -15,7 +15,7 @@ import type { HybridSearchResult, MemoryRecord, TokenUsage } from './types.js'
 
 const TOOL_NAME = 'emit_reranked_memories'
 const DEFAULT_RERANK_MODEL = 'claude-haiku-5-5'
-const RERANK_MAX_TOKENS = 160
+const RERANK_MAX_TOKENS = 256
 export const MAX_RERANK_TOOL_CANDIDATE_INDEX = 99
 export const MAX_RERANK_CONTEXT_TURNS = 4
 export const MAX_RERANK_TURN_CHARS = 500
@@ -53,7 +53,7 @@ Strict precision & abstention rules:
    - Only share superficial vocabulary or mention the same repo/tool without helping the specific request or pasted failure/log.
    - Belong to a different project and describe project-local details unrelated to the current project.
    - Duplicate another selected candidate (pick only the single most complete/recent one).
-   - State obvious general programming facts or outdated one-off status notes.
+   - State obvious general programming facts, outdated one-off status notes, or information ALREADY stated in USER_PROMPT (do NOT select memories that merely repeat/paraphrase the project vision, product goal, assigned scope/constraints, or bug/task description already given in USER_PROMPT - a selected memory must add concrete NEW information not already in the prompt; keep applicable operational/safety warnings even if the prompt names the action).
 5. Hard rule on mutable runtime settings (speed/service tier, model defaults, reasoning effort, quota throttling, concurrency limits) - live config and current directives govern mutable defaults, never historical memories:
    - ALWAYS REJECT any candidate (including a [critical] warning or an otherwise matching procedure) that tells the assistant to force, default to, or avoid a mutable runtime setting when USER_PROMPT did not ask to override it (for example, any rule/step telling agents to pass a default speed tier or throttle quota when the user didn't name one).
    - ALWAYS REJECT any runtime-setting warning or default-speed rule when USER_PROMPT already explicitly names the setting/tier it wants (an "unless explicitly requested" rule adds zero value once the user already requested it).
@@ -140,7 +140,7 @@ export function buildRerankTool(maxCandidateIndex: number, maxRecords: number): 
       properties: {
         briefCheck: {
           type: 'string',
-          description: 'Terse check (<=12 words): USER_PROMPT target + match/mismatch/bare-followup/runtime-setting reason.'
+          description: 'Terse check (<=12 words): USER_PROMPT target + new-value/already-in-prompt/mismatch/bare-followup/runtime-setting reason.'
         },
         selectedIndices: {
           type: 'array',

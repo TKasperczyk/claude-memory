@@ -1174,7 +1174,10 @@ describe('maintenance-scheduler.ts — staggered per-namespace 1024-dim maintena
     }
   })
 
-  it('sets hasErrors=true and persists has_errors=1 when an operation records item-level LLM errors without throwing fatally', async () => {
+  it('persists hasErrors=false for explicit refusals', () => assertMaintenanceRunErrorPersistence(false))
+  it('persists hasErrors=true for retryable transport failures', () => assertMaintenanceRunErrorPersistence(true))
+
+  async function assertMaintenanceRunErrorPersistence(hasErrors: boolean) {
     const root = makeTempDir()
     const now = 6_000_000
     const clock = { now: () => now }
@@ -1227,7 +1230,11 @@ describe('maintenance-scheduler.ts — staggered per-namespace 1024-dim maintena
         },
         llm: {
           async complete() {
-            throw new Error('Anthropic proxy HTTP 503: No tokens available in pool')
+            if (hasErrors) throw new Error('Anthropic proxy HTTP 503: No tokens available in pool')
+            return {
+              stopReason: 'refusal',
+              usage: { inputTokens: 10, outputTokens: 2, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 }
+            }
           }
         },
         clock,
@@ -1240,19 +1247,19 @@ describe('maintenance-scheduler.ts — staggered per-namespace 1024-dim maintena
         })
         expect(run).not.toBeNull()
         const consolidation = run!.results.find(r => r.operation === 'consolidation')
-        expect(consolidation?.summary?.errors).toBeGreaterThan(0)
-        expect(run!.hasErrors).toBe(true)
+        expect(consolidation?.summary).toMatchObject({ refused: Number(!hasErrors), errors: Number(hasErrors) })
+        expect(run!.hasErrors).toBe(hasErrors)
 
         const persistedRow = pool
           .getDb(ns)
           .query<{ has_errors: number }, [string]>('SELECT has_errors FROM maintenance_runs WHERE run_id = ?')
           .get(run!.runId)
-        expect(persistedRow?.has_errors).toBe(1)
+        expect(persistedRow?.has_errors).toBe(Number(hasErrors))
       } finally {
         await scheduler.stop()
       }
     } finally {
       pool.closeAll()
     }
-  })
+  }
 })

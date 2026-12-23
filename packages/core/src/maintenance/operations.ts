@@ -31,11 +31,10 @@ import {
   WARNING_SYNTHESIS_MAX_TOKENS,
   WARNING_SYNTHESIS_PROMPT,
   WARNING_SYNTHESIS_TOOL,
-  WARNING_SYNTHESIS_TOOL_NAME,
-  buildGeneralizationInput,
-  coerceBoolean,
-  extractJsonObject
+  buildGeneralizationInput
 } from './prompts.js'
+import { MaintenanceRefusal, validateMaintenanceCompletion } from './completion.js'
+import { toErrorMessage } from './runners/shared.js'
 import { fetchRecordsFromStore } from './scans.js'
 
 export const GLOBAL_PROMOTION_MIN_CONFIDENCE = 'medium'
@@ -164,40 +163,48 @@ export async function checkGlobalPromotionCore(
     usage: response.usage
   })
 
-  return parseGlobalPromotionResponse(response.text ?? '')
+  return validateMaintenanceCompletion(response, {
+    operation: 'global-promotion',
+    model: options.model,
+    records: [record]
+  }, response.text, parseGlobalPromotionResponse, 'promotion response text')
 }
 
-export function parseGlobalPromotionResponse(rawText: string): GlobalPromotionResult {
-  const parsed = extractJsonObject(rawText)
-  if (!isPlainObject(parsed)) {
-    return { shouldPromote: false, confidence: 'low', reason: 'invalid-json' }
+export function parseGlobalPromotionResponse(rawText: string): GlobalPromotionResult | null {
+  const text = rawText.trim()
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(text)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(fenced?.[1] ?? text)
+  } catch {
+    return null
   }
-
-  const shouldPromote = coerceBoolean(parsed.shouldPromote)
+  if (!isPlainObject(parsed) || typeof parsed.shouldPromote !== 'boolean') return null
   const confidence = parseConfidence(parsed.confidence)
-  const reason = typeof parsed.reason === 'string' ? parsed.reason.trim() : undefined
+  const reason = typeof parsed.reason === 'string' ? parsed.reason.trim() : ''
+  if (!confidence || !reason) return null
 
   return {
-    shouldPromote,
+    shouldPromote: parsed.shouldPromote,
     confidence,
-    ...(reason ? { reason } : {})
+    reason
   }
 }
 
-function parseConfidence(value: unknown): 'high' | 'medium' | 'low' {
+function parseConfidence(value: unknown): GlobalPromotionResult['confidence'] | null {
   if (typeof value === 'string') {
     const normalized = value.trim().toLowerCase()
     if (normalized === 'high' || normalized === 'medium' || normalized === 'low') {
       return normalized
     }
   }
-  return 'low'
+  return null
 }
 
 export function isConfidenceSufficient(actual: string, minimum: string): boolean {
   const ranks = { low: 0, medium: 1, high: 2 }
-  const actualRank = ranks[parseConfidence(actual)]
-  const minimumRank = ranks[parseConfidence(minimum)]
+  const actualRank = ranks[parseConfidence(actual) ?? 'low']
+  const minimumRank = ranks[parseConfidence(minimum) ?? 'low']
   return actualRank >= minimumRank
 }
 
@@ -304,7 +311,7 @@ export async function synthesizeWarningCore(
     }))
   }, null, 2)
 
-  const { toolInput } = await completeWithTool({
+  const { response, toolInput } = await completeWithTool({
     llm,
     model: options.model,
     maxTokens: Math.min(WARNING_SYNTHESIS_MAX_TOKENS, options.maxTokens),
@@ -319,23 +326,24 @@ export async function synthesizeWarningCore(
     }
   })
 
-  if (!toolInput) {
-    return { warning: null, sourceRecordIds, reason: 'no-tool-response' }
-  }
-
-  const parsed = toolInput as { warning: unknown }
-  if (!parsed.warning || typeof parsed.warning !== 'object') {
+  const { warning: fields } = validateMaintenanceCompletion(response, {
+    operation: 'warning-synthesis',
+    model: options.model,
+    records: candidate.records
+  }, toolInput, input => {
+    if (!isPlainObject(input)) return null
+    const warning = input.warning
+    if (warning === null) return { warning: null }
+    if (!isPlainObject(warning)) return null
+    const avoid = typeof warning.avoid === 'string' ? warning.avoid.trim() : ''
+    const useInstead = typeof warning.useInstead === 'string' ? warning.useInstead.trim() : ''
+    const reason = typeof warning.reason === 'string' ? warning.reason.trim() : ''
+    const severity = coerceSeverityValue(warning.severity)
+    if (!avoid || !useInstead || !reason || !severity) return null
+    return { warning: { avoid, useInstead, reason, severity } }
+  })
+  if (!fields) {
     return { warning: null, sourceRecordIds, reason: 'no-pattern-found' }
-  }
-
-  const w = parsed.warning as Record<string, unknown>
-  const avoid = typeof w.avoid === 'string' ? w.avoid.trim() : ''
-  const useInstead = typeof w.useInstead === 'string' ? w.useInstead.trim() : ''
-  const reason = typeof w.reason === 'string' ? w.reason.trim() : ''
-  const severity = coerceSeverityValue(w.severity)
-
-  if (!avoid || !useInstead || !reason || !severity) {
-    return { warning: null, sourceRecordIds, reason: 'invalid-warning-fields' }
   }
 
   const firstRecord = candidate.records[0]
@@ -347,10 +355,7 @@ export async function synthesizeWarningCore(
   const warning: WarningRecord = {
     id: ids.nextId(),
     type: 'warning',
-    avoid,
-    useInstead,
-    reason,
-    severity,
+    ...fields,
     sourceRecordIds,
     synthesizedAt: nowMs,
     createdAt: nowMs,
@@ -418,6 +423,7 @@ export async function runWarningSynthesisCore(
   let candidates = 0
   let created = 0
   let skipped = 0
+  let refused = 0
   let errors = 0
 
   const candidateList = await findWarningCandidatesCore(deps.store, maintenance, {
@@ -441,6 +447,7 @@ export async function runWarningSynthesisCore(
     const batch = candidateList.slice(i, i + maintenance.warningSynthesisBatchSize)
 
     for (const candidate of batch) {
+      const sourceRecordIds = candidate.records.map(record => record.id)
       try {
         const result = await synthesizeWarningCore(candidate, deps.llm, deps.ids, {
           model: deps.model,
@@ -449,88 +456,64 @@ export async function runWarningSynthesisCore(
           tokenUsage: deps.tokenUsage
         })
 
-        if (!dryRun && result.sourceRecordIds.length > 0) {
-          const checkedAt = clock.now()
-          let patchedCount = 0
-          try {
-            patchedCount = await deps.store.patchMany(result.sourceRecordIds, {
-              lastWarningSynthesisCheck: checkedAt
-            })
-          } catch (error) {
-            console.error('[claude-memory] Failed to mark warning synthesis check:', error)
-            patchedCount = 0
-          }
-          const failedCount = Math.max(0, result.sourceRecordIds.length - patchedCount)
-          if (failedCount > 0) {
-            errors += 1
-            actions.push({
-              type: 'update',
-              snippet: truncateSnippet(result.sourceRecordIds.join(', ')),
-              reason: `skipped: failed to mark ${failedCount} source record${failedCount === 1 ? '' : 's'}`,
-              details: { sourceRecordIds: result.sourceRecordIds }
-            })
-            continue
-          }
-        }
-
         if (!result.warning) {
           skipped += 1
           actions.push({
             type: 'update',
-            snippet: truncateSnippet(result.sourceRecordIds.join(', ')),
+            snippet: truncateSnippet(sourceRecordIds.join(', ')),
             reason: `skipped: ${result.reason ?? 'no warning generated'}`,
-            details: { sourceRecordIds: result.sourceRecordIds }
-          })
-          continue
-        }
-
-        const warningDedupThreshold = offsetSimilarityThreshold(
-          maintenance.warningClusterSimilarityThreshold,
-          0.10
-        )
-        const duplicate = await findSimilarWarningCore(
-          result.warning,
-          deps.store,
-          deps.embedder,
-          warningDedupThreshold
-        )
-        if (duplicate) {
-          const percent = Math.round(duplicate.similarity * 100)
-          skipped += 1
-          actions.push({
-            type: 'update',
-            snippet: truncateSnippet(result.warning.avoid),
-            reason: `skipped: similar warning exists (${percent}%)`,
-            details: { sourceRecordIds: result.sourceRecordIds }
-          })
-          continue
-        }
-
-        if (dryRun) {
-          created += 1
-          actions.push({
-            type: 'update',
-            snippet: truncateSnippet(result.warning.avoid),
-            reason: `warning: ${result.warning.avoid}`,
-            details: { sourceRecordIds: result.sourceRecordIds }
+            details: { sourceRecordIds }
           })
         } else {
-          await deps.store.insert(result.warning)
-          created += 1
-          actions.push({
-            type: 'update',
-            recordId: result.warning.id,
-            snippet: truncateSnippet(result.warning.avoid),
-            reason: `warning: ${result.warning.avoid}`,
-            details: { sourceRecordIds: result.sourceRecordIds }
-          })
+          const warningDedupThreshold = offsetSimilarityThreshold(maintenance.warningClusterSimilarityThreshold, 0.10)
+          const duplicate = await findSimilarWarningCore(result.warning, deps.store, deps.embedder, warningDedupThreshold)
+          if (duplicate) {
+            const percent = Math.round(duplicate.similarity * 100)
+            skipped += 1
+            actions.push({
+              type: 'update',
+              snippet: truncateSnippet(result.warning.avoid),
+              reason: `skipped: similar warning exists (${percent}%)`,
+              details: { sourceRecordIds }
+            })
+          } else {
+            if (!dryRun) await deps.store.insert(result.warning)
+            created += 1
+            actions.push({
+              type: 'update',
+              ...(!dryRun ? { recordId: result.warning.id } : {}),
+              snippet: truncateSnippet(result.warning.avoid),
+              reason: `warning: ${result.warning.avoid}`,
+              details: { sourceRecordIds }
+            })
+          }
         }
       } catch (error) {
-        errors += 1
-        console.error('[claude-memory] Warning synthesis failed:', error)
+        if (error instanceof MaintenanceRefusal) {
+          refused += 1
+          console.warn(error.message)
+        } else {
+          errors += 1
+          console.warn(`Warning synthesis failed for ${sourceRecordIds.join(', ')}: ${toErrorMessage(error)}`)
+          continue
+        }
+      }
+
+      if (!dryRun) {
+        try {
+          const patchedCount = await deps.store.patchMany(sourceRecordIds, {
+            lastWarningSynthesisCheck: clock.now()
+          })
+          if (patchedCount !== sourceRecordIds.length) {
+            throw new Error(`updated ${patchedCount}/${sourceRecordIds.length} source records`)
+          }
+        } catch (error) {
+          errors += 1
+          console.warn(`Warning synthesis check marker failed for ${sourceRecordIds.join(', ')}: ${toErrorMessage(error)}`)
+        }
       }
     }
   }
 
-  return { actions, summary: { candidates, created, skipped, errors }, candidates: candidateGroups }
+  return { actions, summary: { candidates, created, skipped, refused, errors }, candidates: candidateGroups }
 }

@@ -1,6 +1,7 @@
 import { systemClock, type Clock, type LlmTransport, type MemoryStore, type TokenUsageRecorder } from '../../ports.js'
 import { buildCandidateRecord } from '../../shared.js'
 import type { MaintenanceAction, MaintenanceCandidateGroup, MaintenanceSettings } from '../../types.js'
+import { MaintenanceRefusal } from '../completion.js'
 import {
   GLOBAL_PROMOTION_MIN_CONFIDENCE,
   checkGlobalPromotionCore,
@@ -8,7 +9,7 @@ import {
   promoteToGlobalCore
 } from '../operations.js'
 import { findGlobalCandidatesCore } from '../scans.js'
-import { applyActionWithDryRun, buildActionFromRecord, buildErrorResult, buildResult } from './shared.js'
+import { applyActionWithDryRun, buildActionFromRecord, buildErrorResult, buildResult, toErrorMessage } from './shared.js'
 import type { MaintenanceRunResult } from './types.js'
 
 export interface RunGlobalPromotionDeps {
@@ -32,6 +33,7 @@ export async function runGlobalPromotionCore(
   let checked = 0
   let promoted = 0
   let skippedRecent = 0
+  let refused = 0
   let errors = 0
 
   try {
@@ -57,7 +59,6 @@ export async function runGlobalPromotionCore(
     const batch = selectPromotionBatch(eligible, maintenance.globalPromotionBatchSize)
 
     for (const record of batch) {
-      checked += 1
       const checkedAt = clock.now()
 
       try {
@@ -67,6 +68,7 @@ export async function runGlobalPromotionCore(
           clock,
           tokenUsage: deps.tokenUsage
         })
+        checked += 1
         const confidenceOk = isConfidenceSufficient(result.confidence, GLOBAL_PROMOTION_MIN_CONFIDENCE)
         const detail = result.reason
           ? `confidence=${result.confidence} reason=${result.reason}`
@@ -86,23 +88,35 @@ export async function runGlobalPromotionCore(
             action,
             () => promoteToGlobalCore(record.id, deps.store)
           )
-          if (applied) {
-            promoted += 1
-          }
+          if (!applied) throw new Error('Failed to persist promotion')
+          promoted += 1
         }
+      } catch (error) {
+        if (error instanceof MaintenanceRefusal) {
+          refused += 1
+          console.warn(error.message)
+        } else {
+          errors += 1
+          console.warn(`Global promotion failed for ${record.id}: ${toErrorMessage(error)}`)
+          continue
+        }
+      }
 
-        if (!dryRun) {
-          await deps.store.patchMany([record.id], { lastGlobalCheck: checkedAt })
+      if (!dryRun) {
+        try {
+          const updated = await deps.store.patchMany([record.id], { lastGlobalCheck: checkedAt })
+          if (updated !== 1) throw new Error(`updated ${updated}/1 records`)
+        } catch (error) {
+          errors += 1
+          console.warn(`Global promotion check marker failed for ${record.id}: ${toErrorMessage(error)}`)
         }
-      } catch {
-        errors += 1
       }
     }
   } catch (error) {
-    return buildErrorResult(actions, { candidates, checked, promoted, skippedRecent, errors }, candidateGroups, error)
+    return buildErrorResult(actions, { candidates, checked, promoted, skippedRecent, refused, errors: errors + 1 }, candidateGroups, error)
   }
 
-  return buildResult(actions, { candidates, checked, promoted, skippedRecent, errors }, candidateGroups)
+  return buildResult(actions, { candidates, checked, promoted, skippedRecent, refused, errors }, candidateGroups)
 }
 
 export function selectPromotionBatch<T>(records: T[], batchSize: number): T[] {

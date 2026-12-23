@@ -14,13 +14,13 @@ import { getRecordEvidenceTimestamp } from '../../records.js'
 import { offsetSimilarityThreshold } from '../../settings-schema.js'
 import { buildCandidateRecord, buildRecordSnippet } from '../../shared.js'
 import type { DiscoveryRecord, MaintenanceCandidateGroup, MaintenanceSettings, MemoryRecord } from '../../types.js'
+import { MaintenanceRefusal, validateMaintenanceCompletion } from '../completion.js'
 import { markDeprecatedCore } from '../operations.js'
 import {
   CURRENTNESS_MAX_TOKENS,
   CURRENTNESS_PROMPT,
   CURRENTNESS_TOOL,
-  buildGeneralizationInput,
-  extractJsonObject
+  buildGeneralizationInput
 } from '../prompts.js'
 import { fetchRecordsFromStore, isValidEmbedding } from '../scans.js'
 import { applyActionWithDryRun, buildActionFromRecord, buildErrorResult, buildResult, toErrorMessage } from './shared.js'
@@ -98,6 +98,7 @@ export async function runCurrentnessCheckCore(
   let historical = 0
   let deprecated = 0
   let singletons = 0
+  let refused = 0
   let errors = 0
 
   const markCurrentnessChecked = async (records: DiscoveryRecord[], checkedAt: number): Promise<number> => {
@@ -155,6 +156,7 @@ export async function runCurrentnessCheckCore(
         })
       }
 
+      let checkedAt: number | undefined
       try {
         const cachedHit = deps.verdictCache
           ? await deps.verdictCache.loadCurrentnessNoChange(cluster.records, {
@@ -164,14 +166,7 @@ export async function runCurrentnessCheckCore(
           : false
         if (cachedHit) {
           cachedHits += 1
-          historical += cluster.records.length
-          if (!dryRun) {
-            const failed = await markCurrentnessChecked(cluster.records, clock.now())
-            if (failed > 0) {
-              errors += failed
-              log.warn(`Currentness cluster ${cluster.id}: failed to mark ${failed}/${cluster.records.length} cached records as checked`)
-            }
-          }
+          checkedAt = clock.now()
           continue
         }
 
@@ -182,7 +177,7 @@ export async function runCurrentnessCheckCore(
           tokenUsage: deps.tokenUsage
         })
         checked += cluster.records.length
-        const checkedAt = clock.now()
+        const evaluatedAt = clock.now()
         let clusterDeprecated = 0
 
         for (const verdict of verdicts) {
@@ -197,11 +192,8 @@ export async function runCurrentnessCheckCore(
 
           const record = cluster.records.find(candidate => candidate.id === verdict.id)
           if (!record) continue
-          const supersedingRecordId = resolveCurrentnessSupersedingId(verdict, cluster.records)
-          if (!supersedingRecordId) {
-            historical += 1
-            continue
-          }
+          const supersedingRecordId = verdict.supersedingRecordId
+          if (!supersedingRecordId) throw new Error(`Missing superseding record for ${verdict.id}`)
 
           const action = buildActionFromRecord({
             type: 'deprecate',
@@ -222,25 +214,33 @@ export async function runCurrentnessCheckCore(
               supersedingRecordId
             }, clock)
           )
-          if (applied) {
-            deprecated += 1
-            clusterDeprecated += 1
-          }
+          if (!applied) throw new Error(`Currentness record no longer exists: ${record.id}`)
+          deprecated += 1
+          clusterDeprecated += 1
         }
 
-        if (!dryRun) {
-          if (clusterDeprecated === 0 && deps.verdictCache) {
-            await deps.verdictCache.saveCurrentnessNoChange(cluster.records, deps.model, checkedAt)
-          }
+        if (!dryRun && clusterDeprecated === 0 && deps.verdictCache) {
+          const saved = await deps.verdictCache.saveCurrentnessNoChange(cluster.records, deps.model, evaluatedAt)
+          if (!saved) throw new Error('Failed to persist currentness no-change verdict')
+        }
+        checkedAt = evaluatedAt
+      } catch (error) {
+        if (error instanceof MaintenanceRefusal) {
+          refused += 1
+          log.warn(error.message)
+          checkedAt = clock.now()
+        } else {
+          errors += 1
+          log.warn(`Currentness cluster ${cluster.id} failed: ${toErrorMessage(error)}`)
+        }
+      } finally {
+        if (!dryRun && checkedAt !== undefined) {
           const failed = await markCurrentnessChecked(cluster.records, checkedAt)
           if (failed > 0) {
             errors += failed
             log.warn(`Currentness cluster ${cluster.id}: failed to mark ${failed}/${cluster.records.length} records as checked`)
           }
         }
-      } catch (error) {
-        errors += 1
-        log.warn(`Currentness cluster ${cluster.id} failed: ${toErrorMessage(error)}`)
       }
     }
 
@@ -254,7 +254,7 @@ export async function runCurrentnessCheckCore(
   } catch (error) {
     return buildErrorResult(
       actions,
-      { candidates, clusters, singletons, checked, cachedHits, current, historical, deprecated, errors },
+      { candidates, clusters, singletons, checked, cachedHits, current, historical, deprecated, refused, errors },
       candidateGroups,
       error
     )
@@ -263,7 +263,7 @@ export async function runCurrentnessCheckCore(
   log.info(`Currentness check complete: ${deprecated} deprecated, ${historical} historical, ${current} current, ${cachedHits} cached, ${errors} errors`)
   return buildResult(
     actions,
-    { candidates, clusters, singletons, checked, cachedHits, current, historical, deprecated, errors },
+    { candidates, clusters, singletons, checked, cachedHits, current, historical, deprecated, refused, errors },
     candidateGroups
   )
 }
@@ -390,8 +390,11 @@ async function checkCurrentnessClusterCore(
     }
   })
 
-  const parsed = toolInput ?? extractJsonObject(response.text ?? '')
-  return coerceCurrentnessVerdicts(parsed, records)
+  return validateMaintenanceCompletion(response, {
+    operation: 'currentness-check',
+    model: options.model,
+    records
+  }, toolInput, input => coerceCurrentnessVerdicts(input, records))
 }
 
 export function buildCurrentnessInput(records: DiscoveryRecord[]): Record<string, unknown> {
@@ -406,38 +409,24 @@ export function buildCurrentnessInput(records: DiscoveryRecord[]): Record<string
   }
 }
 
-export function coerceCurrentnessVerdicts(value: unknown, records: DiscoveryRecord[]): CurrentnessVerdict[] {
-  const defaults = records.map(record => ({
-    id: record.id,
-    verdict: 'historical_useful' as const,
-    reason: 'No currentness verdict emitted.'
-  }))
-  if (!isPlainObject(value) || !Array.isArray(value.records)) return defaults
+export function coerceCurrentnessVerdicts(value: unknown, records: DiscoveryRecord[]): CurrentnessVerdict[] | null {
+  if (!isPlainObject(value) || !Array.isArray(value.records) || value.records.length !== records.length) return null
+  if (typeof value.reason !== 'string' || !value.reason.trim()) return null
 
   const recordIds = new Set(records.map(record => record.id))
   const byId = new Map<string, CurrentnessVerdict>()
   for (const entry of value.records) {
-    if (!isPlainObject(entry)) continue
+    if (!isPlainObject(entry)) return null
     const id = typeof entry.id === 'string' ? entry.id.trim() : ''
-    if (!recordIds.has(id)) continue
-
-    const verdict = coerceCurrentnessVerdict(entry.verdict)
-    const reason = typeof entry.reason === 'string' && entry.reason.trim()
-      ? entry.reason.trim()
-      : 'No reason provided.'
+    const verdict = entry.verdict
+    const reason = typeof entry.reason === 'string' ? entry.reason.trim() : ''
+    if (!recordIds.has(id) || byId.has(id) || !reason) return null
+    if (verdict !== 'current' && verdict !== 'historical_useful' && verdict !== 'superseded') return null
     const supersedingRecordId = typeof entry.supersedingRecordId === 'string'
       ? entry.supersedingRecordId.trim()
       : ''
 
     if (verdict === 'superseded') {
-      if (!recordIds.has(supersedingRecordId) || supersedingRecordId === id) {
-        byId.set(id, {
-          id,
-          verdict: 'historical_useful',
-          reason: 'Superseded verdict omitted a valid superseding record in the cluster.'
-        })
-        continue
-      }
       byId.set(id, { id, verdict, reason, supersedingRecordId })
       continue
     }
@@ -446,7 +435,7 @@ export function coerceCurrentnessVerdicts(value: unknown, records: DiscoveryReco
   }
 
   return sanitizeCurrentnessVerdicts(
-    defaults.map(defaultVerdict => byId.get(defaultVerdict.id) ?? defaultVerdict),
+    records.map(record => byId.get(record.id)!),
     records
   )
 }
@@ -454,75 +443,24 @@ export function coerceCurrentnessVerdicts(value: unknown, records: DiscoveryReco
 export function sanitizeCurrentnessVerdicts(
   verdicts: CurrentnessVerdict[],
   records: DiscoveryRecord[]
-): CurrentnessVerdict[] {
+): CurrentnessVerdict[] | null {
   const recordIds = new Set(records.map(record => record.id))
-  const supersedingById = new Map<string, string>()
+  const byId = new Map(verdicts.map(verdict => [verdict.id, verdict]))
+  const flattened: CurrentnessVerdict[] = []
 
   for (const verdict of verdicts) {
-    if (
-      verdict.verdict === 'superseded'
-      && verdict.supersedingRecordId
-      && verdict.supersedingRecordId !== verdict.id
-      && recordIds.has(verdict.supersedingRecordId)
-    ) {
-      supersedingById.set(verdict.id, verdict.supersedingRecordId)
+    const visited = new Set<string>()
+    let target = verdict
+    while (target.verdict === 'superseded') {
+      const nextId = target.supersedingRecordId
+      if (visited.has(target.id) || !nextId || !recordIds.has(nextId)) return null
+      const next = byId.get(nextId)
+      if (!next) return null
+      visited.add(target.id)
+      target = next
     }
+
+    flattened.push(target === verdict ? verdict : { ...verdict, supersedingRecordId: target.id })
   }
-
-  return verdicts.map(verdict => {
-    if (verdict.verdict !== 'superseded') return verdict
-
-    const initialTarget = supersedingById.get(verdict.id)
-    if (!initialTarget) {
-      return {
-        id: verdict.id,
-        verdict: 'historical_useful',
-        reason: 'Superseded verdict omitted a valid superseding record in the cluster.'
-      }
-    }
-
-    const visited = new Set<string>([verdict.id])
-    let target: string | undefined = initialTarget
-    while (target && supersedingById.has(target)) {
-      if (visited.has(target)) {
-        return {
-          id: verdict.id,
-          verdict: 'historical_useful',
-          reason: `Superseded verdict formed a cycle (${Array.from(visited).join(' -> ')} -> ${target}); preserved as historical_useful.`
-        }
-      }
-      visited.add(target)
-      target = supersedingById.get(target)
-    }
-
-    if (!target || target === verdict.id || !recordIds.has(target)) {
-      return {
-        id: verdict.id,
-        verdict: 'historical_useful',
-        reason: 'Superseded verdict did not resolve to a surviving record in the cluster.'
-      }
-    }
-
-    if (target === verdict.supersedingRecordId) return verdict
-    return {
-      ...verdict,
-      supersedingRecordId: target
-    }
-  })
-}
-
-function coerceCurrentnessVerdict(value: unknown): CurrentnessVerdictKind {
-  if (value === 'current' || value === 'historical_useful' || value === 'superseded') return value
-  return 'historical_useful'
-}
-
-function resolveCurrentnessSupersedingId(
-  verdict: CurrentnessVerdict,
-  records: DiscoveryRecord[]
-): string | undefined {
-  const recordIds = new Set(records.map(record => record.id))
-  if (!verdict.supersedingRecordId) return undefined
-  if (verdict.supersedingRecordId === verdict.id) return undefined
-  if (!recordIds.has(verdict.supersedingRecordId)) return undefined
-  return verdict.supersedingRecordId
+  return flattened
 }

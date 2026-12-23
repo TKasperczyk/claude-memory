@@ -221,7 +221,7 @@ describe('currentness runner', () => {
     )
   })
 
-  it('downgrades mutual cyclic superseded verdicts to historical_useful without deprecating either record', async () => {
+  it('rejects mutual cyclic superseded verdicts without deprecating or marking either record', async () => {
     const recA = discovery('cycle-a', 'Version A state.', '2026-05-08T09:00:00.000Z', 5)
     const recB = discovery('cycle-b', 'Version B state.', '2026-05-10T09:00:00.000Z', 6)
 
@@ -231,18 +231,18 @@ describe('currentness runner', () => {
       records: [
         { id: recA.id, verdict: 'superseded', reason: 'Superseded by B.', supersedingRecordId: recB.id },
         { id: recB.id, verdict: 'superseded', reason: 'Superseded by A.', supersedingRecordId: recA.id }
-      ]
+      ],
+      reason: 'Each record claims to supersede the other.'
     }
 
     const result = await runCurrentnessCheck(false, DEFAULT_CONFIG, settings)
 
-    const deprecationCalls = vi.mocked(patchRecordsByIds).mock.calls.filter(([, patch]) => patch.deprecated === true)
-    expect(deprecationCalls).toHaveLength(0)
+    expect(patchRecordsByIds).not.toHaveBeenCalled()
     expect(result.summary).toMatchObject({
       deprecated: 0,
-      historical: 2,
+      historical: 0,
       current: 0,
-      errors: 0
+      errors: 1
     })
   })
 
@@ -258,7 +258,8 @@ describe('currentness runner', () => {
         { id: recA.id, verdict: 'superseded', reason: 'Replaced by B.', supersedingRecordId: recB.id },
         { id: recB.id, verdict: 'superseded', reason: 'Replaced by C.', supersedingRecordId: recC.id },
         { id: recC.id, verdict: 'current', reason: 'Latest version.' }
-      ]
+      ],
+      reason: 'Version C supersedes the earlier versions.'
     }
 
     const result = await runCurrentnessCheck(false, DEFAULT_CONFIG, settings)

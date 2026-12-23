@@ -14,6 +14,7 @@ import { getRecordCreatedTimestamp, getRecordEvidenceTimestamp } from '../../rec
 import { isAbsolutePath, validateDiscoveryContentUpdate } from '../../record-updates.js'
 import { buildCandidateRecord, buildRecordSnippet, truncateSnippet } from '../../shared.js'
 import type { MaintenanceAction, MaintenanceCandidateGroup, MaintenanceSettings, MemoryRecord } from '../../types.js'
+import { MaintenanceRefusal } from '../completion.js'
 import {
   consolidateClusterCore,
   findCrossTypeClustersCore,
@@ -309,20 +310,6 @@ function buildKeeperSnippet(clusterRecords: MemoryRecord[], keptId: string): str
   return keeperRecord ? truncateSnippet(buildRecordSnippet(keeperRecord)) : 'cluster'
 }
 
-type ConsolidationVerificationOutcome = {
-  verification: ConsolidationVerificationResult | null
-  verificationError?: string
-  rejected: boolean
-  skippedOnError?: boolean
-  checkedAt: number | null
-}
-
-type ConsolidationRunCounters = {
-  rejected: number
-  rejectedFromCache: number
-  errors: number
-}
-
 export interface RunConsolidationDeps {
   store: MemoryDeprecationStore & Pick<MemoryStore, 'query' | 'vectorSearchSimilar' | 'incrementCounters'>
   embedder: Pick<EmbeddingClient, 'dimensions'>
@@ -376,7 +363,7 @@ async function runConsolidationInternal(
   const candidateGroups: MaintenanceCandidateGroup[] = []
   let clustersFound = 0
   let clustersMerged = 0
-  const counters: ConsolidationRunCounters = { rejected: 0, rejectedFromCache: 0, errors: 0 }
+  const counters = { rejected: 0, rejectedFromCache: 0, refused: 0, errors: 0 }
   let deprecated = 0
 
   const isCrossType = mode === 'cross-type'
@@ -443,7 +430,7 @@ async function runConsolidationInternal(
     }
   }
 
-  const verifyWithCache = async (records: MemoryRecord[]): Promise<ConsolidationVerificationOutcome> => {
+  const verifyWithCache = async (records: MemoryRecord[]): Promise<ConsolidationVerificationResult | null> => {
     if (deps.verdictCache) {
       const cached = await deps.verdictCache.loadConsolidationNoMerge(mode, records, {
         backoffDays: maintenance.consolidationNoMergeBackoffDays,
@@ -453,68 +440,34 @@ async function runConsolidationInternal(
         counters.rejected += 1
         counters.rejectedFromCache += 1
         log.info(`  -> Rejected from cache: ${cached.reason}`)
-        return { verification: null, rejected: true, checkedAt: clock.now() }
+        return null
       }
     }
 
-    let verification: ConsolidationVerificationResult
-    let verificationError: string | undefined
-    let explicitLlmVerdict = false
-    try {
-      verification = await llmVerifyConsolidationCore(records, deps.llm, {
-        model: deps.model,
-        maxTokens: deps.maxTokens,
-        crossType: isCrossType,
-        clock,
-        tokenUsage: deps.tokenUsage
-      })
-      explicitLlmVerdict = true
-    } catch (error) {
-      const message = toErrorMessage(error)
-      if (message.includes('No authentication available')) throw error
-      verificationError = message
-      log.warn(`LLM verification failed; skipping unverified cluster for retry on next run: ${message}`)
-      counters.errors += 1
-      return {
-        verification: null,
-        verificationError,
-        rejected: false,
-        skippedOnError: true,
-        checkedAt: null
-      }
-    }
+    const verification = await llmVerifyConsolidationCore(records, deps.llm, {
+      model: deps.model,
+      maxTokens: deps.maxTokens,
+      crossType: isCrossType,
+      clock,
+      tokenUsage: deps.tokenUsage
+    })
+    if (verification.shouldMerge) return verification
 
-    if (verification.shouldMerge) {
-      return {
-        verification,
-        verificationError,
-        rejected: false,
-        checkedAt: null
-      }
-    }
-
-    const checkedAt = clock.now()
-    counters.rejected += 1
-    if (!dryRun && explicitLlmVerdict && deps.verdictCache) {
+    if (!dryRun && deps.verdictCache) {
       const saved = await deps.verdictCache.saveConsolidationNoMerge(
         mode,
         records,
         verification.reason,
         deps.model,
-        checkedAt
+        clock.now()
       )
       if (!saved) {
-        counters.errors += 1
-        log.warn(`  -> Failed to persist ${isCrossType ? 'cross-type ' : ''}consolidation no-merge verdict`)
+        throw new Error(`Failed to persist ${reasonPrefix} no-merge verdict`)
       }
     }
+    counters.rejected += 1
     log.info(`  -> Rejected: ${verification.reason}`)
-    return {
-      verification: null,
-      verificationError,
-      rejected: true,
-      checkedAt
-    }
+    return null
   }
 
   try {
@@ -576,14 +529,11 @@ async function runConsolidationInternal(
 
       try {
         let verification: ConsolidationVerificationResult | null = null
-        let verificationError: string | undefined
 
         if (maintenance.enableConsolidationLlmVerification) {
-          const outcome = await verifyWithCache(clusterRecords)
-          verification = outcome.verification
-          verificationError = outcome.verificationError
-          if (outcome.skippedOnError || outcome.rejected) {
-            checkedAt = outcome.checkedAt
+          verification = await verifyWithCache(clusterRecords)
+          if (!verification) {
+            checkedAt = clock.now()
             continue
           }
         } else if (isCrossType) {
@@ -596,7 +546,7 @@ async function runConsolidationInternal(
         }
 
         const groups = verification
-          ? resolveMergeGroups(verification, clusterRecords)
+          ? resolveMergeGroups(verification)
           : [summarizeCluster(clusterRecords)].filter(Boolean) as { keptId: string; deprecatedIds: string[]; reason?: string }[]
 
         if (groups.length === 0) {
@@ -663,7 +613,6 @@ async function runConsolidationInternal(
                 deprecatedIds: groupDeprecatedIds,
                 deprecatedRecords: buildDeprecatedRecords(groupDeprecatedIds),
                 ...(group.reason ? { decisionReason: group.reason } : {}),
-                ...(verificationError ? { verificationError } : {}),
                 ...(preparedSynth ? { synthesized: true } : {})
               }
             }))
@@ -719,7 +668,6 @@ async function runConsolidationInternal(
                 deprecatedIds: result.deprecatedIds,
                 deprecatedRecords: buildDeprecatedRecords(result.deprecatedIds),
                 ...(group.reason ? { decisionReason: group.reason } : {}),
-                ...(verificationError ? { verificationError } : {}),
                 ...(synthesized ? { synthesized: true } : {})
               }
             }))
@@ -732,8 +680,15 @@ async function runConsolidationInternal(
 
         if (mergedIds.size > 0) clustersMerged += 1
       } catch (error) {
-        counters.errors += 1
-        log.warn(`  -> Error processing cluster: ${toErrorMessage(error)}`)
+        if (error instanceof MaintenanceRefusal) {
+          counters.refused += 1
+          log.warn(error.message)
+          checkedAt = clock.now()
+        } else {
+          counters.errors += 1
+          log.warn(`  -> Error processing ${reasonPrefix} cluster: ${toErrorMessage(error)}`)
+          checkedAt = null
+        }
       } finally {
         if (!dryRun && checkedAt) {
           const toMark = clusterRecords.filter(r => !keepUncheckedIds.has(r.id))
@@ -763,6 +718,7 @@ async function runConsolidationInternal(
         rejected: counters.rejected,
         clustersRejectedFromCache: counters.rejectedFromCache,
         deprecated,
+        refused: counters.refused,
         errors: counters.errors
       },
       candidateGroups,
@@ -779,6 +735,7 @@ async function runConsolidationInternal(
       rejected: counters.rejected,
       clustersRejectedFromCache: counters.rejectedFromCache,
       deprecated,
+      refused: counters.refused,
       errors: counters.errors
     },
     candidateGroups
