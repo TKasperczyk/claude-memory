@@ -540,8 +540,10 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     const context = { sessionId: 's-usefulness-summary', cwd: '/repo', injectedMemories }
     const longWord = 'x'.repeat(158)
     const plainSummary = 'Recalled the staging deploy port, avoiding a bad restart.'
+    const polishSummary = 'Przypomniano port wdrożeniowy, unikając błędnego restartu.'
     const cases = [
       { ids: [memoryId], raw: '  \x1b[32mRecalled\x1b[0m\r\n the\tstaging de\x00ploy \x1b]8;;https://example.test\x07port\x1b]8;;\x07, avoiding a bad restart.\x7f ', expected: plainSummary },
+      { ids: [memoryId], raw: polishSummary, expected: polishSummary },
       { ids: [memoryId], raw: `${longWord}🚀 tail`, expected: `${longWord}…` },
       { ids: [memoryId], raw: ' \x1b[32m\r\n\x7f ', expected: undefined },
       { ids: [memoryId], raw: 42, expected: undefined },
@@ -553,6 +555,11 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
         async complete(req) {
           const tool = req.tools![0]
           expect(tool.input_schema).toMatchObject({ properties: { helpfulSummary: { type: 'string', maxLength: 140 } } })
+          const systemText = typeof req.system === 'string'
+            ? req.system
+            : (Array.isArray(req.system) ? req.system.map(b => b.text).join('\n') : '')
+          const promptText = `${systemText}\n${req.messages.map(m => m.content).join('\n')}`
+          expect(promptText).toContain('in the language the user uses in this session')
           const input = tool.name === 'emit_records' ? { records: [], helpfulMemoryIds: ids } : { helpfulIds: ids }
           return { toolUse: { name: tool.name, input: { ...input, helpfulSummary: raw } }, usage: emptyTokenUsage() }
         }

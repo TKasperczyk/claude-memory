@@ -289,11 +289,11 @@ Durability & Volatility:
 `
 }
 
-const HELPFUL_SUMMARY_INSTRUCTION = `When helpful IDs are present, set "helpfulSummary" to one concise, specific plain-text sentence (at most ${MAX_HELPFUL_SUMMARY_PROMPT_CHARS} characters, no Markdown or newlines) describing how the memories helped in this session. Example: "Recalled the staging deploy port, avoiding a bad restart." Omit it or use an empty string when none helped.`
+const HELPFUL_SUMMARY_INSTRUCTION = `When helpful IDs are present, set "helpfulSummary" to one concise, specific plain-text sentence (at most ${MAX_HELPFUL_SUMMARY_PROMPT_CHARS} characters, no Markdown or newlines) describing how the memories helped in this session. Write it in the language the user uses in this session (even if the injected memories or extracted records are in English; fall back to English only if the user's messages are purely code/commands or ambiguous). Example (in English): "Recalled the staging deploy port, avoiding a bad restart." Omit it or use an empty string when none helped.`
 const HELPFUL_SUMMARY_SCHEMA = {
   type: 'string',
   maxLength: MAX_HELPFUL_SUMMARY_PROMPT_CHARS,
-  description: 'One plain-text sentence describing how the helpful memories contributed to this session.'
+  description: 'One plain-text sentence in the language the user uses in this session describing how the helpful memories contributed.'
 }
 
 export const USEFULNESS_SYSTEM_PROMPT = `You evaluate which injected memories genuinely helped achieve a correct outcome in this session.
