@@ -20,7 +20,15 @@ import {
   validateNamespace
 } from '../src/db.js'
 import { NamespaceApiKeyRegistry } from '../src/http-utils.js'
-import { enqueueHelpfulNotice, peekPendingHelpfulNotice, retireSessionHelpfulNotices } from '../src/sqlite-helpful-notices.js'
+import {
+  CONFLICTED_NOTICE_USER_ID,
+  ackHelpfulNotice,
+  enqueueHelpfulNotice,
+  getDeliveredHelpfulNoticeCount,
+  helpfulSummaryStyleForUser,
+  peekPendingHelpfulNotice,
+  retireSessionHelpfulNotices
+} from '../src/sqlite-helpful-notices.js'
 
 const tempDirs: string[] = []
 
@@ -669,6 +677,97 @@ describe('db.ts — namespace validation, security, schema & pool', () => {
       } finally {
         db.close(false)
       }
+    }
+  })
+
+  it('backfills acknowledged helpful notices per user when opening an old database', () => {
+    const root = makeTempDir()
+    const namespace = 'helpful_delivery_count_upgrade'
+    const userId = 'legacy-user'
+    const otherUserId = 'other-legacy-user'
+    const pendingUserId = 'pending-user'
+    const nowMs = DAY_MS
+    const { db: original } = openNamespaceDatabase(root, namespace)
+    try {
+      original.exec('DROP TABLE helpful_notice_delivery_counts')
+      const insert = original.query(
+        `INSERT INTO pending_helpful_notices (user_id, session_id, provider, summary, created_at, delivered_at)
+         VALUES (?, 'legacy-session', 'anthropic', 'Legacy notice', ?, ?)`
+      )
+      for (const [owner, deliveredAt] of [
+        [userId, nowMs],
+        [userId, nowMs + 1],
+        [otherUserId, nowMs],
+        [pendingUserId, null],
+        [pendingUserId, -1],
+        [pendingUserId, 0]
+      ] as const) {
+        insert.run(owner, nowMs, deliveredAt)
+      }
+    } finally {
+      original.close(false)
+    }
+
+    for (let reopen = 0; reopen < 2; reopen++) {
+      const { db } = openNamespaceDatabase(root, namespace)
+      try {
+        expect(getDeliveredHelpfulNoticeCount(db, userId)).toBe(2)
+        expect(getDeliveredHelpfulNoticeCount(db, ` ${userId} `)).toBe(2)
+        expect(getDeliveredHelpfulNoticeCount(db, otherUserId)).toBe(1)
+        expect(getDeliveredHelpfulNoticeCount(db, pendingUserId)).toBe(0)
+        expect(helpfulSummaryStyleForUser(db, pendingUserId)).toBe('onboarding')
+        expect(helpfulSummaryStyleForUser(db, ` ${userId} `)).toBe('onboarding')
+        for (const invalid of [undefined, null, '', '   ', 'anonymous', CONFLICTED_NOTICE_USER_ID]) {
+          expect(getDeliveredHelpfulNoticeCount(db, invalid)).toBe(0)
+          expect(helpfulSummaryStyleForUser(db, invalid)).toBe('terse')
+        }
+      } finally {
+        db.close(false)
+      }
+    }
+  })
+
+  it('counts each helpful notice acknowledgment once and retains counts after pruning old notices', () => {
+    const root = makeTempDir()
+    const namespace = 'helpful_delivery_count_retention'
+    const { db } = openNamespaceDatabase(root, namespace)
+    const scope = { userId: 'owner', sessionId: 'session', provider: 'anthropic' } as const
+    const nowMs = DAY_MS
+    const helpfulIds = new Set(['helpful-memory'])
+    const enqueue = (createdAt: number) => {
+      enqueueHelpfulNotice(db, { ...scope, summary: 'Helpful notice', helpfulIds, nowMs: createdAt })
+      return peekPendingHelpfulNotice(db, scope, createdAt)!.id
+    }
+    try {
+      db.run('INSERT INTO active_sessions (session_id, provider, user_id) VALUES (?, ?, ?)',
+        scope.sessionId, scope.provider, scope.userId)
+      const firstId = enqueue(nowMs)
+      const otherUserId = 'other-user'
+      expect(getDeliveredHelpfulNoticeCount(db, scope.userId)).toBe(0)
+      ackHelpfulNotice(db, otherUserId, firstId, nowMs)
+      expect(getDeliveredHelpfulNoticeCount(db, otherUserId)).toBe(0)
+      ackHelpfulNotice(db, scope.userId, firstId, nowMs)
+      ackHelpfulNotice(db, scope.userId, firstId, nowMs + 1)
+      const notice = db.query('SELECT delivered_at FROM pending_helpful_notices WHERE id = ?')
+      expect(notice.get(firstId)).toEqual({ delivered_at: nowMs })
+      expect(getDeliveredHelpfulNoticeCount(db, scope.userId)).toBe(1)
+
+      const later = nowMs + 30 * DAY_MS + 1
+      const secondId = enqueue(later)
+      expect(notice.get(firstId)).toBeNull()
+      ackHelpfulNotice(db, scope.userId, firstId, later)
+      expect(getDeliveredHelpfulNoticeCount(db, scope.userId)).toBe(1)
+      ackHelpfulNotice(db, scope.userId, secondId, later)
+      expect(getDeliveredHelpfulNoticeCount(db, scope.userId)).toBe(2)
+    } finally {
+      db.close(false)
+    }
+
+    const { db: reopened } = openNamespaceDatabase(root, namespace)
+    try {
+      expect(getDeliveredHelpfulNoticeCount(reopened, scope.userId)).toBe(2)
+    } finally {
+      reopened.close(false)
     }
   })
 

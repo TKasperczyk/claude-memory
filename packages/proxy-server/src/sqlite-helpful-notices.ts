@@ -1,10 +1,11 @@
 import type { Database } from 'bun:sqlite'
-import { DAY_MS } from '@claude-memory/core'
+import { DAY_MS, type HelpfulSummaryStyle } from '@claude-memory/core'
 import type { WireProvider } from './wire-types.js'
 
 const NOTICE_TTL_MS = DAY_MS
 const NOTICE_RETENTION_MS = 30 * DAY_MS
 export const CONFLICTED_NOTICE_USER_ID = '__conflict__'
+export const HELPFUL_NOTICE_ONBOARDING_LIMIT = 10
 
 export interface PendingHelpfulNotice {
   id: number
@@ -20,6 +21,25 @@ interface HelpfulNoticeScope {
 export function normalizeNoticeUserId(raw: string | null | undefined): string | undefined {
   const userId = raw?.trim()
   return userId && userId !== 'anonymous' && userId !== CONFLICTED_NOTICE_USER_ID ? userId : undefined
+}
+
+function readDeliveredHelpfulNoticeCount(db: Database, userId?: string | null): number | undefined {
+  const normalized = normalizeNoticeUserId(userId)
+  if (!normalized) return undefined
+  return db.query<{ delivered_count: number }, [string]>(
+    'SELECT delivered_count FROM helpful_notice_delivery_counts WHERE user_id = ?'
+  ).get(normalized)?.delivered_count ?? 0
+}
+
+export function getDeliveredHelpfulNoticeCount(db: Database, userId?: string | null): number {
+  return readDeliveredHelpfulNoticeCount(db, userId) ?? 0
+}
+
+export function helpfulSummaryStyleForUser(db: Database, userId?: string | null): HelpfulSummaryStyle {
+  const deliveredCount = readDeliveredHelpfulNoticeCount(db, userId)
+  return deliveredCount !== undefined && deliveredCount < HELPFUL_NOTICE_ONBOARDING_LIMIT
+    ? 'onboarding'
+    : 'terse'
 }
 
 export function mergeSessionNoticeUserId(
@@ -92,8 +112,17 @@ export function retireSessionHelpfulNotices(db: Database, sessionId: string, pro
 }
 
 export function ackHelpfulNotice(db: Database, userId: string, noticeId: number, nowMs: number): void {
-  db.run(
-    'UPDATE pending_helpful_notices SET delivered_at = ? WHERE id = ? AND user_id = ? AND delivered_at IS NULL',
-    nowMs, noticeId, userId
-  )
+  db.transaction(() => {
+    const { changes } = db.run(
+      'UPDATE pending_helpful_notices SET delivered_at = ? WHERE id = ? AND user_id = ? AND delivered_at IS NULL',
+      nowMs, noticeId, userId
+    )
+    if (changes === 1) {
+      db.run(
+        `INSERT INTO helpful_notice_delivery_counts (user_id, delivered_count) VALUES (?, 1)
+         ON CONFLICT(user_id) DO UPDATE SET delivered_count = delivered_count + 1`,
+        userId
+      )
+    }
+  }).immediate()
 }

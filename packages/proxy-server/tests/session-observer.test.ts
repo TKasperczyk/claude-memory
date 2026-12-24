@@ -35,6 +35,12 @@ import {
 } from '../src/session-observer.js'
 import { measureEventsChars } from '../src/session-wire-mapper.js'
 import {
+  HELPFUL_NOTICE_ONBOARDING_LIMIT,
+  ackHelpfulNotice,
+  getDeliveredHelpfulNoticeCount,
+  peekPendingHelpfulNotice
+} from '../src/sqlite-helpful-notices.js'
+import {
   SqliteSessionObserverStore,
   createNamespaceAdapters
 } from '../src/store-adapter.js'
@@ -138,6 +144,61 @@ afterEach(() => {
 })
 
 describe('session-observer.ts — async observer, triggers, reconciliation & rating', () => {
+  it('switches mid-session, extraction, and fallback ratings to terse after the tenth delivery', async () => {
+    const calls: LlmCompletionRequest[] = []
+    let forceFallback = false
+    const recordsTool = 'emit_records'
+    const usefulnessTool = 'emit_usefulness'
+    const fixture = setupHelpfulRating({
+      async complete(req) {
+        calls.push(req)
+        const name = req.tools![0]!.name
+        const usage = emptyTokenUsage()
+        if (name === recordsTool && forceFallback) return { usage }
+        const ids = [fixture.memoryId]
+        const input = name === recordsTool ? { records: [], helpfulMemoryIds: ids } : { helpfulIds: ids }
+        return { toolUse: { name, input: { ...input, helpfulSummary: HELPFUL_RATING_SUMMARY } }, usage }
+      }
+    })
+    const { db, observer, seed } = fixture
+    try {
+      const onboarding = seed('mid-session-onboarding')
+      const { userId } = onboarding
+      db.run(
+        'INSERT INTO helpful_notice_delivery_counts (user_id, delivered_count) VALUES (?, ?)',
+        userId, HELPFUL_NOTICE_ONBOARDING_LIMIT - 1
+      )
+
+      for (const [label, midSession, maxLength] of [
+        ['onboarding', onboarding, 220],
+        ['terse', seed('mid-session-terse'), 140]
+      ] as const) {
+        await observer.scheduleHelpfulRating(midSession)
+        const merged = seed(`merged-${label}`)
+        await observer.flushSession(merged.namespace, merged.sessionId, 'idle', { provider: merged.provider })
+        const fallback = seed(`fallback-${label}`)
+        forceFallback = true
+        await observer.flushSession(fallback.namespace, fallback.sessionId, 'idle', { provider: fallback.provider })
+        forceFallback = false
+
+        const tools = calls.splice(0).map(req => req.tools![0]!)
+        expect(tools.map(tool => tool.name)).toEqual([usefulnessTool, recordsTool, recordsTool, usefulnessTool])
+        for (const tool of tools) {
+          expect(tool.input_schema).toMatchObject({ properties: { helpfulSummary: { maxLength } } })
+        }
+
+        if (midSession === onboarding) {
+          const notice = peekPendingHelpfulNotice(db, midSession, midSession.promptArrivalMs)
+          expect(notice?.summary).toBe(HELPFUL_RATING_SUMMARY)
+          ackHelpfulNotice(db, userId, notice!.id, midSession.promptArrivalMs)
+          expect(getDeliveredHelpfulNoticeCount(db, userId)).toBe(HELPFUL_NOTICE_ONBOARDING_LIMIT)
+        }
+      }
+    } finally {
+      await fixture.close()
+    }
+  })
+
   it('advances the helpfulness cursor for empty, unknown-ID and truncated ratings without writing verdicts', async () => {
     const calls: LlmCompletionRequest[] = []
     let response: LlmCompletionResponse

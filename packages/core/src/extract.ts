@@ -164,8 +164,6 @@ const MAX_TRUNCATED_OUTPUT_CHARS = 20000
 const MEMORY_WRITE_HINT_PAYLOAD_MAX_CHARS = 48_000
 const MEMORY_WRITE_HINT_MAX_COUNT = 100
 const USEFULNESS_MAX_TOKENS = 800
-const MAX_HELPFUL_SUMMARY_PROMPT_CHARS = 140
-const MAX_HELPFUL_SUMMARY_CHARS = 160
 const MAX_PROMPT_TOO_LONG_RETRIES = 2
 const PROMPT_RETRY_SAFETY = 0.85
 const MIN_RETRY_TRANSCRIPT_CHARS = 2000
@@ -289,25 +287,57 @@ Durability & Volatility:
 `
 }
 
-const HELPFUL_SUMMARY_INSTRUCTION = `When helpful IDs are present, set "helpfulSummary" to one concise, specific plain-text sentence (at most ${MAX_HELPFUL_SUMMARY_PROMPT_CHARS} characters, no Markdown or newlines) describing how the memories helped in this session. Write it in the language the user uses in this session (even if the injected memories or extracted records are in English; fall back to English only if the user's messages are purely code/commands or ambiguous). Example (in English): "Recalled the staging deploy port, avoiding a bad restart." Omit it or use an empty string when none helped.`
-const HELPFUL_SUMMARY_SCHEMA = {
-  type: 'string',
-  maxLength: MAX_HELPFUL_SUMMARY_PROMPT_CHARS,
-  description: 'One plain-text sentence in the language the user uses in this session describing how the helpful memories contributed.'
+export type HelpfulSummaryStyle = 'terse' | 'onboarding'
+
+const DEFAULT_HELPFUL_SUMMARY_STYLE = 'terse'
+const HELPFUL_SUMMARY_STYLES = {
+  terse: {
+    promptCap: 140,
+    sanitizerCap: 160,
+    sentence: 'concise, specific',
+    purpose: 'describing how the memories helped in this session',
+    example: 'Recalled the staging deploy port, avoiding a bad restart.'
+  },
+  onboarding: {
+    promptCap: 220,
+    sanitizerCap: 240,
+    sentence: 'clear, self-explanatory first-person',
+    purpose: 'explaining what you learned previously and how the memory system helped you recall it for the current task',
+    example: 'In the past, I learned the staging deploy port, and the memory system helped me remember it now to avoid a bad restart.'
+  }
+}
+const HELPFUL_SUMMARY_LANGUAGE = 'in the language the user uses in this session'
+
+function helpfulSummaryInstruction(style: HelpfulSummaryStyle): string {
+  const { promptCap, sentence, purpose, example } = HELPFUL_SUMMARY_STYLES[style]
+  return `When helpful IDs are present, set "helpfulSummary" to one ${sentence} plain-text sentence (at most ${promptCap} characters, no Markdown or newlines) ${purpose}. Write it ${HELPFUL_SUMMARY_LANGUAGE} (even if the injected memories or extracted records are in English; fall back to English only if the user's messages are purely code/commands or ambiguous). Example (in English): "${example}" Omit it or use an empty string when none helped.`
 }
 
-export const USEFULNESS_SYSTEM_PROMPT = `You evaluate which injected memories genuinely helped achieve a correct outcome in this session.
+function helpfulSummarySchema(style: HelpfulSummaryStyle) {
+  const { promptCap, sentence, purpose } = HELPFUL_SUMMARY_STYLES[style]
+  return {
+    type: 'string',
+    maxLength: promptCap,
+    description: style === 'onboarding'
+      ? `One ${sentence} plain-text sentence ${HELPFUL_SUMMARY_LANGUAGE} ${purpose}.`
+      : `One plain-text sentence ${HELPFUL_SUMMARY_LANGUAGE} describing how the helpful memories contributed.`
+  }
+}
+
+const usefulnessSystemPrompt = (style: HelpfulSummaryStyle): string => `You evaluate which injected memories genuinely helped achieve a correct outcome in this session.
 
 Rules:
 - Only return IDs from the provided list.
 - Include a memory ONLY when it materially helped achieve a beneficial result (saved debugging time, prevented a real mistake, or supplied a needed fact/command).
 - Do NOT credit a memory merely because the assistant followed or mentioned it, because it caused an unnecessary override, or when the user corrected or rejected its advice.
 - If unsure, omit it.
-- ${HELPFUL_SUMMARY_INSTRUCTION}
+- ${helpfulSummaryInstruction(style)}
 - Output ONLY via the tool call "${EMIT_USEFULNESS_TOOL_NAME}" exactly once.
 `
 
-const recordsTool = (includeHistoryPreview: boolean): CoreToolDefinition => ({
+export const USEFULNESS_SYSTEM_PROMPT = usefulnessSystemPrompt(DEFAULT_HELPFUL_SUMMARY_STYLE)
+
+const recordsTool = (includeHistoryPreview: boolean, style: HelpfulSummaryStyle): CoreToolDefinition => ({
   name: EMIT_RECORDS_TOOL_NAME,
   description: 'Emit extracted durable knowledge records and optionally rate helpful injected memories.',
   input_schema: {
@@ -328,15 +358,14 @@ const recordsTool = (includeHistoryPreview: boolean): CoreToolDefinition => ({
         items: { type: 'string' },
         description: 'UUIDs from the Prior knowledge section (excluding entries marked already rated) that materially helped achieve a correct outcome in this session. Do NOT credit mere compliance, unnecessary overrides, or user-corrected obedience. Pass [] explicitly when evaluated and none genuinely helped.'
       },
-      helpfulSummary: HELPFUL_SUMMARY_SCHEMA
+      helpfulSummary: helpfulSummarySchema(style)
     }
   }
 })
 
-export const EMIT_RECORDS_TOOL = recordsTool(false)
-const HISTORY_RECORDS_TOOL = recordsTool(true)
+export const EMIT_RECORDS_TOOL = recordsTool(false, DEFAULT_HELPFUL_SUMMARY_STYLE)
 
-export const EMIT_USEFULNESS_TOOL: CoreToolDefinition = {
+const usefulnessTool = (style: HelpfulSummaryStyle): CoreToolDefinition => ({
   name: EMIT_USEFULNESS_TOOL_NAME,
   description: 'Return IDs of injected memories that were helpful.',
   input_schema: {
@@ -348,10 +377,12 @@ export const EMIT_USEFULNESS_TOOL: CoreToolDefinition = {
         type: 'array',
         items: { type: 'string' }
       },
-      helpfulSummary: HELPFUL_SUMMARY_SCHEMA
+      helpfulSummary: helpfulSummarySchema(style)
     }
   }
-}
+})
+
+export const EMIT_USEFULNESS_TOOL = usefulnessTool(DEFAULT_HELPFUL_SUMMARY_STYLE)
 
 export function parsePromptTooLong(error: unknown): { actual: number; limit: number } | null {
   const record = error && typeof error === 'object' ? error as Record<string, unknown> : undefined
@@ -375,6 +406,7 @@ function computeReducedTranscriptCap(
 
 export interface ExtractRecordsDeps {
   includeHistoryPreview?: boolean
+  helpfulSummaryStyle?: HelpfulSummaryStyle
   llm: LlmTransport
   model: string
   maxTokens: number
@@ -406,6 +438,7 @@ export async function extractRecordsCore(
 ): Promise<ExtractRecordsResult> {
   const clock = deps.clock ?? systemClock
   const ids = deps.ids ?? defaultIdGenerator
+  const helpfulSummaryStyle = deps.helpfulSummaryStyle ?? DEFAULT_HELPFUL_SUMMARY_STYLE
   const derivedIntent = context.intent ?? inferIntent(transcript) ?? 'unknown'
   const resolvedContext: ExtractionContext = {
     ...context,
@@ -423,10 +456,13 @@ export async function extractRecordsCore(
     let formattedTranscript = formatTranscriptWithMeta(transcript.events, transcriptCap, {
       overlapEventCount: resolvedContext.overlapEventCount
     })
-    let userPrompt = buildUserPromptFromText(resolvedContext, formattedTranscript.text, formattedTranscript.hasBoundaryMarker)
+    const tool = recordsTool(deps.includeHistoryPreview ?? false, helpfulSummaryStyle)
 
     let completion
     for (let attempt = 0; ; attempt += 1) {
+      const userPrompt = buildUserPromptFromText(
+        resolvedContext, formattedTranscript.text, formattedTranscript.hasBoundaryMarker, helpfulSummaryStyle
+      )
       try {
         completion = await completeWithTool({
           llm: deps.llm,
@@ -435,7 +471,7 @@ export async function extractRecordsCore(
           systemPrompt,
           cacheTtl: '1h',
           userPrompt,
-          tool: deps.includeHistoryPreview ? HISTORY_RECORDS_TOOL : EMIT_RECORDS_TOOL,
+          tool,
           stream: true,
           tokenUsage: {
             recorder: deps.tokenUsage,
@@ -463,7 +499,6 @@ export async function extractRecordsCore(
         formattedTranscript = formatTranscriptWithMeta(transcript.events, transcriptCap, {
           overlapEventCount: resolvedContext.overlapEventCount
         })
-        userPrompt = buildUserPromptFromText(resolvedContext, formattedTranscript.text, formattedTranscript.hasBoundaryMarker)
       }
     }
 
@@ -517,7 +552,7 @@ export async function extractRecordsCore(
         : null
     const hasMergedUsefulness = Boolean(validation?.valid)
     const helpfulMemoryIds = hasMergedUsefulness ? validation!.helpfulIds : undefined
-    const helpfulSummary = sanitizeHelpfulSummary(toolInput.helpfulSummary, helpfulMemoryIds?.length ?? 0)
+    const helpfulSummary = sanitizeHelpfulSummary(toolInput.helpfulSummary, helpfulMemoryIds?.length ?? 0, helpfulSummaryStyle)
     const invalidProjects: Array<string | undefined> = []
     const records = coerceExtractionResult(toolInput, resolvedContext, {
       ids,
@@ -575,6 +610,7 @@ export interface RateInjectedMemoriesDeps {
   maxTranscriptChars?: number
   maxPromptTooLongRetries?: number
   extraSystemGuidance?: string
+  helpfulSummaryStyle?: HelpfulSummaryStyle
   clock?: Clock
   tokenUsage?: TokenUsageRecorder
   sessionId?: string
@@ -591,14 +627,17 @@ export async function rateInjectedMemoriesCore(
   }
 
   const clock = deps.clock ?? systemClock
+  const helpfulSummaryStyle = deps.helpfulSummaryStyle ?? DEFAULT_HELPFUL_SUMMARY_STYLE
   let transcriptCap = deps.maxTranscriptChars ?? MAX_USEFULNESS_TRANSCRIPT_CHARS
   let transcriptText = formatTranscript(transcript.events, transcriptCap)
   let userPrompt = buildUsefulnessPromptFromText(injectedMemories, transcriptText)
   const maxTokens = Math.min(USEFULNESS_MAX_TOKENS, deps.maxTokens)
   const maxRetries = deps.maxPromptTooLongRetries ?? MAX_PROMPT_TOO_LONG_RETRIES
+  const baseSystemPrompt = usefulnessSystemPrompt(helpfulSummaryStyle)
   const systemPrompt = deps.extraSystemGuidance
-    ? `${USEFULNESS_SYSTEM_PROMPT}\n${deps.extraSystemGuidance}`
-    : USEFULNESS_SYSTEM_PROMPT
+    ? `${baseSystemPrompt}\n${deps.extraSystemGuidance}`
+    : baseSystemPrompt
+  const tool = usefulnessTool(helpfulSummaryStyle)
 
   let completion
   for (let attempt = 0; ; attempt += 1) {
@@ -610,7 +649,7 @@ export async function rateInjectedMemoriesCore(
         systemPrompt,
         cacheTtl: '1h',
         userPrompt,
-        tool: EMIT_USEFULNESS_TOOL,
+        tool,
         stream: true,
         tokenUsage: {
           recorder: deps.tokenUsage,
@@ -655,7 +694,7 @@ export async function rateInjectedMemoriesCore(
     return { helpfulIds: [], rated: false, ...(truncated ? { truncated } : {}), tokenUsage }
   }
 
-  const helpfulSummary = sanitizeHelpfulSummary(input?.helpfulSummary, validation.helpfulIds.length)
+  const helpfulSummary = sanitizeHelpfulSummary(input?.helpfulSummary, validation.helpfulIds.length, helpfulSummaryStyle)
   return {
     helpfulIds: validation.helpfulIds,
     ...(helpfulSummary ? { helpfulSummary } : {}),
@@ -678,7 +717,8 @@ export function buildUserPrompt(transcript: CoreTranscript, context: ExtractionC
 function buildUserPromptFromText(
   context: ExtractionContext,
   transcriptText: string,
-  hasBoundaryMarker: boolean
+  hasBoundaryMarker: boolean,
+  helpfulSummaryStyle: HelpfulSummaryStyle = DEFAULT_HELPFUL_SUMMARY_STYLE
 ): string {
   const cwd = context.cwd || 'unknown'
   const project = context.project
@@ -695,7 +735,8 @@ function buildUserPromptFromText(
     context.injectedMemories,
     {
       rateUsefulness: context.rateUsefulness !== false,
-      rateableMemoryIds: context.rateableMemoryIds
+      rateableMemoryIds: context.rateableMemoryIds,
+      helpfulSummaryStyle
     }
   )
   const earlierRecords = getEarlierSessionRecords(context)
@@ -828,17 +869,20 @@ function formatInjectedMemory(entry: InjectedMemoryEntry): string {
 
 export function buildPriorKnowledgeSection(
   injectedMemories?: InjectedMemoryEntry[],
-  options: boolean | { rateUsefulness?: boolean; rateableMemoryIds?: readonly string[] } = true
+  options: boolean | {
+    rateUsefulness?: boolean
+    rateableMemoryIds?: readonly string[]
+    helpfulSummaryStyle?: HelpfulSummaryStyle
+  } = true
 ): string {
   if (!injectedMemories || injectedMemories.length === 0) {
     return ''
   }
 
-  const rateUsefulness = typeof options === 'boolean' ? options : options.rateUsefulness !== false
-  const rateableIdSet = typeof options === 'object' && options.rateableMemoryIds !== undefined
-    ? new Set(options.rateableMemoryIds)
-    : null
-  const hasAnyRateable = rateUsefulness && (
+  const { rateUsefulness, rateableMemoryIds, helpfulSummaryStyle = DEFAULT_HELPFUL_SUMMARY_STYLE } =
+    typeof options === 'boolean' ? { rateUsefulness: options } : options
+  const rateableIdSet = rateableMemoryIds === undefined ? null : new Set(rateableMemoryIds)
+  const hasAnyRateable = rateUsefulness !== false && (
     rateableIdSet === null
       ? injectedMemories.length > 0
       : injectedMemories.some(entry => rateableIdSet.has(entry.id))
@@ -856,7 +900,7 @@ export function buildPriorKnowledgeSection(
   const usefulnessSection = hasAnyRateable
     ? `\nIMPORTANT - Usefulness rating:
 In the same "${EMIT_RECORDS_TOOL_NAME}" tool call, also populate "helpfulMemoryIds" with the exact full UUID(s) from the Prior knowledge list above${rateableIdSet !== null ? ' (excluding entries marked already rated)' : ''} that materially helped achieve a correct outcome in this session (saved debugging time, prevented a mistake, or supplied a needed fact/command). Do NOT credit a memory merely because the assistant followed or mentioned it, made an unnecessary override, or was corrected/rejected by the user. Explicitly pass "helpfulMemoryIds": [] if you evaluated them and none genuinely helped (do not omit the field).
-${HELPFUL_SUMMARY_INSTRUCTION}`
+${helpfulSummaryInstruction(helpfulSummaryStyle)}`
     : ''
 
   return `
@@ -1844,7 +1888,7 @@ function cleanInline(value: string): string {
   return value.replace(/\s+/g, ' ').trim()
 }
 
-function sanitizeHelpfulSummary(value: unknown, helpfulCount: number): string | undefined {
+function sanitizeHelpfulSummary(value: unknown, helpfulCount: number, style: HelpfulSummaryStyle): string | undefined {
   if (helpfulCount === 0 || typeof value !== 'string') return undefined
 
   const summary = cleanInline(value
@@ -1852,9 +1896,10 @@ function sanitizeHelpfulSummary(value: unknown, helpfulCount: number): string | 
     .replace(/(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/g, '')
     .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]/g, '')
     .replace(/[\x00-\x08\x0e-\x1f\x7f]/g, ''))
-  if (summary.length <= MAX_HELPFUL_SUMMARY_CHARS) return summary || undefined
+  const { sanitizerCap } = HELPFUL_SUMMARY_STYLES[style]
+  if (summary.length <= sanitizerCap) return summary || undefined
 
-  const budget = MAX_HELPFUL_SUMMARY_CHARS - 1
+  const budget = sanitizerCap - 1
   const head = summary.slice(0, budget).replace(/[\ud800-\udbff]$/, '')
   const lastSpace = head.lastIndexOf(' ')
   const end = summary[budget] !== ' ' && lastSpace >= budget / 2 ? lastSpace : head.length

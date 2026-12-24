@@ -40,6 +40,8 @@ import {
 } from '../src/index.js'
 import { describeRecordForReconcile } from '../src/write-reconciliation.js'
 
+const TERSE_HELPFUL_SUMMARY_EXAMPLE = 'Recalled the staging deploy port, avoiding a bad restart.'
+
 describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest', () => {
   it('computes pure-TS SHA-256 identically to Node crypto across ASCII, UTF-8, and multi-block strings', () => {
     const samples = [
@@ -526,7 +528,22 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     expect(rated.helpfulIds).toEqual(['mem-1'])
   })
 
-  it('sanitizes helpful summaries in both rating tools and requires a validated positive ID', async () => {
+  it.each([
+    {
+      style: 'terse',
+      promptCap: 140,
+      sanitizerCap: 160,
+      example: TERSE_HELPFUL_SUMMARY_EXAMPLE
+    },
+    {
+      style: 'onboarding',
+      promptCap: 220,
+      sanitizerCap: 240,
+      example: 'In the past, I learned the staging deploy port, and the memory system helped me remember it now to avoid a bad restart.'
+    }
+  ] as const)('uses $style guidance and sanitizes helpful summaries in both rating tools', async ({
+    style, promptCap, sanitizerCap, example
+  }) => {
     const memoryId = 'mem-1'
     const prompt = 'What is the staging deploy port?'
     const transcript = {
@@ -538,35 +555,51 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     }
     const injectedMemories = [{ id: memoryId, snippet: 'Prior fact', injectedAt: 1000 }]
     const context = { sessionId: 's-usefulness-summary', cwd: '/repo', injectedMemories }
-    const longWord = 'x'.repeat(158)
-    const plainSummary = 'Recalled the staging deploy port, avoiding a bad restart.'
+    const longWord = 'x'.repeat(sanitizerCap - 2)
+    const maxLengthSummary = 'x'.repeat(sanitizerCap)
     const polishSummary = 'Przypomniano port wdrożeniowy, unikając błędnego restartu.'
     const cases = [
-      { ids: [memoryId], raw: '  \x1b[32mRecalled\x1b[0m\r\n the\tstaging de\x00ploy \x1b]8;;https://example.test\x07port\x1b]8;;\x07, avoiding a bad restart.\x7f ', expected: plainSummary },
+      { ids: [memoryId], raw: '  \x1b[32mRecalled\x1b[0m\r\n the\tstaging de\x00ploy \x1b]8;;https://example.test\x07port\x1b]8;;\x07, avoiding a bad restart.\x7f ', expected: TERSE_HELPFUL_SUMMARY_EXAMPLE },
       { ids: [memoryId], raw: polishSummary, expected: polishSummary },
+      { ids: [memoryId], raw: maxLengthSummary, expected: maxLengthSummary },
+      { ids: [memoryId], raw: `${maxLengthSummary}x`, expected: `${maxLengthSummary.slice(0, -1)}…` },
       { ids: [memoryId], raw: `${longWord}🚀 tail`, expected: `${longWord}…` },
       { ids: [memoryId], raw: ' \x1b[32m\r\n\x7f ', expected: undefined },
       { ids: [memoryId], raw: 42, expected: undefined },
-      { ids: [], raw: plainSummary, expected: undefined },
-      { ids: ['unknown'], raw: plainSummary, expected: undefined }
+      { ids: [], raw: TERSE_HELPFUL_SUMMARY_EXAMPLE, expected: undefined },
+      { ids: ['unknown'], raw: TERSE_HELPFUL_SUMMARY_EXAMPLE, expected: undefined }
     ]
+    if (style === 'onboarding') {
+      const summary = 'In an earlier session, I learned which staging port the deployment uses, and the memory system helped me recall that setting during the restart so I could verify the target and keep the service available.'
+      cases.push({ ids: [memoryId], raw: summary, expected: summary })
+    }
     for (const { ids, raw, expected } of cases) {
       const llm: LlmTransport = {
         async complete(req) {
           const tool = req.tools![0]
-          expect(tool.input_schema).toMatchObject({ properties: { helpfulSummary: { type: 'string', maxLength: 140 } } })
+          expect(tool.input_schema).toMatchObject({
+            properties: { helpfulSummary: { type: 'string', maxLength: promptCap } }
+          })
           const systemText = typeof req.system === 'string'
             ? req.system
             : (Array.isArray(req.system) ? req.system.map(b => b.text).join('\n') : '')
           const promptText = `${systemText}\n${req.messages.map(m => m.content).join('\n')}`
           expect(promptText).toContain('in the language the user uses in this session')
+          expect(promptText).toContain("fall back to English only if the user's messages are purely code/commands or ambiguous")
+          expect(promptText).toContain(`at most ${promptCap} characters, no Markdown or newlines`)
+          expect(promptText).toContain(example)
+          if (style === 'onboarding') {
+            expect(promptText).toContain('self-explanatory first-person')
+            expect(promptText).toContain('learned previously')
+          }
           const input = tool.name === 'emit_records' ? { records: [], helpfulMemoryIds: ids } : { helpfulIds: ids }
           return { toolUse: { name: tool.name, input: { ...input, helpfulSummary: raw } }, usage: emptyTokenUsage() }
         }
       }
-      const deps = { llm, model: 'claude-sonnet-5-6', maxTokens: 4000 }
+      const deps = { llm, model: 'claude-sonnet-5-6', maxTokens: 4000, helpfulSummaryStyle: style }
       const extracted = await extractRecordsCore(transcript, context, deps)
       const rated = await rateInjectedMemoriesCore(transcript, injectedMemories, deps)
+      expect(extracted.error).toBeUndefined()
       expect(extracted.helpfulSummary).toBe(expected)
       expect(rated.helpfulSummary).toBe(expected)
     }

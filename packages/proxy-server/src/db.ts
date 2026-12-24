@@ -715,6 +715,27 @@ function ensurePendingHelpfulNoticesTable(db: Database): void {
   }
 }
 
+function ensureHelpfulNoticeTables(db: Database): void {
+  ensurePendingHelpfulNoticesTable(db)
+  const deliveryCountsTable = db.query(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'helpful_notice_delivery_counts'`
+  )
+  if (deliveryCountsTable.get()) return
+
+  db.transaction(() => {
+    if (deliveryCountsTable.get()) return
+    db.exec(`
+      CREATE TABLE helpful_notice_delivery_counts (
+        user_id TEXT PRIMARY KEY,
+        delivered_count INTEGER NOT NULL
+      );
+      INSERT OR IGNORE INTO helpful_notice_delivery_counts (user_id, delivered_count)
+      SELECT user_id, COUNT(*) FROM pending_helpful_notices
+      WHERE delivered_at > 0 GROUP BY user_id;
+    `)
+  }).immediate()
+}
+
 function ensureActiveSessionsColumns(db: Database): void {
   const cols = new Set(
     db
@@ -755,7 +776,7 @@ function migrateSchema(db: Database, embeddingDim: number): void {
     migrateV5ToV6Providers(db)
     ensureActiveSessionsColumns(db)
     ensureRerankCapturesTable(db)
-    ensurePendingHelpfulNoticesTable(db)
+    ensureHelpfulNoticeTables(db)
 
     if (currentMeta?.embeddingDim === undefined) {
       db.run(
@@ -796,7 +817,7 @@ export function initializeNamespaceSchema(
   ) {
     ensureActiveSessionsColumns(db)
     ensureRerankCapturesTable(db)
-    ensurePendingHelpfulNoticesTable(db)
+    ensureHelpfulNoticeTables(db)
     return
   }
   if (existingMeta?.schemaVersion === '3' || existingMeta?.schemaVersion === '4' || existingMeta?.schemaVersion === '5') {
@@ -810,7 +831,7 @@ export function initializeNamespaceSchema(
   db.exec(SCHEMA_DDL)
   ensureActiveSessionsColumns(db)
   ensureRerankCapturesTable(db)
-  ensurePendingHelpfulNoticesTable(db)
+  ensureHelpfulNoticeTables(db)
   ensureExtractionRunsV4Columns(db)
   db.exec(SCHEMA_V4_ADDITIVE_DDL)
   db.transaction(() => migrateV5ToV6Providers(db)).immediate()

@@ -41,7 +41,11 @@ import {
   type ObservePayload,
   type ObserveToolCallInput
 } from './session-wire-mapper.js'
-import { normalizeNoticeUserId, peekPendingHelpfulNotice } from './sqlite-helpful-notices.js'
+import {
+  helpfulSummaryStyleForUser,
+  normalizeNoticeUserId,
+  peekPendingHelpfulNotice
+} from './sqlite-helpful-notices.js'
 import {
   SqliteSessionObserverStore,
   SqliteSettingsStore,
@@ -898,6 +902,7 @@ export class SessionObserver {
         maxTranscriptChars: HELPFUL_RATING_TRANSCRIPT_CHARS,
         maxPromptTooLongRetries: 0,
         extraSystemGuidance: MID_SESSION_GUIDANCE,
+        helpfulSummaryStyle: helpfulSummaryStyleForUser(dbPool.getDb(namespace), userId),
         clock,
         tokenUsage: adapters.tokenUsage,
         sessionId,

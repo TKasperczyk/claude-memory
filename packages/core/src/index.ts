@@ -579,6 +579,7 @@ export {
   type ExtractionContext,
   type ExtractionSystemPromptOptions,
   type HelpfulIdsValidation,
+  type HelpfulSummaryStyle,
   type RateInjectedMemoriesDeps
 } from './extract.js'
 

@@ -25,6 +25,7 @@ import {
   type ExtractionFailure,
   type ExtractionFlushReason,
   type ExtractionRun,
+  type HelpfulSummaryStyle,
   type IdGenerator,
   type LlmTransport,
   type MemoryRecord
@@ -44,6 +45,7 @@ import {
 } from './sqlite-analytics.js'
 import {
   enqueueHelpfulNotice,
+  helpfulSummaryStyleForUser,
   normalizeNoticeUserId,
   readSessionNoticeUserId
 } from './sqlite-helpful-notices.js'
@@ -458,6 +460,9 @@ export async function extractSessionDelta(
   let memoryContext = { injectedMemories: allInjectedMemories, earlierSessionRecords: visibleEarlierRecords }
   let retriedWithoutMemoryContext = false
   let skippedPoisonedInjectedMemories = false
+  const helpfulSummaryStyle: HelpfulSummaryStyle = unratedMemories.length > 0
+    ? helpfulSummaryStyleForUser(dbPool.getDb(namespace), session.userId)
+    : 'terse'
 
   try {
     let tokenSplitRetries = 0
@@ -487,6 +492,7 @@ export async function extractSessionDelta(
           clock,
           ids,
           tokenUsage: adapters.tokenUsage,
+          helpfulSummaryStyle,
           isCatchAllProject: isCatchAllDirectory,
           includeHistoryPreview: true,
           includeStaticDocsGuidance: false,
@@ -676,6 +682,7 @@ export async function extractSessionDelta(
           llm,
           model: persisted.settings.extractionModel,
           maxTokens: extractionMaxTokens,
+          helpfulSummaryStyle,
           clock,
           tokenUsage: adapters.tokenUsage,
           sessionId,
