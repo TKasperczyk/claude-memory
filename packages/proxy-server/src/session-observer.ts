@@ -1038,8 +1038,8 @@ export class SessionObserver {
               if (!backoff || !backoff.retentionExpired) {
                 return
               }
-            } else if (outcome.hasMore) {
-              // Multi-chunk session still has unextracted events; continue on next sweep.
+            } else if (outcome.hasMore || outcome.retrievalCountsPending) {
+              // Keep unfinished extraction or retrieval accounting eligible for the next sweep.
               return
             } else {
               observerStore.clearExtractionFailure(item.sessionId, item.provider)

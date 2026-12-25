@@ -1,3 +1,4 @@
+import { MAX_PROCEDURE_STEPS } from './context.js'
 import { coerceRecordFields, defaultNextId } from './extract.js'
 import { completeWithTool } from './llm-helpers.js'
 import { asScope, asTrimmedString, isPlainObject } from './parsing.js'
@@ -13,7 +14,6 @@ import type { MemoryRecord, RecordScope, TokenUsage } from './types.js'
 const CHUNK_CHARS = 14_000
 const MAX_CHUNKS = 64
 const MAX_BLOCK_CHARS = CHUNK_CHARS * 4
-const MAX_PROCEDURE_STEPS = 5
 const ROOT_SECTION = 'Document'
 const TABLE_SEPARATOR = /^\s*\|?\s*:?-+:?(?:\s*\|\s*:?-+:?)*\s*\|?\s*$/
 const DOCUMENT_INJECTION = /\b(?:ignore|disregard|override)\s+(?:(?:all|the|any)\s+)*(?:(?:previous|prior|above|system|developer)\s+)+(?:instructions|prompts?|rules)\b|\b(?:reveal|print|return)\s+(?:the|your)\s+(?:system|developer)\s+prompt\b/i

@@ -282,7 +282,6 @@ export type ListRecordsSort = 'recent' | 'helpful' | 'retrieved'
 
 export interface ListRecordsPageOptions {
   q?: string
-  sourceId?: string
   type?: RecordType
   scope?: RecordScope
   project?: string
@@ -986,7 +985,7 @@ export class SqliteMemoryStore implements MemoryStore {
     this.syncVectorIndexAfterWrite(payload)
   }
 
-  async update(id: string, updates: Partial<MemoryRecord>): Promise<boolean> {
+  async update(id: string, updates: Partial<MemoryRecord>, apiKey = this.openRouterApiKey): Promise<boolean> {
     const initial = await this.getById(id, { includeEmbedding: false })
     if (!initial) return false
 
@@ -1008,7 +1007,7 @@ export class SqliteMemoryStore implements MemoryStore {
       const exactForEmbed = buildExactText(normalizedForEmbed)
       computedEmbeddingInput = buildEmbeddingInput(normalizedForEmbed, exactForEmbed, contentForEmbed)
       const [vec] = await this.embedder.embed([computedEmbeddingInput], {
-        apiKey: this.openRouterApiKey
+        apiKey
       })
       computedEmbedding = truncateAndNormalizeMrl(vec, this.embeddingDim)
     }
@@ -1091,7 +1090,7 @@ export class SqliteMemoryStore implements MemoryStore {
 
       if (retryEmbeddingInput && this.embedder) {
         const [vec] = await this.embedder.embed([retryEmbeddingInput], {
-          apiKey: this.openRouterApiKey
+          apiKey
         })
         computedEmbedding = truncateAndNormalizeMrl(vec, this.embeddingDim)
         computedEmbeddingInput = retryEmbeddingInput
@@ -2117,6 +2116,13 @@ export class SqliteMemoryStore implements MemoryStore {
   }
 
   listRecordsPage(options: ListRecordsPageOptions = {}): ListRecordsPageResult {
+    return this.listRecordsPageWithFilter(options)
+  }
+
+  protected listRecordsPageWithFilter(
+    options: ListRecordsPageOptions,
+    filter?: { clause: string; params: SQLQueryBindings[] }
+  ): ListRecordsPageResult {
     const db = this.getDb()
     const limit = options.limit !== undefined ? clampSafeNonNegativeInt(options.limit, 0) : 25
     const offset = clampSafeNonNegativeInt(options.offset ?? 0, 0)
@@ -2124,8 +2130,8 @@ export class SqliteMemoryStore implements MemoryStore {
     const sort: ListRecordsSort = options.sort ?? 'recent'
     const projects = listDistinctMemoryProjects(db)
 
-    const clauses: string[] = []
-    const params: SQLQueryBindings[] = []
+    const clauses = filter ? [filter.clause] : []
+    const params: SQLQueryBindings[] = filter ? [...filter.params] : []
 
     if (options.type) {
       clauses.push('m.type = ?')
@@ -2140,10 +2146,6 @@ export class SqliteMemoryStore implements MemoryStore {
       const pf = buildProjectFilterSql('m.project', trimmedProject)
       clauses.push(pf.clause)
       params.push(...pf.params)
-    }
-    if (options.sourceId !== undefined) {
-      clauses.push('EXISTS (SELECT 1 FROM team_source_records tsr WHERE tsr.source_id = ? AND tsr.memory_id = m.id)')
-      params.push(options.sourceId)
     }
     if (options.deprecated === true) {
       clauses.push('m.deprecated != 0')

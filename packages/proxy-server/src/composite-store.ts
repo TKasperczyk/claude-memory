@@ -1,5 +1,6 @@
 import {
   assignTieAwareDenseRanks,
+  computeSmoothedUtility,
   fuseHybridSearchCandidates,
   interleaveKeywordBatches,
   resolveHybridSearchConfig,
@@ -18,7 +19,7 @@ import type { SqliteMemoryStore } from './sqlite-memory-store.js'
 
 function mergeKeywordHits<T extends HybridKeywordCandidate>(personal: readonly T[], team: readonly T[], limit: number) {
   const localLists = [personal, team].map(hits => {
-    const ranks = assignTieAwareDenseRanks(hits, hit => hit.bm25Score ?? 0)
+    const ranks = assignTieAwareDenseRanks(hits, hit => hit.bm25Score ?? 0, 0)
     return hits.map((hit, index) => ({ hit: { ...hit, bm25Rank: ranks[index]! }, index }))
   })
   return localLists.flat()
@@ -94,22 +95,17 @@ export class CompositeRetrievalStore implements MemoryRetrievalStore, MemoryBm25
     const keywordCandidates = mergeKeywordHits(personalKeywords, teamKeywords, config.keywordLimit)
     if (!config.vectorWeight && config.keywordWeight > 0) {
       const qualified = keywordCandidates.slice(0, config.limit).map(hit => ({
-        ...hit, similarity: 0, keywordMatch: true, score: hit.bm25Score ?? 0
+        ...hit, similarity: 0, keywordMatch: true,
+        score: config.keywordWeight + computeSmoothedUtility(hit.record) * config.usageRatioWeight
       }))
       return config.diagnostic ? { qualified, nearMisses: [] } : qualified
     }
 
-    const vectorOnly = config.vectorWeight > 0 && config.keywordWeight === 0
-    const fused = fuseHybridSearchCandidates({
+    return fuseHybridSearchCandidates({
       ...config,
-      limit: vectorOnly ? Math.max(config.limit, personal.vectorCandidates.length + team.vectorCandidates.length) : config.limit,
       keywordCandidates,
       vectorCandidates: [...personal.vectorCandidates, ...team.vectorCandidates],
       belowThresholdVectorCandidates: [...personal.belowThresholdVectorCandidates, ...team.belowThresholdVectorCandidates]
     })
-    if (!vectorOnly) return fused
-    const bySimilarity = (results: HybridSearchResult[]) =>
-      results.sort((a, b) => b.similarity - a.similarity).slice(0, config.limit)
-    return Array.isArray(fused) ? bySimilarity(fused) : { ...fused, qualified: bySimilarity(fused.qualified) }
   }
 }

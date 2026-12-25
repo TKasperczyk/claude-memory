@@ -82,7 +82,8 @@ export const SHARED_SCOPE_MIN_SIMILARITY = 0.55
 
 export function assignTieAwareDenseRanks<T>(
   items: readonly T[],
-  getScore: (item: T) => number
+  getScore: (item: T) => number,
+  tieEpsilon = RRF_TIE_EPSILON
 ): number[] {
   if (items.length === 0) return []
   const indexed = items.map((item, idx) => {
@@ -98,7 +99,7 @@ export function assignTieAwareDenseRanks<T>(
 
   for (let i = 1; i < indexed.length; i += 1) {
     const entry = indexed[i]!
-    if (groupAnchorScore - entry.score > RRF_TIE_EPSILON) {
+    if (groupAnchorScore - entry.score > tieEpsilon) {
       currentRank += 1
       groupAnchorScore = entry.score
     }
@@ -652,7 +653,7 @@ export async function runStage1Stage2Retrieval(args: {
       bm25Rank !== undefined && Number.isFinite(bm25Rank) && bm25Rank >= 0 ? bm25Rank : undefined
     )
     const fallbackRanks = sourceRanks.some(rank => rank === undefined)
-      ? assignTieAwareDenseRanks(list, hit => hit.bm25Score ?? hit.score)
+      ? assignTieAwareDenseRanks(list, hit => hit.bm25Score ?? hit.score, 0)
       : []
     list.forEach((hit, idx) => {
       const { bm25Rank, ...result } = hit

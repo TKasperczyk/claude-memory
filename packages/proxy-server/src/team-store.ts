@@ -3,14 +3,18 @@ import type { Database } from 'bun:sqlite'
 import {
   CONTENT_MAX_LENGTH,
   DEFAULT_SETTINGS,
+  MAX_PROCEDURE_STEPS,
   TEAM_RECORD_ID_PREFIX,
+  asStringArray,
   buildEmbeddingInput,
   extractDocumentRecordsCore,
   isPlainObject,
+  isTeamRecord,
   isTeamRecordId,
-  isValidRecord,
-  normalizeRecord,
+  needsEmbeddingRefresh,
   normalizeTeamRecordInput,
+  resolveProject,
+  sanitizeTeamSourceTitle,
   serializeRecord,
   systemClock,
   type Clock,
@@ -31,13 +35,15 @@ import {
   loadMemoryRecordsByIds,
   SqliteMemoryStore,
   type PreparedMemoryInsertRow,
-  type SqliteMemoryStoreOptions,
+  type ListRecordsPageOptions,
   type StoredMemoryRow
 } from './sqlite-memory-store.js'
 import { encodeFloat32Blob, VectorIndexCache } from './vector-index.js'
 
 const TEAM_NAMESPACE = 'knowledge'
 const INTERRUPTED = 'Interrupted by server restart'
+const DRAFT_CONFLICT = 'Source changed since this draft was loaded; refresh and review the latest draft'
+const UNTITLED_DOCUMENT = 'Untitled document'
 const EMBEDDING_BATCH_SIZE = 32
 
 export function initializeTeamKnowledgeSchema(db: Database): void {
@@ -151,10 +157,6 @@ export class TeamKnowledgeError extends Error {
 }
 
 class TeamSqliteMemoryStore extends SqliteMemoryStore {
-  constructor(options: SqliteMemoryStoreOptions, private readonly onCommit: (editedId?: string) => void) {
-    super(options)
-  }
-
   protected override hydrateRow(row: StoredMemoryRow, includeEmbeddings: boolean): MemoryRecord | null {
     const record = super.hydrateRow(row, includeEmbeddings)
     return record ? { ...record, kind: 'team' } : null
@@ -163,32 +165,49 @@ class TeamSqliteMemoryStore extends SqliteMemoryStore {
   override async insert(record: MemoryRecord): Promise<void> {
     if (!isTeamRecordId(record.id)) throw new Error('Invalid team record ID')
     await super.insert({ ...record, kind: 'team' })
-    this.onCommit()
   }
 
-  override async update(id: string, updates: Partial<MemoryRecord>): Promise<boolean> {
-    const updated = await super.update(id, updates)
-    if (updated) this.onCommit(id)
-    return updated
+  override listRecordsPage(options: ListRecordsPageOptions & { sourceId?: string } = {}) {
+    const { sourceId, ...filters } = options
+    return this.listRecordsPageWithFilter(filters, sourceId === undefined ? undefined : {
+      clause: 'EXISTS (SELECT 1 FROM team_source_records tsr WHERE tsr.source_id = ? AND tsr.memory_id = m.id)',
+      params: [sourceId]
+    })
   }
+}
 
-  override async patchMany(...args: Parameters<SqliteMemoryStore['patchMany']>): Promise<number> {
-    const updated = await super.patchMany(...args)
-    if (updated) this.onCommit()
-    return updated
+function publishablePersonalFields(record: MemoryRecord): Record<string, unknown> {
+  const { type, scope, volatility, ttlDays, entities } = record
+  const fields = { type, scope, project: resolveProject(record), volatility, ttlDays, entities }
+  switch (record.type) {
+    case 'command':
+      return {
+        ...fields, command: record.command, exitCode: record.exitCode, outcome: record.outcome,
+        resolution: record.resolution, context: { cwd: '', intent: record.context?.intent }
+      }
+    case 'error':
+      return {
+        ...fields, errorText: record.errorText, errorType: record.errorType, cause: record.cause,
+        resolution: record.resolution, context: { file: record.context?.file, tool: record.context?.tool }
+      }
+    case 'discovery':
+      return { ...fields, what: record.what, where: record.where, evidence: record.evidence, confidence: record.confidence }
+    case 'procedure':
+      return {
+        ...fields, name: record.name, steps: asStringArray(record.steps, { trim: true, filterEmpty: true }),
+        prerequisites: record.prerequisites, verification: record.verification
+      }
+    case 'warning':
+      return { ...fields, avoid: record.avoid, useInstead: record.useInstead, reason: record.reason, severity: record.severity }
   }
+}
 
-  override async incrementCounters(deltas: MemoryCounterDelta[]): Promise<number> {
-    const updated = await super.incrementCounters(deltas)
-    if (updated) this.onCommit()
-    return updated
-  }
-
-  override async batchUpdate(...args: Parameters<SqliteMemoryStore['batchUpdate']>) {
-    const result = await super.batchUpdate(...args)
-    if (result.updated) this.onCommit()
-    return result
-  }
+interface PublishSourceOptions {
+  replaceExisting?: boolean
+  actor?: AuditActor
+  expectedUpdatedAt?: number
+  expectedRevision?: number
+  apiKey?: string
 }
 
 export interface TeamKnowledgeStoreOptions {
@@ -197,17 +216,19 @@ export interface TeamKnowledgeStoreOptions {
   llm?: LlmTransport
   vectorMaxBytes?: number
   vectorIdleTtlMs?: number
+  dbIdleTtlMs?: number
   clock?: Clock
 }
 
 export class TeamKnowledgeStore {
-  readonly store: SqliteMemoryStore
+  readonly store: TeamSqliteMemoryStore
   private readonly dbPool: NamespaceDbPool
   private readonly teamVectorCache: VectorIndexCache
   private readonly clock: Clock
   private readonly jobs = new Map<string, ExtractionJob>()
   private readonly shutdown = new AbortController()
   private activeQueue?: Promise<void>
+  private activeJob?: { id: string; controller: AbortController }
 
   constructor(private readonly options: TeamKnowledgeStoreOptions) {
     this.clock = options.clock ?? systemClock
@@ -217,14 +238,12 @@ export class TeamKnowledgeStore {
     })
     this.dbPool = new NamespaceDbPool({
       dataDir: path.join(options.dataDir, 'team'), maxOpenDbs: 1, embeddingDim: dim, clock: this.clock,
+      idleTtlMs: options.dbIdleTtlMs,
       onEvict: namespace => { this.teamVectorCache.invalidate(namespace) }
     })
     this.store = new TeamSqliteMemoryStore({
       namespace: TEAM_NAMESPACE, dbPool: this.dbPool, vectorCache: this.teamVectorCache,
       embedder: options.baseEmbedder, clock: this.clock
-    }, editedId => {
-      this.invalidate()
-      if (editedId) this.db.run('UPDATE team_source_records SET manually_edited = 1 WHERE memory_id = ?', editedId)
     })
     initializeTeamKnowledgeSchema(this.db)
     this.failInterruptedSources()
@@ -240,7 +259,7 @@ export class TeamKnowledgeStore {
 
   private failInterruptedSources(): void {
     this.db.run(
-      "UPDATE team_sources SET status = 'failed', error_message = ?, updated_at = ? WHERE status = 'extracting'",
+      "UPDATE team_sources SET status = 'failed', error_message = ?, updated_at = MAX(updated_at + 1, ?) WHERE status = 'extracting'",
       INTERRUPTED, this.clock.now()
     )
   }
@@ -252,6 +271,10 @@ export class TeamKnowledgeStore {
       this.failInterruptedSources()
     }
     await this.activeQueue
+  }
+
+  evictIdle(): number {
+    return this.dbPool.evictIdle() + this.teamVectorCache.evictIdle()
   }
 
   close(): void {
@@ -315,13 +338,14 @@ export class TeamKnowledgeStore {
         filename = excluded.filename, content_hash = excluded.content_hash, cleaned_text = excluded.cleaned_text,
         status = excluded.status, error_message = NULL, draft_records_json = '[]',
         updated_by_user_id = excluded.updated_by_user_id, updated_by_name = excluded.updated_by_name,
-        updated_at = excluded.updated_at
-    `, id, input.title ?? previous?.title ?? input.filename ?? 'Untitled document',
+        updated_at = MAX(team_sources.updated_at + 1, excluded.updated_at)
+    `, id, input.title ?? previous?.title ?? input.filename ?? UNTITLED_DOCUMENT,
     input.sourceUrl ?? previous?.source_url ?? null, input.format, input.filename ?? previous?.filename ?? null,
     input.contentHash, input.cleanedText, userId, name, userId, name, now, now)
 
     this.jobs.delete(id)
     this.jobs.set(id, { scope: input.scope, project: input.project })
+    this.abortActiveJob(id)
     this.startQueue()
     return { unchanged: false, source: this.getSource(id)! }
   }
@@ -337,32 +361,40 @@ export class TeamKnowledgeStore {
       })
   }
 
+  private abortActiveJob(id: string): void {
+    if (this.activeJob?.id === id) this.activeJob.controller.abort()
+  }
+
   private async drainQueue(): Promise<void> {
     while (!this.shutdown.signal.aborted && this.jobs.size) {
       const [id, job] = this.jobs.entries().next().value!
+      const controller = new AbortController()
+      this.activeJob = { id, controller }
+      const signal = AbortSignal.any([this.shutdown.signal, controller.signal])
       try {
         const source = this.sourceRow(id)
         if (!source) continue
         if (!this.options.llm) throw new Error('Document extraction transport is unavailable')
         const { records, tokenUsage } = await extractDocumentRecordsCore({
           ...job, title: source.title, text: source.cleaned_text,
-          model: DEFAULT_SETTINGS.extractionModel, signal: this.shutdown.signal
+          model: DEFAULT_SETTINGS.extractionModel, signal
         }, this.options.llm)
-        if (this.shutdown.signal.aborted || this.jobs.get(id) !== job) continue
+        if (signal.aborted || this.jobs.get(id) !== job) continue
         const timestamp = this.clock.now()
         new SqliteTokenUsageRecorder({ namespace: TEAM_NAMESPACE, dbPool: this.dbPool }).record({
           ...tokenUsage, timestamp, source: 'extraction', model: DEFAULT_SETTINGS.extractionModel, runId: id
         })
         this.db.run(`
-          UPDATE team_sources SET status = 'draft', draft_records_json = ?, updated_at = ? WHERE id = ?
+          UPDATE team_sources SET status = 'draft', draft_records_json = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ?
         `, JSON.stringify(records), timestamp, id)
       } catch (error) {
-        if (!this.shutdown.signal.aborted && this.jobs.get(id) === job) {
+        if (!signal.aborted && this.jobs.get(id) === job) {
           this.db.run(`
-            UPDATE team_sources SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?
+            UPDATE team_sources SET status = 'failed', error_message = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ?
           `, sanitizeClientErrorMessage(error, [], 'Document extraction failed'), this.clock.now(), id)
         }
       } finally {
+        this.activeJob = undefined
         if (this.jobs.get(id) === job) this.jobs.delete(id)
       }
     }
@@ -370,11 +402,17 @@ export class TeamKnowledgeStore {
 
   private prepareRecord(input: unknown, now: number): MemoryRecord {
     const record = normalizeTeamRecordInput(input, TEAM_RECORD_ID_PREFIX + crypto.randomUUID(), now)
-    if (!record) throw new TeamKnowledgeError(400, 'Invalid team record')
+    if (!record) {
+      if (isPlainObject(input) && input.type === 'procedure'
+        && asStringArray(input.steps, { filterEmpty: true, trim: true }).length > MAX_PROCEDURE_STEPS) {
+        throw new TeamKnowledgeError(400, `Team procedures must have at most ${MAX_PROCEDURE_STEPS} steps`)
+      }
+      throw new TeamKnowledgeError(400, 'Invalid team record')
+    }
     return record
   }
 
-  private async prepareEmbeddings(records: MemoryRecord[]): Promise<PreparedMemoryInsertRow[]> {
+  private async prepareEmbeddings(records: MemoryRecord[], apiKey?: string): Promise<PreparedMemoryInsertRow[]> {
     const rows: PreparedMemoryInsertRow[] = []
     const { baseEmbedder } = this.options
     const dim = baseEmbedder.dimensions
@@ -383,7 +421,7 @@ export class TeamKnowledgeStore {
     }
     for (let offset = 0; offset < records.length; offset += EMBEDDING_BATCH_SIZE) {
       const batch = records.slice(offset, offset + EMBEDDING_BATCH_SIZE)
-      const vectors = await baseEmbedder.embed(batch.map(record => buildEmbeddingInput(record)))
+      const vectors = await baseEmbedder.embed(batch.map(record => buildEmbeddingInput(record)), { apiKey })
       if (vectors.length !== batch.length) throw new Error('Embedding service returned the wrong number of vectors')
       batch.forEach((record, index) => {
         rows.push({ record, embeddingBlob: encodeFloat32Blob(vectors[index]!, dim), embeddingDim: dim })
@@ -397,39 +435,32 @@ export class TeamKnowledgeStore {
     this.invalidate()
   }
 
-  async createRecord(input: unknown): Promise<MemoryRecord> {
+  async createRecord(input: unknown, apiKey?: string): Promise<MemoryRecord> {
     const now = this.clock.now()
     const record = this.prepareRecord(input, now)
-    this.insertRows(await this.prepareEmbeddings([record]), now)
+    this.insertRows(await this.prepareEmbeddings([record], apiKey), now)
     return (await this.store.getById(record.id))!
   }
 
-  async promotePersonalRecord(personalStore: SqliteMemoryStore, id: string): Promise<MemoryRecord> {
+  async promotePersonalRecord(personalStore: SqliteMemoryStore, id: string, apiKey?: string): Promise<MemoryRecord> {
     const resolution = isTeamRecordId(id) ? undefined : await personalStore.resolveRecordByIdOrPrefix(id)
     if (resolution?.status === 'ambiguous') throw new TeamKnowledgeError(409, 'Personal record ID is ambiguous')
     if (resolution?.status !== 'resolved') throw new TeamKnowledgeError(404, 'Personal record not found')
     const original = await personalStore.getById(resolution.record.id, { includeEmbedding: true })
-    if (!original || isTeamRecordId(original.id)) throw new TeamKnowledgeError(404, 'Personal record not found')
-    const {
-      embedding, sourceSessionId, sourceCompactionEpoch, sourceExcerpt, teamSource, relations, supersedes,
-      successCount, failureCount, retrievalCount, usageCount, lastRetrievedAt, lastUsed, deprecated,
-      deprecatedReason, deprecatedAt, supersedingRecordId, lastGeneralizationCheck, lastGlobalCheck,
-      lastConsolidationCheck, lastCrossTypeConsolidationCheck, lastConflictCheck, lastCurrentnessCheck,
-      lastWarningSynthesisCheck, ...content
-    } = original
+    if (!original || isTeamRecord(original)) throw new TeamKnowledgeError(404, 'Personal record not found')
+    if (original.deprecated) throw new TeamKnowledgeError(409, 'Deprecated personal records cannot be promoted')
     const now = this.clock.now()
-    const record = normalizeRecord({
-      ...content, id: TEAM_RECORD_ID_PREFIX + crypto.randomUUID(), kind: 'team', timestamp: now, createdAt: now
-    }, now)
-    if (!isValidRecord(record)) throw new TeamKnowledgeError(400, 'Invalid personal record')
+    const record = this.prepareRecord(publishablePersonalFields(original), now)
+    if (record.type === 'warning') delete record.synthesizedAt
+    const { embedding } = original
     const dim = this.store.embeddingDim
     let embeddingBlob: Uint8Array | undefined
-    if (embedding?.length === dim) {
+    if (embedding?.length === dim && !needsEmbeddingRefresh(original, record)) {
       try { embeddingBlob = encodeFloat32Blob(embedding, dim) } catch { /* Re-embed invalid vectors. */ }
     }
     this.insertRows(embeddingBlob
       ? [{ record, embeddingBlob, embeddingDim: dim }]
-      : await this.prepareEmbeddings([record]), now)
+      : await this.prepareEmbeddings([record], apiKey), now)
     return (await this.store.getById(record.id))!
   }
 
@@ -447,25 +478,23 @@ export class TeamKnowledgeStore {
   }
 
   async publishSource(
-    id: string, records: readonly unknown[], replaceExisting = true, actor?: AuditActor
+    id: string, records: readonly unknown[], options: PublishSourceOptions = {}
   ) {
     const source = this.sourceRow(id)
     if (!source) throw new TeamKnowledgeError(404, 'Source not found')
+    const { expectedUpdatedAt = source.updated_at, expectedRevision = source.revision, replaceExisting = true, actor, apiKey } = options
+    if (source.updated_at !== expectedUpdatedAt || source.revision !== expectedRevision) {
+      throw new TeamKnowledgeError(409, DRAFT_CONFLICT)
+    }
     if (source.status !== 'draft' && source.status !== 'published') {
       throw new TeamKnowledgeError(409, 'Source must have a completed draft before publishing')
     }
     const revision = source.revision + (source.published_at === null ? 0 : 1)
     const now = this.clock.now()
-    const preserve = new Set<string>()
+    const title = sanitizeTeamSourceTitle(source.title) ?? UNTITLED_DOCUMENT
     const prepared: MemoryRecord[] = []
     for (const input of records) {
       if (!isPlainObject(input)) throw new TeamKnowledgeError(400, 'Invalid document record')
-      const previousId = typeof input.id === 'string' && isTeamRecordId(input.id) ? input.id : undefined
-      if (input.preserve === true || (previousId && input.type === undefined)) {
-        if (!previousId) throw new TeamKnowledgeError(400, 'Preserved record must have a team record ID')
-        preserve.add(previousId)
-        continue
-      }
       if (input.type === 'command') throw new TeamKnowledgeError(400, 'Document records cannot be commands')
       if ((input.section != null && typeof input.section !== 'string')
         || (input.sourceExcerpt != null && typeof input.sourceExcerpt !== 'string')) {
@@ -475,43 +504,28 @@ export class TeamKnowledgeStore {
       const record = this.prepareRecord(input, now)
       if (!record.sourceExcerpt?.trim()) delete record.sourceExcerpt
       record.teamSource = {
-        id, title: source.title, ...(source.source_url ? { url: source.source_url } : {}),
+        id, title, ...(source.source_url ? { url: source.source_url } : {}),
         ...(section ? { section } : {}), revision
       }
       prepared.push(record)
     }
 
-    const rows = await this.prepareEmbeddings(prepared)
+    const rows = await this.prepareEmbeddings(prepared, apiKey)
     const db = this.db
     const publishedAt = this.clock.now()
     const deprecatedCount = db.transaction(() => {
-      const current = this.sourceRow(id)
-      if (!current || current.revision !== source.revision || current.content_hash !== source.content_hash
-        || current.status !== source.status || current.updated_at !== source.updated_at
-        || current.title !== source.title || current.source_url !== source.source_url
-        || current.draft_records_json !== source.draft_records_json) {
-        throw new TeamKnowledgeError(409, 'Source changed while preparing embeddings')
+      const current = db.query<Pick<SourceRow, 'updated_at' | 'revision'>, [string]>(
+        'SELECT updated_at, revision FROM team_sources WHERE id = ?'
+      ).get(id)
+      if (!current || current.updated_at !== expectedUpdatedAt || current.revision !== expectedRevision) {
+        throw new TeamKnowledgeError(409, DRAFT_CONFLICT)
       }
-
-      const linked = db.query<{ id: string }, [string]>(`
-        SELECT m.id FROM team_source_records tsr JOIN memories m ON m.id = tsr.memory_id
-        WHERE tsr.source_id = ? AND m.deprecated = 0
-      `).all(id)
-      const activeIds = new Set(linked.map(row => row.id))
-      if ([...preserve].some(memoryId => !activeIds.has(memoryId))) {
-        throw new TeamKnowledgeError(400, 'Preserved record must be active and linked to this source')
-      }
-      let deprecated = 0
-      if (replaceExisting) {
-        const supersede = db.prepare(`
-          UPDATE memories SET deprecated = 1, deprecated_at = ?, deprecated_reason = ? WHERE id = ?
-        `)
-        for (const memoryId of activeIds) {
-          if (!preserve.has(memoryId)) {
-            deprecated += supersede.run(publishedAt, `Superseded by source revision ${revision}`, memoryId).changes
-          }
-        }
-      }
+      const deprecated = replaceExisting
+        ? db.run(`
+          UPDATE memories SET deprecated = 1, deprecated_at = ?, deprecated_reason = ?
+          WHERE deprecated = 0 AND id IN (SELECT memory_id FROM team_source_records WHERE source_id = ?)
+        `, publishedAt, `Superseded by source revision ${revision}`, id).changes
+        : 0
       insertPreparedMemoryBatch(db, rows, { embeddingDim: this.store.embeddingDim, nowMs: now })
       const link = db.prepare(`
         INSERT INTO team_source_records(source_id, memory_id, revision, section, source_excerpt)
@@ -522,7 +536,7 @@ export class TeamKnowledgeStore {
       }
       db.run(`
         UPDATE team_sources SET status = 'published', revision = ?, draft_records_json = '[]',
-          updated_by_user_id = ?, updated_by_name = ?, published_at = ?, updated_at = ? WHERE id = ?
+          updated_by_user_id = ?, updated_by_name = ?, published_at = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ?
       `, revision, actor?.userId ?? null, actor?.name ?? null, publishedAt, publishedAt, id)
       return deprecated
     }).immediate()
@@ -545,6 +559,7 @@ export class TeamKnowledgeStore {
     }).immediate()
     this.invalidate()
     this.jobs.delete(id)
+    this.abortActiveJob(id)
     return deprecatedCount
   }
 }

@@ -51,6 +51,7 @@ import { DEFAULT_WIRE_PATHS } from './wire-types.js'
 
 const OBSERVE_MAX_BODY_BYTES = 16 * 1024 * 1024
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000
+const SERVER_IDLE_TIMEOUT_SECONDS = 120
 
 export interface MemorySidecarDeps {
   fetchFn?: FetchLike
@@ -274,6 +275,7 @@ export function createSidecarServer(
     llm: retrievalLlm,
     vectorMaxBytes: config.vectorMaxBytes,
     vectorIdleTtlMs: config.vectorIdleTtlMs,
+    dbIdleTtlMs: config.dbIdleTtlMs,
     clock
   }) : undefined
 
@@ -326,7 +328,7 @@ export function createSidecarServer(
 
   function resolveRequestOpenRouterKeys(
     req: Request,
-    namespace: string,
+    namespace: string | undefined,
     bodyKey?: string,
     bodyHasKey?: boolean,
     bodyUserId?: string
@@ -351,7 +353,7 @@ export function createSidecarServer(
       || undefined
 
     if (hasKeySignal === false) {
-      observer.clearNamespaceApiKey(namespace, userId)
+      if (namespace) observer.clearNamespaceApiKey(namespace, userId)
       return {
         userId,
         userKey: undefined,
@@ -362,7 +364,7 @@ export function createSidecarServer(
 
     if (rawUserKey) {
       const isUserPersonalKey = rawUserKey !== serverEmbedApiKey?.trim()
-      if (isUserPersonalKey) {
+      if (namespace && isUserPersonalKey) {
         observer.setNamespaceApiKey(namespace, rawUserKey, userId)
       }
       return {
@@ -543,7 +545,8 @@ export function createSidecarServer(
           return errorJson(400, error instanceof InvalidNamespaceError ? error.message : 'Invalid X-Memory-Namespace')
         }
       }
-      return handleTeamRoute({ req, url, namespace, teamStore, dbPool, vectorCache, clock })
+      const { callTimeKey } = resolveRequestOpenRouterKeys(req, namespace)
+      return handleTeamRoute({ req, url, namespace, openRouterApiKey: callTimeKey, teamStore, dbPool, vectorCache, clock })
     }
 
     const isNoticeAck = pathname === '/v1/memory/notices/ack'
@@ -702,13 +705,13 @@ export function createSidecarServer(
     async start(): Promise<void> {
       if (bunServer) return
 
+      const serveOptions = { idleTimeout: SERVER_IDLE_TIMEOUT_SECONDS, fetch: handleRequest, error: handleServeError }
       if (config.socketPath) {
         const resolvedSocket = path.resolve(config.socketPath)
         prepareSocketPath(resolvedSocket)
         bunServer = Bun.serve({
           unix: resolvedSocket,
-          fetch: handleRequest,
-          error: handleServeError
+          ...serveOptions
         })
         fs.chmodSync(resolvedSocket, config.socketMode)
         createdSocketPath = resolvedSocket
@@ -717,8 +720,7 @@ export function createSidecarServer(
         bunServer = Bun.serve({
           hostname: config.host,
           port: config.port,
-          fetch: handleRequest,
-          error: handleServeError
+          ...serveOptions
         })
         boundPort = bunServer.port ?? config.port
         createdSocketPath = undefined
@@ -734,6 +736,7 @@ export function createSidecarServer(
         idleTimer = setInterval(() => {
           dbPool.evictIdle()
           vectorCache.evictIdle()
+          teamStore?.evictIdle()
         }, sweepMs)
         idleTimer.unref?.()
       }

@@ -699,7 +699,7 @@ function formatRecord(record: MemoryRecord): string | null {
       return truncateText(parts.join(' | '), MAX_ENTRY_CHARS)
     }
     case 'procedure': {
-      return formatProcedureText(record)
+      return formatProcedureText(record, { includePrerequisites: isTeamRecord(record) })
     }
     case 'warning': {
       const avoid = primary[0] as string
@@ -729,7 +729,9 @@ export function formatProcedureText(
     `steps: ${steps.join('; ')}`
   ]
   if (options.includePrerequisites && record.prerequisites && record.prerequisites.length > 0) {
-    parts.push(`prereqs: ${record.prerequisites.map(p => truncateText(cleanInline(p), MAX_STEP_CHARS)).join('; ')}`)
+    const prerequisites = `prereqs: ${record.prerequisites.map(p => truncateText(cleanInline(p), MAX_STEP_CHARS)).join('; ')}`
+    if (isTeamRecord(record)) parts.splice(1, 0, prerequisites)
+    else parts.push(prerequisites)
   }
   if (record.verification) {
     parts.push(`verify: ${truncateText(cleanInline(record.verification), MAX_STEP_CHARS)}`)

@@ -20,10 +20,12 @@ interface HtmlNode {
 }
 
 const EXCLUDED = [
-  'script', 'style', 'noscript', 'svg', 'nav', 'header', 'footer', 'aside',
+  'script', 'style', 'noscript', 'svg', 'nav', 'footer', 'aside', 'template', '[hidden]',
   '#navigation', '.ia-splitter-left', '#likes-and-labels-container', '#comments-section',
   '.page-metadata', '#breadcrumbs', '.aui-header', '#footer', '.confluence-information-macro-icon'
 ].join(', ')
+const HIDDEN_INLINE_STYLE = /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i
+const HTML_PROLOG = /^(?:\s*(?:<!--[\s\S]*?-->|<\?xml\b[\s\S]*?\?>))+/i
 const VOID_TAGS = new Set('area base br col embed hr img input link meta param source track wbr'.split(' '))
 const ENTITY_VALUES: Record<string, string> = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0', Tab: '\t', NewLine: '\n',
@@ -138,7 +140,7 @@ function render(node: HtmlNode): string {
   const panel = panelLabel(node)
   if (panel) return `\n\n**${panel.toUpperCase()}**\n\n${content.trim()}\n\n`
   if (node.tag === 'blockquote') return '\n\n' + content.trim().split('\n').map(line => '> ' + line).join('\n') + '\n\n'
-  return ['p', 'div', 'section', 'li', 'summary'].includes(node.tag)
+  return ['p', 'div', 'section', 'header', 'li', 'summary'].includes(node.tag)
     ? `\n\n${content.trim()}\n\n`
     : content
 }
@@ -160,8 +162,13 @@ function compactMarkdown(markdown: string): string {
   return lines.join('\n').trimEnd()
 }
 
+const TABLE_SECTIONS = ['thead', 'tbody', 'tfoot']
+const CLOSE_TABLE_SECTION = { tags: TABLE_SECTIONS, boundary: ['table'] }
 const IMPLICIT_CLOSE: Record<string, { tags: string[]; boundary: string[] }> = {
   li: { tags: ['li'], boundary: ['ol', 'ul'] },
+  thead: CLOSE_TABLE_SECTION,
+  tbody: CLOSE_TABLE_SECTION,
+  tfoot: CLOSE_TABLE_SECTION,
   tr: { tags: ['tr'], boundary: ['table'] },
   td: { tags: ['td', 'th'], boundary: ['tr', 'table'] },
   th: { tags: ['td', 'th'], boundary: ['tr', 'table'] }
@@ -186,6 +193,13 @@ async function normalizeHtml(html: string): Promise<{ text: string; title?: stri
   let pendingText = ''
   const cleaned = new HTMLRewriter()
     .on(EXCLUDED, { element: element => { element.remove() } })
+    .on('[aria-hidden], [style]', {
+      element(element) {
+        const hidden = decodeEntities(element.getAttribute('aria-hidden') ?? '').trim().toLowerCase()
+        const style = decodeEntities(element.getAttribute('style') ?? '')
+        if (hidden === 'true' || HIDDEN_INLINE_STYLE.test(style)) element.remove()
+      }
+    })
     .transform(new Response(html))
   const rewriter = new HTMLRewriter()
     .on('*', {
@@ -202,7 +216,7 @@ async function normalizeHtml(html: string): Promise<{ text: string; title?: stri
           children: []
         }
         stack[stack.length - 1]!.children.push(node)
-        if (!VOID_TAGS.has(tag)) {
+        if (!element.selfClosing && !VOID_TAGS.has(tag)) {
           stack.push(node)
           element.onEndTag(() => {
             const index = stack.lastIndexOf(node)
@@ -222,11 +236,13 @@ async function normalizeHtml(html: string): Promise<{ text: string; title?: stri
     })
   // Consuming the transformed response runs the handlers.
   await rewriter.transform(cleaned).arrayBuffer()
-  const main = findNode(root, node => node.id === 'main-content')
+  const content = findNode(root, node => node.id === 'main-content')
     ?? findNode(root, node => hasClass(node, 'wiki-content'))
     ?? findNode(root, node => node.tag === 'article' || node.tag === 'main')
-    ?? findNode(root, node => node.tag === 'body')
-    ?? root
+  const main = content ?? findNode(root, node => node.tag === 'body') ?? root
+  if (!content) {
+    main.children = main.children.filter(child => typeof child === 'string' || child.tag !== 'header')
+  }
   const titleNode = findNode(root, node => node.tag === 'title')
   const heading = findNode(main, node => node.tag === 'h1')
   const title = (titleNode && inlineText(textContent(titleNode))) || (heading && inlineText(textContent(heading)))
@@ -234,7 +250,7 @@ async function normalizeHtml(html: string): Promise<{ text: string; title?: stri
 }
 
 function detectFormat(content: string, filename?: string): DocumentFormat {
-  if (/\.html?$/i.test(filename ?? '') || /^\s*(?:<!doctype\s+html|<(?:html|head|body|article|main|div|section|h[1-6]|p|pre|table|nav|ol|ul)\b)/i.test(content)) return 'html'
+  if (/\.html?$/i.test(filename ?? '') || /^\s*(?:<!doctype\s+html|<(?:html|head|body|article|main|div|section|h[1-6]|p|pre|table|nav|ol|ul)\b)/i.test(content.replace(HTML_PROLOG, ''))) return 'html'
   if (/\.(?:md|markdown)$/i.test(filename ?? '') || /^(?:#{1,6}\s|```|~~~|[-*+]\s)/m.test(content)) return 'markdown'
   return 'text'
 }

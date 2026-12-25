@@ -87,6 +87,7 @@ export interface ExtractionDeltaOutcome {
   failed?: boolean
   refused?: boolean
   hasMore?: boolean
+  retrievalCountsPending?: true
   errorKind?: ExtractionFailure['kind']
   backoff?: RecordExtractionFailureResult | null
 }
@@ -141,7 +142,7 @@ export async function writeSessionUsefulness(params: Pick<
   }
   const personalHelpfulIds = new Set([...helpfulIds].filter(id => !isTeamRecordId(id)))
   const userId = normalizeNoticeUserId(session.userId)
-  if (personalHelpfulIds.size > 0 && helpfulSummary && userId) {
+  if (personalHelpfulIds.size > 0 && personalHelpfulIds.size === helpfulIds.size && helpfulSummary && userId) {
     try {
       const idList = [...personalHelpfulIds]
       const placeholders = idList.map(() => '?').join(', ')
@@ -337,15 +338,22 @@ export async function extractSessionDelta(
       const updates = Array.from(deltas.entries()).map(([id, retrievalDelta]) => ({
         id, retrievalDelta, lastRetrievedAt: now
       }))
-      await adapters.store.incrementCounters(updates.filter(delta => !isTeamRecordId(delta.id)))
       const teamUpdates = updates.filter(delta => isTeamRecordId(delta.id))
-      if (teamUpdates.length) {
-        await teamStore?.incrementCounters(teamUpdates).catch(error => {
-          logger.warn(`Failed to update team retrieval counters: ${error instanceof Error ? error.message : String(error)}`)
-        })
-      }
+      // Count team retrievals first so their failure leaves the personal deltas pending too.
+      if (teamUpdates.length) await teamStore?.incrementCounters(teamUpdates)
+      await adapters.store.incrementCounters(updates.filter(delta => !isTeamRecordId(delta.id)))
     }
     observerStore.markRetrievalCounted(sessionId, snapshotMemoryCount, effectiveProvider)
+  }
+
+  const reconcileRetrievalCountSafely = async (): Promise<Pick<ExtractionDeltaOutcome, 'retrievalCountsPending'>> => {
+    try {
+      await reconcileRetrievalCount()
+      return {}
+    } catch (error) {
+      logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
+      return { retrievalCountsPending: true }
+    }
   }
 
   const persisted = new SqliteSettingsStore({
@@ -362,17 +370,11 @@ export async function extractSessionDelta(
   const isTerminalReason = reason === 'idle' || reason === 'compaction'
 
   if (newEvents.length === 0 || substantiveNewCount === 0) {
-    await reconcileRetrievalCount().catch(error => {
-      logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
-    })
-    return { ok: true, skipped: true }
+    return { ok: true, skipped: true, ...await reconcileRetrievalCountSafely() }
   }
 
   if (!persisted.autoExtract) {
-    await reconcileRetrievalCount().catch(error => {
-      logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
-    })
-    return { ok: true, skipped: true }
+    return { ok: true, skipped: true, ...await reconcileRetrievalCountSafely() }
   }
 
   const configuredMaxTranscript =
@@ -439,18 +441,16 @@ export async function extractSessionDelta(
     && shortWindowTextEvents.some(event => event.role === 'user')
     && shortWindowTextEvents.every(event => isAcknowledgmentText(event.text))
   if (acknowledgmentOnly || (minChars > 0 && measureEventsChars(transcriptEvents) < minChars && !isShortContinuation)) {
-    await reconcileRetrievalCount().catch(error => {
-      logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
-    })
+    const retrieval = await reconcileRetrievalCountSafely()
     if (windowEndIdx < snapshotEventsLength) {
       // Advance past a short intermediate window (e.g. a tiny turn ahead of a large chunk)
       // so idle sweeping does not prune later unextracted chunks unseen.
       observerStore.advanceExtractedEventIdx(sessionId, windowEndIdx, effectiveProvider, {
         overlapTurns: persisted.settings.extractionContextOverlapTurns
       })
-      return { ok: true, skipped: true, hasMore: true }
+      return { ok: true, skipped: true, hasMore: true, ...retrieval }
     }
-    return { ok: true, skipped: true }
+    return { ok: true, skipped: true, ...retrieval }
   }
 
   let transcript = buildCoreTranscript(transcriptEvents)
@@ -643,9 +643,7 @@ export async function extractSessionDelta(
 
   let totalTokenUsage = ingestResult ? ingestResult.tokenUsage : accumulatedExtractUsage
 
-  await reconcileRetrievalCount().catch(error => {
-    logger.warn(`Failed to update retrieval count: ${error instanceof Error ? error.message : String(error)}`)
-  })
+  const retrieval = await reconcileRetrievalCountSafely()
 
   // Negative (`unhelpful`) verdicts require a complete single-chunk terminal view of the
   // session (`idle` or `compaction`) with no earlier turns trimmed/pruned away. Partial,
@@ -856,6 +854,7 @@ export async function extractSessionDelta(
   }
   return {
     ok: true,
+    ...retrieval,
     ...(isRefusal ? { refused: true, errorKind: sanitizedError.kind } : {}),
     ...(windowEndIdx < snapshotEventsLength ? { hasMore: true } : {})
   }

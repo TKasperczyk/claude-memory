@@ -1,3 +1,4 @@
+import { MAX_PROCEDURE_STEPS } from './context.js'
 import {
   asBoolean,
   asConfidence,
@@ -28,6 +29,7 @@ export function validateDiscoveryContentUpdate(target: MemoryRecord, updates: Pa
 
 export interface SanitizeRecordUpdatesOptions {
   allowDeprecated?: boolean
+  teamRecord?: boolean
   allowContextStringForCommandIntent?: boolean
   /**
    * Optional project identifier normalizer applied to every non-empty `project`
@@ -175,6 +177,23 @@ export function sanitizeRecordUpdates(
       continue
     }
 
+    if (options.teamRecord) {
+      const blank = rawValue === null || (typeof rawValue === 'string' && !rawValue.trim())
+      if (blank && existing.type === 'error' && key === 'resolution') {
+        rejectedFields.push(key)
+        continue
+      }
+      if (key === 'sourceExcerpt'
+        || (blank && ((existing.type === 'command' && key === 'resolution')
+          || (existing.type === 'error' && key === 'cause')
+          || (existing.type === 'procedure' && ['verification', 'prerequisites'].includes(key))))) {
+        if (blank) updates[key] = undefined
+        else if (typeof rawValue === 'string') updates[key] = rawValue
+        else rejectedFields.push(key)
+        continue
+      }
+    }
+
     if (typeof rawValue === 'string' && rawValue.trim() === '') continue
 
     if (key === 'scope') {
@@ -309,13 +328,16 @@ export function sanitizeRecordUpdates(
         }
         if (key === 'steps') {
           const steps = asStringArray(rawValue, { trim: true, filterEmpty: true })
-          if (steps.length > 0) updates.steps = steps
+          if (options.teamRecord && steps.length > MAX_PROCEDURE_STEPS) {
+            rejectedFields.push(`steps (maximum ${MAX_PROCEDURE_STEPS})`)
+          } else if (steps.length > 0) updates.steps = steps
           else rejectedFields.push(key)
           continue
         }
         if (key === 'prerequisites') {
           if (Array.isArray(rawValue)) {
-            updates.prerequisites = asStringArray(rawValue, { trim: true, filterEmpty: true })
+            const prerequisites = asStringArray(rawValue, { trim: true, filterEmpty: true })
+            updates.prerequisites = options.teamRecord && prerequisites.length === 0 ? undefined : prerequisites
           } else {
             rejectedFields.push(key)
           }
@@ -353,6 +375,12 @@ export function sanitizeRecordUpdates(
         continue
       }
     }
+  }
+
+  if (options.teamRecord && isSharedScope(effectiveScope)) {
+    const changedScopeWithoutProject = updates.scope !== undefined && updates.project === undefined
+      && !(isPlainObject(updates.context) && 'project' in updates.context)
+    if (asBoolean(rawFields.clearProject) === true || changedScopeWithoutProject) updates.project = ''
   }
 
   // Reject switching/setting scope:'project' when the resulting normalized project is empty,

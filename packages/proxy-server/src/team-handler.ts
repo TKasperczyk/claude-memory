@@ -24,6 +24,7 @@ interface TeamRouteContext {
   req: Request
   url: URL
   namespace?: string
+  openRouterApiKey?: string
   teamStore: TeamKnowledgeStore
   dbPool: NamespaceDbPool
   vectorCache: VectorIndexCache
@@ -45,6 +46,15 @@ function optionalText(body: Record<string, unknown>, key: string): string | unde
 
 function invalidMethod(allowed: string): Response {
   return errorJson(405, 'Method not allowed', { Allow: allowed })
+}
+
+function optionalVersion(body: Record<string, unknown>, key: string, min: number): number | undefined {
+  const value = body[key]
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min) {
+    throw new TeamKnowledgeError(400, `${key} must be an integer >= ${min}`)
+  }
+  return value
 }
 
 async function uploadDocument(ctx: TeamRouteContext, body: Record<string, unknown>, actor: { userId?: string; name?: string }) {
@@ -77,7 +87,7 @@ async function uploadDocument(ctx: TeamRouteContext, body: Record<string, unknow
 }
 
 export async function handleTeamRoute(ctx: TeamRouteContext): Promise<Response> {
-  const { req, url, teamStore, clock } = ctx
+  const { req, url, teamStore, clock, openRouterApiKey } = ctx
   const path = url.pathname.slice(TEAM_ROUTE_PREFIX.length)
   const parts = path.split('/')
   const [resource, rawId, action] = parts
@@ -109,7 +119,7 @@ export async function handleTeamRoute(ctx: TeamRouteContext): Promise<Response> 
       if (method !== 'POST') return invalidMethod('GET, POST')
       const body = await readBody()
       if (!body.ok) return body.response
-      const record = await teamStore.createRecord(body.value)
+      const record = await teamStore.createRecord(body.value, openRouterApiKey)
       return noStoreJson({ ok: true, record: formatMeRecordPayload(record) }, 201)
     }
 
@@ -124,7 +134,7 @@ export async function handleTeamRoute(ctx: TeamRouteContext): Promise<Response> 
       const personalStore = new SqliteMemoryStore({
         namespace: ctx.namespace, dbPool: ctx.dbPool, vectorCache: ctx.vectorCache, clock
       })
-      const record = await teamStore.promotePersonalRecord(personalStore, recordId)
+      const record = await teamStore.promotePersonalRecord(personalStore, recordId, openRouterApiKey)
       return noStoreJson({ ok: true, record: formatMeRecordPayload(record) }, 201)
     }
 
@@ -163,7 +173,11 @@ export async function handleTeamRoute(ctx: TeamRouteContext): Promise<Response> 
       const { records, replaceExisting } = body.value
       if (!Array.isArray(records)) return errorJson(400, 'records must be an array of objects')
       if (replaceExisting !== undefined && typeof replaceExisting !== 'boolean') return errorJson(400, 'replaceExisting must be a boolean')
-      const result = await teamStore.publishSource(id, records, replaceExisting, actor)
+      const result = await teamStore.publishSource(id, records, {
+        replaceExisting, actor, apiKey: openRouterApiKey,
+        expectedUpdatedAt: optionalVersion(body.value, 'expectedUpdatedAt', 0),
+        expectedRevision: optionalVersion(body.value, 'expectedRevision', 1)
+      })
       return noStoreJson({ ok: true, ...result })
     }
 
@@ -184,15 +198,21 @@ export async function handleTeamRoute(ctx: TeamRouteContext): Promise<Response> 
       : action === 'restore'
         ? await restoreMemoryCore({ id }, { store })
         : await applyMemoryUpdateCore({ id, fields: body.value }, {
-            store, clock, rejectInvalidFields: true, rejectTypeChange: true,
+            store: {
+              getById: store.getById.bind(store),
+              update: (id, updates) => store.update(id, updates, openRouterApiKey),
+              patchMany: store.patchMany.bind(store)
+            },
+            clock, rejectInvalidFields: true, rejectTypeChange: true,
+            sanitizeOptions: { teamRecord: true },
             validateMergedRecord: true, normalizeProject: raw => normalizePortableProject(raw).project
           })
-    if (!result.ok) return mapMeMutationFailure(result, undefined)
+    if (!result.ok) return mapMeMutationFailure(result, openRouterApiKey)
     return result.record
       ? noStoreJson({ ok: true, record: formatMeRecordPayload(result.record) })
       : errorJson(404, 'Record not found')
   } catch (error) {
     if (error instanceof TeamKnowledgeError) return errorJson(error.status, error.message)
-    return errorJson(502, sanitizeClientErrorMessage(error, [], 'Team Knowledge operation failed'))
+    return errorJson(502, sanitizeClientErrorMessage(error, [openRouterApiKey], 'Team Knowledge operation failed'))
   }
 }

@@ -107,6 +107,7 @@ declare class HTMLRewriter {
     element?(element: {
       readonly tagName: string
       readonly removed: boolean
+      readonly selfClosing: boolean
       getAttribute(name: string): string | null
       remove(): void
       onEndTag(handler: () => void): void

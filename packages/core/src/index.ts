@@ -465,6 +465,7 @@ export {
 export {
   CONTEXT_PREAMBLE,
   LEGACY_CONTEXT_PREAMBLES,
+  MAX_PROCEDURE_STEPS,
   SERVER_CONTEXT_PREAMBLE,
   buildContext,
   buildContextPreamble,
@@ -777,7 +778,7 @@ export {
 
 export { runWarningSynthesisRunnerCore } from './maintenance/runners/warning-synthesis-runner.js'
 
-export { TEAM_RECORD_ID_PREFIX, isTeamRecord, isTeamRecordId } from './team-record.js'
+export { TEAM_RECORD_ID_PREFIX, isTeamRecord, isTeamRecordId, sanitizeTeamSourceTitle } from './team-record.js'
 
 export {
   chunkDocumentForExtraction,

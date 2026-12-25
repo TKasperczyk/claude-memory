@@ -4,11 +4,15 @@ import path from 'node:path'
 import { Database } from 'bun:sqlite'
 import { afterEach, describe, expect, it } from 'bun:test'
 import {
+  DEFAULT_RETRIEVAL_SETTINGS,
+  MAX_PROCEDURE_STEPS,
   emptyTokenUsage,
+  searchRankedCandidates,
   type DiscoveryRecord,
   type EmbeddingClient,
   type LlmCompletionRequest,
-  type LlmTransport
+  type LlmTransport,
+  type MemoryRecord
 } from '@claude-memory/core'
 import { CompositeRetrievalStore } from '../src/composite-store.js'
 import { loadProxyServerConfig } from '../src/config.js'
@@ -16,6 +20,7 @@ import { discoverNamespaces, NamespaceDbPool } from '../src/db.js'
 import { normalizeDocument } from '../src/html-extract.js'
 import { MaintenanceScheduler } from '../src/maintenance-scheduler.js'
 import { runPromptRetrieval } from '../src/retrieval-service.js'
+import { extractSessionDelta, writeSessionUsefulness } from '../src/session-extractor.js'
 import { createSidecarServer, type MemorySidecarServer } from '../src/server.js'
 import { TEAM_MAX_BODY_BYTES } from '../src/team-handler.js'
 import { TeamKnowledgeStore } from '../src/team-store.js'
@@ -51,11 +56,11 @@ function tempDir(): string {
   return dir
 }
 
-function embedder(onEmbed?: (texts: string[]) => void): EmbeddingClient {
+function embedder(onEmbed?: (texts: string[], apiKey?: string) => void): EmbeddingClient {
   return {
     dimensions: DIM,
-    async embed(texts) {
-      onEmbed?.(texts)
+    async embed(texts, options) {
+      onEmbed?.(texts, options?.apiKey)
       return texts.map(() => EMBEDDING)
     }
   }
@@ -113,12 +118,14 @@ function makeStores(options: { baseEmbedder?: EmbeddingClient; llm?: LlmTranspor
   return { root, teamStore, personal, dbPool, vectorCache, baseEmbedder, llm }
 }
 
-function makeServer(enabled = true, llm = makeLlm()) {
+function makeServer(
+  enabled = true, llm = makeLlm(), baseEmbedder = embedder(), env: Record<string, string> = {}
+) {
   const root = tempDir()
   const server = createSidecarServer(loadProxyServerConfig({
     MEMORY_DATA_DIR: root, MEMORY_INTERNAL_SECRET: SECRET, OPENROUTER_API_KEY: 'test-embedding-key',
-    MEMORY_TEAM_ENABLED: enabled ? 'true' : 'false'
-  }), { baseEmbedder: embedder(), llm, clock })
+    MEMORY_TEAM_ENABLED: enabled ? 'true' : 'false', ...env
+  }), { baseEmbedder, llm, clock })
   closeables.push(() => server.stop())
   return { server, root }
 }
@@ -146,12 +153,12 @@ async function uploadAndPublish(server: MemorySidecarServer, content = SOURCE_TE
 describe('HTML document normalization', () => {
   it('strips Confluence chrome and keeps links, entities, lists, tables, panels, and indented code', async () => {
     const html = `<!DOCTYPE html><html><head><title>Payments &amp; Vault &#x1F512;</title><style>should vanish</style></head>
-      <body><div class="aui-header">Outside header</div><article>Alternate body</article>
+      <body><div class="aui-header">Outside header</div><header>hidden header</header><article>Alternate body</article>
       <div id="main-content"><h1>Rotation &lt;guide&gt;</h1>
       <div id="navigation">hidden navigation</div><div class="ia-splitter-left">hidden sidebar</div>
       <div class="page-metadata">hidden metadata</div><div id="comments-section">hidden comments</div>
       <div id="breadcrumbs">hidden crumbs</div><div id="likes-and-labels-container">hidden labels</div>
-      <nav>hidden nav</nav><header>hidden header</header><footer>hidden footer</footer><aside>hidden aside</aside>
+      <nav>hidden nav</nav><footer>hidden footer</footer><aside>hidden aside</aside>
       <script>hidden script</script><noscript>hidden noscript</noscript><svg><text>hidden svg</text></svg>
       <h2>Checklist</h2><ol><li>First<li>Second</ol>
       <ul><li>Keep the key</li></ul>
@@ -179,6 +186,28 @@ describe('HTML document normalization', () => {
     expect(document.contentHash).toMatch(/^[a-f0-9]{64}$/)
   })
 
+  it('handles saved-page prologs, omitted table endings, self-closing anchors, and hidden content', async () => {
+    const content = `<!-- Saved by browser -->
+      <?xml version="1.0"?><!-- export -->
+      <html><body><header><h1>Page chrome</h1></header>
+      <article><header><h1>Document heading</h1><p>Document intro</p></header>
+      <a href="/unused"/><p>Standalone section</p>
+      <template><div>Invisible template</div></template><p hidden>Invisible attribute</p>
+      <p aria-hidden=" TRUE ">Invisible ARIA</p><p style="color: red; Display : none !important">Invisible display</p>
+      <p style="visibility: hidden;">Invisible visibility</p><p aria-hidden="false">Visible ARIA</p>
+      <table><thead><tr><th>Operation<th>Endpoint<tbody><tr><td>Run<td>/health<tfoot><tr><td>API<td>v1</table>
+      </article></body></html>`
+    const document = await normalizeDocument({ content })
+    expect(document.format).toBe('html')
+    expect(document.title).toBe('Document heading')
+    expect(document.cleanedText).toContain('# Document heading\n\nDocument intro')
+    expect(document.cleanedText).toContain('Standalone section\n\nVisible ARIA')
+    expect(document.cleanedText).not.toMatch(/Page chrome|Invisible|\[Standalone section\]/)
+    expect(document.cleanedText).toContain('| Operation | Endpoint |\n| --- | --- |\n| Run | /health |\n| API | v1 |')
+    const fallback = '<body><header><h1>Chrome</h1></header><section><header><h1>Body title</h1></header></section></body>'
+    expect((await normalizeDocument({ content: fallback })).title).toBe('Body title')
+  })
+
   it('detects formats, uses the body or first heading, and accepts a supplied title', async () => {
     expect(await normalizeDocument({ content: '<body><h1>Body title</h1><p>Paragraph</p></body>' }))
       .toMatchObject({ title: 'Body title', format: 'html', cleanedText: '# Body title\n\nParagraph' })
@@ -190,7 +219,7 @@ describe('HTML document normalization', () => {
 })
 
 describe('TeamKnowledgeStore and composite retrieval', () => {
-  it('publishes atomically into a warm index and retires superseded records while preserving explicitly approved IDs', async () => {
+  it('publishes atomically into a warm index and supports both appending and replacing records', async () => {
     let failEmbeddings = false
     const baseEmbedder = embedder(() => { if (failEmbeddings) throw new Error('Embedding unavailable') })
     const { teamStore } = makeStores({ baseEmbedder })
@@ -217,8 +246,7 @@ describe('TeamKnowledgeStore and composite retrieval', () => {
     expect((await teamStore.store.hybridSearch(vectorParams)).map(h => h.record.id)).toEqual([keptId])
     expect(teamStore.getSource(id)?.status).toBe('draft')
     failEmbeddings = false
-    const preserve = { id: keptId, preserve: true }
-    expect(await teamStore.publishSource(id, [...edited.draftRecords, preserve])).toMatchObject({
+    expect(await teamStore.publishSource(id, edited.draftRecords, { replaceExisting: false })).toMatchObject({
       publishedCount: 1, deprecatedCount: 0, source: { revision: 2 }
     })
     const both = await teamStore.store.hybridSearch(vectorParams)
@@ -226,16 +254,65 @@ describe('TeamKnowledgeStore and composite retrieval', () => {
     const changed = both.find(hit => hit.record.id !== keptId)!
     expect(changed.record).toMatchObject({ teamSource: { id, revision: 2 }, sourceExcerpt: UPDATED_EXCERPT })
 
-    expect(await teamStore.publishSource(id, [preserve], false)).toMatchObject({ publishedCount: 0, deprecatedCount: 0 })
-    expect(await teamStore.store.hybridSearch(vectorParams)).toHaveLength(2)
-    expect(await teamStore.publishSource(id, [preserve])).toMatchObject({ publishedCount: 0, deprecatedCount: 1 })
+    expect(await teamStore.publishSource(id, [edited.draftRecords[0]])).toMatchObject({ publishedCount: 1, deprecatedCount: 2 })
     expect(await teamStore.store.getById(changed.record.id)).toMatchObject({
-      deprecated: true, deprecatedReason: 'Superseded by source revision 4'
+      deprecated: true, deprecatedReason: 'Superseded by source revision 3'
     })
-    expect((await teamStore.store.hybridSearch(vectorParams)).map(hit => hit.record.id)).toEqual([keptId])
+    expect((await teamStore.store.hybridSearch(vectorParams)).map(hit => hit.record.id)).not.toContain(keptId)
     expect(teamStore.deleteSource(id)).toBe(1)
     expect(await teamStore.store.hybridSearch(vectorParams)).toEqual([])
     expect(teamStore.getSource(id)).toBeNull()
+  })
+
+  it('allows only publishable promotion fields and rejects deprecated or overlong personal records', async () => {
+    const { personal, teamStore } = makeStores()
+    const privateText = 'personal-only details'
+    const sourcePath = '/workspace/payments'
+    const procedure = { name: 'Roll out safely', steps: ['  Verify backup  '], prerequisites: ['Have credentials'], verification: 'Read logs' }
+    const records: MemoryRecord[] = [{
+      ...discovery(), id: 'command-to-promote', scope: 'environment', project: sourcePath,
+      type: 'command', command: 'deploy --dry-run', exitCode: 0, outcome: 'success',
+      truncatedOutput: privateText, context: { project: sourcePath, cwd: '/home/private', intent: 'Deploy safely' },
+      resolution: 'Verified plan.'
+    }, {
+      id: 'error-to-promote', type: 'error', scope: 'project', context: { project: sourcePath, file: 'service.ts', tool: 'bun' },
+      errorText: 'Persistent failure', errorType: 'Error', cause: 'Bad config', resolution: 'Fix config'
+    }, {
+      id: 'procedure-to-promote', type: 'procedure', project: sourcePath, context: { project: sourcePath }, ...procedure
+    }, {
+      id: 'warning-to-promote', type: 'warning', scope: 'global', project: sourcePath,
+      avoid: 'Skip the backup', useInstead: 'Back up before deployment', reason: 'Changes are destructive', severity: 'critical',
+      sourceRecordIds: ['private-id'], synthesizedAt: NOW - 5
+    }, discovery()]
+    const metadata = { volatility: 'stable' as const, ttlDays: 60, entities: ['vault.example'] }
+    const promoted: MemoryRecord[] = []
+    for (const record of records) {
+      const decorated: MemoryRecord = {
+        ...record, ...metadata, sourceSessionId: 'private-id', sourceCompactionEpoch: 5, sourceExcerpt: privateText,
+        observedAt: NOW - 500, usageCount: 17, lastConflictCheck: NOW - 8, generalized: true, supersedes: 'private-id'
+      }
+      Object.assign(decorated, { privateFutureField: privateText })
+      await personal.store.insert(decorated)
+      const result = await teamStore.promotePersonalRecord(personal.store, record.id)
+      promoted.push(result)
+      expect(result).toMatchObject({ ...metadata, kind: 'team', usageCount: 0, lastConflictCheck: 0, generalized: false })
+      expect(JSON.stringify(result)).not.toMatch(/private-id|privateFutureField|personal-only details|\/home\/private/)
+      expect(result.observedAt).toBeUndefined()
+    }
+    expect(promoted[0]).toMatchObject({ type: 'command', project: '', context: { project: '', cwd: '', intent: 'Deploy safely' } })
+    expect(promoted[1]).toMatchObject({ type: 'error', project: PROJECT, context: { project: PROJECT, file: 'service.ts', tool: 'bun' } })
+    expect(promoted[2]).toMatchObject({ type: 'procedure', project: PROJECT, ...procedure, steps: ['Verify backup'], context: { project: PROJECT } })
+    expect(promoted[3]).toMatchObject({ type: 'warning', project: '' })
+    expect(promoted[3]).not.toHaveProperty('synthesizedAt')
+    expect(promoted[4]).toMatchObject({ type: 'discovery', what: EXCERPT })
+    await personal.store.patchMany([PERSONAL_ID], { deprecated: true })
+    await expect(teamStore.promotePersonalRecord(personal.store, PERSONAL_ID)).rejects.toThrow('Deprecated personal records cannot be promoted')
+    const longId = 'long-personal-procedure'
+    await personal.store.insert({
+      id: longId, type: 'procedure', scope: 'project', project: PROJECT, context: { project: PROJECT },
+      ...procedure, steps: Array(MAX_PROCEDURE_STEPS + 1).fill('Run a check')
+    })
+    await expect(teamStore.promotePersonalRecord(personal.store, longId)).rejects.toThrow(/at most 5 steps/)
   })
 
   it('promotes only personal content, reuses its vector, and keeps team data outside the maintenance sweep', async () => {
@@ -299,6 +376,96 @@ describe('TeamKnowledgeStore and composite retrieval', () => {
     await teamStore.stopExtraction()
     teamStore.close()
     expect((await composite.bm25Search(query)).every(hit => !hit.record.kind)).toBe(true)
+  })
+
+  it('uses exact ranks and relevance scores for native FTS5 and retains vector utility weighting', async () => {
+    const { teamStore, personal } = makeStores()
+    const corpusRows = 26
+    for (let index = 0; index < corpusRows; index++) {
+      const row = discovery(index === 0 ? 'certificate certificate certificate' : 'certificate matters', `fts-${index}`)
+      await personal.store.insert({ ...row, where: 'payments', evidence: 'runbook', embedding: EMBEDDING })
+    }
+    const query = { query: 'certificate', limit: 3, project: PROJECT }
+    const composite = new CompositeRetrievalStore(personal.store, teamStore.store)
+    const native = await composite.bm25Search(query)
+    expect(native.map(hit => hit.bm25Rank)).toEqual([0, 1, 1])
+    const scoreDifference = native[0]!.bm25Score! - native[1]!.bm25Score!
+    expect(scoreDifference).toBeGreaterThan(0)
+    expect(scoreDifference).toBeLessThan(1e-6)
+    const keywordParams = { ...query, keywordWeight: 1, vectorWeight: 0 }
+    const keyword = await composite.hybridSearch(keywordParams)
+    expect(keyword.map(hit => hit.bm25Rank)).toEqual(native.map(hit => hit.bm25Rank))
+    expect(keyword.map(hit => hit.bm25Score)).toEqual(native.map(hit => hit.bm25Score))
+    expect(keyword.every(hit => hit.score >= 1)).toBe(true)
+    const ranked = await searchRankedCandidates({
+      rawKeywordQueries: [query.query], settings: DEFAULT_RETRIEVAL_SETTINGS,
+      project: PROJECT, sourceLimit: 3, resultLimit: 3
+    }, composite)
+    expect(ranked.results).toHaveLength(3)
+
+    const teamId = 't_utility'
+    await teamStore.store.insert({
+      ...discovery('Runbook for common changes', teamId),
+      retrievalCount: 100, usageCount: 90, embedding: [0.98, 0.2, 0, 0]
+    })
+    const vectorParams = { query: '', embedding: EMBEDDING, limit: 1, keywordWeight: 0, vectorWeight: 1 }
+    const vector = await composite.hybridSearch({ ...vectorParams, usageRatioWeight: 0.2 })
+    expect(vector[0]?.record.id).toBe(teamId)
+    expect(vector[0]?.similarity).toBeLessThan(1)
+    const unweighted = await composite.hybridSearch({ ...vectorParams, usageRatioWeight: 0 })
+    expect(unweighted[0]?.record.id).not.toBe(teamId)
+  })
+
+  it('keeps incrementally maintained indexes warm until their idle sweep', async () => {
+    let now = NOW
+    const baseEmbedder = embedder()
+    const teamStore = new TeamKnowledgeStore({
+      dataDir: tempDir(), baseEmbedder, clock: { now: () => now }, vectorIdleTtlMs: 20, dbIdleTtlMs: 0
+    })
+    closeables.push(() => teamStore.close())
+    const record = await teamStore.createRecord(discovery())
+    const vectorParams = { query: '', embedding: EMBEDDING, keywordWeight: 0, vectorWeight: 1 }
+    const search = () => teamStore.store.hybridSearch(vectorParams)
+    expect((await search())[0]?.record.id).toBe(record.id)
+    await teamStore.store.incrementCounters([{ id: record.id, retrievalDelta: 1, usageDelta: 1 }])
+    await teamStore.store.update(record.id, { evidence: 'Updated grounding' })
+    await teamStore.store.patchMany([record.id], { deprecated: true })
+    await teamStore.store.patchMany([record.id], { deprecated: false })
+    expect(teamStore.evictIdle()).toBe(0)
+    now += 20
+    expect(teamStore.evictIdle()).toBe(1)
+    expect(teamStore.evictIdle()).toBe(0)
+    expect((await search())[0]?.record).toMatchObject({ evidence: 'Updated grounding', usageCount: 1 })
+  })
+
+  it('aborts superseded and deleted extraction jobs before starting the next source', async () => {
+    const started: string[] = []
+    const aborted: string[] = []
+    const llm: LlmTransport = {
+      async complete(req) {
+        const { document } = JSON.parse(req.messages[0]!.content)
+        const text = document.text as string
+        started.push(text)
+        if (text !== 'Final source') {
+          await new Promise<void>((_, reject) => {
+            req.signal?.addEventListener('abort', () => { aborted.push(text); reject(req.signal?.reason) }, { once: true })
+          })
+        }
+        return documentReply(req)
+      }
+    }
+    const { teamStore } = makeStores({ llm })
+    const source = teamStore.uploadSource(await normalizeDocument({ content: EXCERPT })).source
+    await until(() => started.length, count => count === 1)
+    teamStore.uploadSource({ ...await normalizeDocument({ content: UPDATED_EXCERPT }), sourceId: source.id })
+    await until(() => started.length, count => count === 2)
+    expect(aborted).toEqual([EXCERPT])
+    expect(teamStore.getSource(source.id)?.status).toBe('extracting')
+    const next = teamStore.uploadSource(await normalizeDocument({ content: 'Final source' })).source
+    teamStore.deleteSource(source.id)
+    await until(() => teamStore.getSource(next.id)!, item => item.status === 'draft')
+    expect(aborted).toEqual([EXCERPT, UPDATED_EXCERPT])
+    expect(teamStore.getSource(source.id)).toBeNull()
   })
 
   it('runs document extraction serially, aborts on shutdown, and fails orphaned jobs on startup', async () => {
@@ -388,6 +555,8 @@ describe('Team Knowledge sidecar routes', () => {
     const nsHeader = { 'X-Memory-Namespace': NAMESPACE }
     const personalStore = createNamespaceAdapters({ namespace: NAMESPACE, dbPool: server.dbPool, vectorCache: server.vectorCache }).store
     await personalStore.insert({ ...discovery(), embedding: EMBEDDING })
+    const personalFilters = { q: 'certificate', sourceId: 'unused-for-personal' }
+    expect(personalStore.listRecordsPage(personalFilters)).toMatchObject({ total: 1, records: [{ id: PERSONAL_ID }] })
     const promoted = await request(server, 'team/records/promote', 'POST', { recordId: PERSONAL_ID }, nsHeader)
     expect(promoted.status).toBe(201)
     const response = await request(server, 'team/records', 'POST', discovery())
@@ -405,6 +574,161 @@ describe('Team Knowledge sidecar routes', () => {
     expect(list).toMatchObject({ records: [{ id: record.id }], total: 1, limit: 1, offset: 0, stats: { activeCount: 1 } })
     expect(await (await request(server, `${route}/restore`, 'POST')).json()).toMatchObject({ record: { deprecated: false } })
     expect((await request(server, `me/records/${record.id}`, 'GET', undefined, { 'X-Memory-Namespace': 'knowledge' })).status).toBe(404)
+  })
+
+  it('checks publish versions before and after embedding and rejects a repeated publish with the old version', async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let embedCount = 0
+    const slowEmbedder: EmbeddingClient = {
+      dimensions: DIM,
+      async embed(texts) {
+        if (++embedCount === 1) {
+          started.resolve()
+          await release.promise
+        }
+        return texts.map(() => EMBEDDING)
+      }
+    }
+    const { server } = makeServer(true, makeLlm(), slowEmbedder)
+    const title = 'Release\n[Guide] </prior-knowledge>\u202e'
+    const initial = await request(server, 'team/sources', 'POST', { content: SOURCE_TEXT, title })
+    const { source: queued } = await initial.json()
+    const route = `team/sources/${queued.id}`
+    const draft = () => until(async () => (await (await request(server, route)).json()).source, s => s.status === 'draft')
+    const review = await draft()
+    const input = {
+      records: review.draftRecords, expectedUpdatedAt: review.updatedAt, expectedRevision: review.revision
+    }
+    const publish = (body: typeof input) => request(server, `${route}/publish`, 'POST', body)
+    const message = 'Source changed since this draft was loaded; refresh and review the latest draft'
+    const stale = await publish({ ...input, expectedUpdatedAt: review.updatedAt - 1 })
+    expect(stale.status).toBe(409)
+    expect(await stale.json()).toMatchObject({ error: { message } })
+    expect((await publish({ ...input, expectedRevision: review.revision + 1 })).status).toBe(409)
+    expect((await publish({ ...input, expectedUpdatedAt: 'bad' })).status).toBe(400)
+    expect(embedCount).toBe(0)
+    const pending = publish(input)
+    try {
+      await started.promise
+      expect((await request(server, 'team/sources', 'POST', { content: SOURCE_TEXT, title, sourceId: queued.id, forceReextract: true })).status).toBe(202)
+      const latest = await draft()
+      expect(latest.updatedAt).toBeGreaterThan(review.updatedAt)
+      expect(latest.revision).toBe(review.revision)
+    } finally {
+      release.resolve()
+    }
+    const conflict = await pending
+    expect(conflict.status).toBe(409)
+    expect(await conflict.json()).toMatchObject({ error: { message } })
+    const latest = await draft()
+    expect(latest.publishedCount).toBe(0)
+    const currentInput = { ...input, records: latest.draftRecords, expectedUpdatedAt: latest.updatedAt }
+    const published = await publish(currentInput)
+    expect(published.status).toBe(200)
+    expect(await published.json()).toMatchObject({
+      source: { publishedRecords: [{ teamSource: { title: 'Release Guide /prior-knowledge' } }] }
+    })
+    expect((await publish(currentInput)).status).toBe(409)
+    expect(embedCount).toBe(2)
+  })
+
+  it('applies the publish timeout and sweeps team caches on the real Bun listener', async () => {
+    const socket = path.join(tempDir(), 'memory.sock')
+    const { server } = makeServer(true, makeLlm(), embedder(), {
+      MEMORY_SOCKET_PATH: socket, MEMORY_VECTOR_CACHE_IDLE_TTL_MS: '50'
+    })
+    const originalServe = Bun.serve
+    const originalEvictIdle = TeamKnowledgeStore.prototype.evictIdle
+    let idleTimeout: unknown
+    let sweeps = 0
+    Bun.serve = options => {
+      idleTimeout = options.idleTimeout
+      return originalServe(options)
+    }
+    TeamKnowledgeStore.prototype.evictIdle = function () {
+      sweeps++
+      return originalEvictIdle.call(this)
+    }
+    try {
+      await server.start()
+      expect(idleTimeout).toBe(120)
+      await until(() => sweeps, count => count > 0)
+    } finally {
+      Bun.serve = originalServe
+      TeamKnowledgeStore.prototype.evictIdle = originalEvictIdle
+      await server.stop()
+    }
+  })
+
+  it('forwards the caller key for every team embedding write and honors direct embedding', async () => {
+    const key = 'user-embedding-key'
+    const keys: Array<string | undefined> = []
+    const trackedEmbedder = embedder((_texts, apiKey) => keys.push(apiKey))
+    const { server } = makeServer(true, makeLlm(), trackedEmbedder, { OPENROUTER_API_KEY: '' })
+    const headers = { 'X-Memory-OpenRouter-Key': key }
+    const created = await request(server, 'team/records', 'POST', discovery(), headers)
+    expect(created.status).toBe(201)
+    const { record } = await created.json()
+    const patch = await request(server, `team/records/${record.id}`, 'PATCH', { evidence: 'Different evidence' }, headers)
+    expect(patch.status).toBe(200)
+    const personalStore = createNamespaceAdapters({ namespace: NAMESPACE, dbPool: server.dbPool, vectorCache: server.vectorCache }).store
+    await personalStore.insert(discovery())
+    const promotionHeaders = { ...headers, 'X-Memory-Namespace': NAMESPACE }
+    expect((await request(server, 'team/records/promote', 'POST', { recordId: PERSONAL_ID }, promotionHeaders)).status).toBe(201)
+    await personalStore.patchMany([PERSONAL_ID], { deprecated: true })
+    const archived = await request(server, 'team/records/promote', 'POST', { recordId: PERSONAL_ID }, promotionHeaders)
+    expect(archived.status).toBe(409)
+    expect(await archived.json()).toMatchObject({ error: { message: 'Deprecated personal records cannot be promoted' } })
+    const { source } = await (await request(server, 'team/sources', 'POST', { content: SOURCE_TEXT })).json()
+    const route = `team/sources/${source.id}`
+    const draft = await until(async () => (await (await request(server, route)).json()).source, s => s.status === 'draft')
+    expect((await request(server, `${route}/publish`, 'POST', { records: draft.draftRecords }, headers)).status).toBe(200)
+    expect(keys).toEqual([key, key, key, key])
+
+    const directKey = 'direct-embedding-key'
+    const direct = makeServer(true, makeLlm(), trackedEmbedder, {
+      EMBEDDING_DIRECT: 'true', EMBEDDING_BASE_URL: 'http://localhost:10347/v1', EMBEDDING_API_KEY: directKey
+    })
+    expect((await request(direct.server, 'team/records', 'POST', discovery(), headers)).status).toBe(201)
+    expect(keys.at(-1)).toBe(directKey)
+  })
+
+  it('clears optional team fields and project context while retaining update validation', async () => {
+    const { server } = makeServer()
+    const create = async (input: Record<string, unknown>) => {
+      const response = await request(server, 'team/records', 'POST', input)
+      expect(response.status).toBe(201)
+      const { record } = await response.json()
+      return `team/records/${record.id}`
+    }
+    const route = await create({
+      type: 'procedure', name: 'Rotate the certificate', steps: ['Check backup'], scope: 'project', project: PROJECT,
+      prerequisites: ['Stop traffic'], verification: 'Read logs', sourceExcerpt: EXCERPT
+    })
+    const tooManySteps = await request(server, route, 'PATCH', { steps: Array(MAX_PROCEDURE_STEPS + 1).fill('Run check') })
+    expect(tooManySteps.status).toBe(400)
+    expect(await tooManySteps.json()).toMatchObject({ error: { message: 'Invalid update field(s): steps (maximum 5)' } })
+    const clearing = await request(server, route, 'PATCH', {
+      scope: 'global', prerequisites: [], verification: null, sourceExcerpt: ''
+    })
+    expect(clearing.status).toBe(200)
+    const { record } = await clearing.json()
+    expect(record).toMatchObject({ project: '', scope: 'global', context: {}, steps: ['Check backup'] })
+    for (const field of ['prerequisites', 'verification', 'sourceExcerpt']) expect(record).not.toHaveProperty(field)
+    expect(record.context).not.toHaveProperty('project')
+    const commandRoute = await create({ type: 'command', command: 'bun test', exitCode: 0, outcome: 'success', resolution: 'Worked' })
+    expect((await (await request(server, commandRoute, 'PATCH', { resolution: '' })).json()).record).not.toHaveProperty('resolution')
+    const errorRoute = await create({
+      type: 'error', errorText: 'Persistent failure', errorType: 'Error', cause: 'Bad config', resolution: 'Fix config',
+      scope: 'environment', project: PROJECT
+    })
+    const error = await request(server, errorRoute, 'PATCH', { cause: null, clearProject: true })
+    expect(error.status).toBe(200)
+    const { record: errorRecord } = await error.json()
+    expect(errorRecord).not.toHaveProperty('cause')
+    expect(errorRecord).toMatchObject({ project: '', resolution: 'Fix config' })
+    expect((await request(server, errorRoute, 'PATCH', { resolution: null })).status).toBe(400)
   })
 
   it('filters MCP searches by kind and keeps all team mutations read-only', async () => {
@@ -469,6 +793,51 @@ describe('Team Knowledge sidecar routes', () => {
     expect(injected).toContain('[Team | repo:payments | just now]')
     expect(injected).toContain(resolution)
     expect(calls).toBe(0)
+  })
+
+  it('suppresses mixed Casper summaries and retries team retrieval counts before advancing the cursor', async () => {
+    const { teamStore, personal, dbPool, vectorCache, baseEmbedder, llm } = makeStores()
+    const db = dbPool.getDb(NAMESPACE)
+    await personal.store.insert(discovery())
+    const team = await teamStore.createRecord(discovery(UPDATED_EXCERPT))
+    const observerStore = new SqliteSessionObserverStore({ namespace: NAMESPACE, dbPool, clock })
+    const sessionId = 'mixed-session'
+    const provider = 'anthropic'
+    const userId = 'notices-user'
+    const session = observerStore.appendEvents({ sessionId, provider, userId, project: PROJECT, events: [] })
+    const candidates = [PERSONAL_ID, team.id].map(id => ({
+      id, type: 'discovery' as const, snippet: EXCERPT, injectedAt: NOW
+    }))
+    createSqliteSessionInjectionRepo().commitInjectionTx(db, {
+      sessionId, provider, userId, epoch: 0, anchorKey: 'prompt', anchorKind: 'prompt', occurrenceIdx: 0,
+      injectedText: EXCERPT, memoryIds: candidates.map(candidate => candidate.id), nowMs: NOW, injectedMemories: candidates
+    })
+    const warnings: string[] = []
+    const logger = { info() {}, warn(message: string) { warnings.push(message) }, error() {} }
+    await writeSessionUsefulness({
+      db, store: personal.store, observerStore, teamStore, session, candidates,
+      helpfulIds: new Set(candidates.map(candidate => candidate.id)),
+      helpfulSummary: 'Personal notes and the team runbook both helped.', ratedAt: NOW, logger
+    })
+    expect(db.query('SELECT id FROM pending_helpful_notices').all()).toEqual([])
+    expect(await personal.store.getById(PERSONAL_ID)).toMatchObject({ usageCount: 1 })
+    expect(await teamStore.store.getById(team.id)).toMatchObject({ usageCount: 1 })
+
+    const incrementCounters = teamStore.incrementCounters.bind(teamStore)
+    teamStore.incrementCounters = async () => { throw new Error('test counter failure') }
+    const extract = () => extractSessionDelta({
+      namespace: NAMESPACE, sessionId, provider, reason: 'idle', dbPool, vectorCache, teamStore,
+      embedder: baseEmbedder, llm, clock, logger, ids: { nextId: () => 'run-id' }, isAborted: () => false
+    })
+    expect(await extract()).toMatchObject({ ok: true, retrievalCountsPending: true })
+    expect(warnings).toContain('Failed to update retrieval count: test counter failure')
+    expect(observerStore.loadSession(sessionId, provider)?.countedMemoryCount).toBe(0)
+    expect(await personal.store.getById(PERSONAL_ID)).toMatchObject({ retrievalCount: 0 })
+    teamStore.incrementCounters = incrementCounters
+    expect(await extract()).toEqual({ ok: true, skipped: true })
+    expect(observerStore.loadSession(sessionId, provider)?.countedMemoryCount).toBe(candidates.length)
+    expect(await personal.store.getById(PERSONAL_ID)).toMatchObject({ retrievalCount: 1 })
+    expect(await teamStore.store.getById(team.id)).toMatchObject({ retrievalCount: 1 })
   })
 
   it('includes team provenance in simulator and session detail and routes retrieval and verdict counters safely', async () => {
