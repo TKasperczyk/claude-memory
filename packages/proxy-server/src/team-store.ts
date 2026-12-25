@@ -178,7 +178,7 @@ class TeamSqliteMemoryStore extends SqliteMemoryStore {
 
 function publishablePersonalFields(record: MemoryRecord): Record<string, unknown> {
   const { type, scope, volatility, ttlDays, entities } = record
-  const fields = { type, scope, project: resolveProject(record), volatility, ttlDays, entities }
+  const fields = { type, scope, project: resolveProject(record), volatility, ttlDays, entities, historyPreview: record.historyPreview }
   switch (record.type) {
     case 'command':
       return {

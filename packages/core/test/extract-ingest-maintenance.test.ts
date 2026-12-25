@@ -354,6 +354,34 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     expect((globalOnlyCmd as CommandRecord).context.project).toBe('repo:alpha')
   })
 
+  it('keeps history previews when moving records to another project and clears them on content edits', () => {
+    const historyPreview = { topic: 'Service restart', detail: 'Check the service before restarting it.' }
+    const project = 'repo:operations'
+    const nextProject = { project: 'repo:infrastructure' }
+    const common = { project, historyPreview, scope: 'project' as const }
+    const cases: Array<{ record: MemoryRecord; contentEdit: Partial<MemoryRecord> }> = [
+      {
+        record: {
+          ...common, id: 'preview-procedure', type: 'procedure', name: 'Restart the service',
+          steps: ['systemctl status app', 'systemctl restart app'], context: { project }
+        },
+        contentEdit: { verification: 'Check that the service accepts traffic.' }
+      },
+      {
+        record: {
+          ...common, id: 'preview-error', type: 'error', errorText: 'Unit app.service failed',
+          errorType: 'systemd', resolution: 'Check the service log.', context: { project, file: 'app.service' }
+        },
+        contentEdit: { context: { ...nextProject, file: 'app-worker.service' } }
+      }
+    ]
+    for (const { record, contentEdit } of cases) {
+      const moved = mergeRecords(record, nextProject)
+      expect(moved).toMatchObject({ ...nextProject, context: nextProject, historyPreview })
+      expect(mergeRecords(moved, contentEdit).historyPreview).toBeUndefined()
+    }
+  })
+
   it('extracts records & merged usefulness via extractRecordsCore and standalone rateInjectedMemoriesCore', async () => {
     const historyPreview = { topic: 'Offline installs', detail: 'pnpm can link local packages offline.' }
     const llm: LlmTransport = {

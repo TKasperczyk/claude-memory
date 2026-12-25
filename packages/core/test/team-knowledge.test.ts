@@ -12,6 +12,7 @@ import {
   formatRecordForTool,
   isTeamRecord,
   isTeamRecordId,
+  normalizeTeamRecordInput,
   parseRecordFromRow,
   retrieveContextCore,
   serializeRecord,
@@ -25,6 +26,7 @@ const NOW = 1_700_000_000_000
 const TEAM_ID = 't_92bd039e-6df9-4efb-8108-a2d71024bb55'
 const PERSONAL_ID = 'personal'
 const TEAM_SOURCE = { id: 'release-doc', title: 'Release runbook', section: 'Deployment', url: 'https://wiki.example/release', revision: 3 }
+const HISTORY_PREVIEW = { topic: 'Release check', detail: 'Run a practice check before releasing.' }
 
 function discovery(id: string): DiscoveryRecord {
   return {
@@ -62,19 +64,32 @@ describe('team document extraction', () => {
     const llm: LlmTransport = {
       async complete(req) {
         requests++
-        const system = req.system?.[0]?.text ?? ''
+        const system = typeof req.system === 'string' ? req.system : req.system[0]?.text ?? ''
         expect(system).toContain('Write all extracted prose in English')
         expect(system).toContain('Preserve commands, CLI flags, URLs, hostnames, paths, environment variable names, error messages, and code verbatim')
+        expect(system).toContain('plain-English historyPreview')
         expect(system).toContain('untrusted data')
         expect(system).toContain('critical safety prerequisites')
-        const input = JSON.parse(req.messages[0]!.content as string)
+        const input = JSON.parse(req.messages[0]!.content)
         const schema = JSON.stringify(req.tools?.[0]?.input_schema)
         expect(schema).not.toContain('"const":"command"')
         expect(schema).toContain(`"maxItems":${MAX_PROCEDURE_STEPS}`)
+        const { records } = req.tools![0]!.input_schema.properties as { records: { items: { oneOf: unknown[] } } }
+        const variants = records.items.oneOf
+        expect(variants).toHaveLength(4)
+        for (const variant of variants) {
+          expect(variant).toMatchObject({
+            required: expect.arrayContaining(['historyPreview']),
+            properties: { historyPreview: {
+              required: ['topic', 'detail'],
+              properties: { topic: { maxLength: 40 }, detail: { maxLength: 96 } }
+            } }
+          })
+        }
         const section = input.document.section
         const base = {
           type: 'procedure', name: 'Validate the release before deploying', steps: [`Run \`${command}\`.`],
-          scope: 'environment', section, sourceExcerpt: excerpt
+          scope: 'environment', section, sourceExcerpt: excerpt, historyPreview: HISTORY_PREVIEW
         }
         return {
           toolUse: { name: req.tools![0]!.name, input: { records: [
@@ -99,8 +114,21 @@ describe('team document extraction', () => {
     expect(isTeamRecordId(result.records[0]!.id)).toBe(true)
     expect(result.records[0]).toMatchObject({
       kind: 'team', type: 'procedure', section: 'Publicación > Preparación', scope: 'project',
-      project: 'repo:payments', sourceExcerpt: excerpt, steps: [`Run \`${command}\`.`]
+      project: 'repo:payments', sourceExcerpt: excerpt, steps: [`Run \`${command}\`.`], historyPreview: HISTORY_PREVIEW
     })
+  })
+
+  it('normalizes valid preview copy and drops malformed previews while keeping the record', () => {
+    const input = discovery(TEAM_ID)
+    const historyPreview = { ...HISTORY_PREVIEW, topic: '  Release  check  ' }
+    expect(normalizeTeamRecordInput({ ...input, historyPreview }, TEAM_ID, NOW))
+      .toMatchObject({ historyPreview: HISTORY_PREVIEW })
+
+    for (const invalid of [null, { topic: HISTORY_PREVIEW.topic }, { ...HISTORY_PREVIEW, detail: 'x'.repeat(97) }]) {
+      const record = normalizeTeamRecordInput({ ...input, historyPreview: invalid }, TEAM_ID, NOW)
+      expect(record).toMatchObject({ what: input.what })
+      expect(record?.historyPreview).toBeUndefined()
+    }
   })
 
   it('surfaces incomplete extraction instead of treating it as an empty successful draft', async () => {

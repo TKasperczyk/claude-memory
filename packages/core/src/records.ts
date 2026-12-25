@@ -151,6 +151,15 @@ export function parseRecordFromRow(row: Record<string, unknown>, nowMs: number =
   return record
 }
 
+function serializePreviewContent(record: MemoryRecord): string {
+  const fields = getRecordReviewFields(record)
+  if (isPlainObject(fields.context)) {
+    const { project: _project, ...context } = fields.context
+    fields.context = Object.keys(context).length ? context : undefined
+  }
+  return JSON.stringify(fields)
+}
+
 export function mergeRecords(existing: MemoryRecord, updates: Partial<MemoryRecord>): MemoryRecord {
   const safeUpdates = { ...updates } as Record<string, unknown>
   if ('context' in safeUpdates && !isPlainObject(safeUpdates.context)) {
@@ -271,7 +280,7 @@ export function mergeRecords(existing: MemoryRecord, updates: Partial<MemoryReco
 
   // Edits can change the takeaway even when the primary text is unchanged.
   if (existing.historyPreview && !updates.historyPreview
-    && JSON.stringify(getRecordReviewFields(existing)) !== JSON.stringify(getRecordReviewFields(merged))) {
+    && serializePreviewContent(existing) !== serializePreviewContent(merged)) {
     delete merged.historyPreview
   }
 

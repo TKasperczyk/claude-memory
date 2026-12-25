@@ -11,6 +11,7 @@ import {
   asVolatility,
   isPlainObject
 } from './parsing.js'
+import { asHistoryPreview } from './record-schema.js'
 import { resolveProject } from './records.js'
 import type { DiscoveryRecord, MemoryRecord, RecordScope } from './types.js'
 
@@ -178,6 +179,12 @@ export function sanitizeRecordUpdates(
     }
 
     if (options.teamRecord) {
+      if (key === 'historyPreview') {
+        const preview = asHistoryPreview(rawValue)
+        if (preview) updates.historyPreview = preview
+        else rejectedFields.push(key)
+        continue
+      }
       const blank = rawValue === null || (typeof rawValue === 'string' && !rawValue.trim())
       if (blank && existing.type === 'error' && key === 'resolution') {
         rejectedFields.push(key)

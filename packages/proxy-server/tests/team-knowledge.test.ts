@@ -39,6 +39,7 @@ const SOURCE_TITLE = 'Payments guide'
 const EXCERPT = 'Check the vault certificate with the readiness probe before a payments rollout.'
 const UPDATED_EXCERPT = 'Use the readiness probe in staging before rotating a payments certificate.'
 const SOURCE_TEXT = `# ${SOURCE_TITLE}\n## Certificate rollout\n${EXCERPT}`
+const HISTORY_PREVIEW = { topic: 'Certificate check', detail: 'Check the certificate before rolling out.' }
 const PROMPT = 'How do I validate the payments vault certificate before rolling out?'
 const NOW = 1_800_000_000_000
 const clock = { now: () => NOW }
@@ -76,7 +77,7 @@ function documentReply(request: LlmCompletionRequest) {
   return {
     toolUse: { name: request.tools![0]!.name, input: { records: [{
       ...discovery(document.text), scope: adminHints.scope ?? 'environment', project: adminHints.project,
-      section: document.section, sourceExcerpt: document.text
+      section: document.section, sourceExcerpt: document.text, historyPreview: HISTORY_PREVIEW
     }] } },
     usage: { ...emptyTokenUsage(), inputTokens: 15, outputTokens: 5 }
   }
@@ -227,11 +228,13 @@ describe('TeamKnowledgeStore and composite retrieval', () => {
     const initial = teamStore.uploadSource({ ...await normalizeDocument({ content: SOURCE_TEXT }), sourceUrl })
     const id = initial.source.id
     const draft = await until(() => teamStore.getSource(id)!, item => item.status === 'draft')
+    expect(draft.draftRecords[0]?.historyPreview).toEqual(HISTORY_PREVIEW)
     const vectorParams = { query: '', embedding: EMBEDDING, vectorWeight: 1, keywordWeight: 0, minScore: 0 }
     expect(await teamStore.store.hybridSearch(vectorParams)).toEqual([])
     await expect(teamStore.publishSource(id, [{ ...draft.draftRecords[0], section: 43 }])).rejects.toThrow(/must be strings/)
     expect(await teamStore.publishSource(id, draft.draftRecords)).toMatchObject({
-      publishedCount: 1, deprecatedCount: 0, source: { draftCount: 0, publishedCount: 1, publishedRecords: [{ kind: 'team' }] }
+      publishedCount: 1, deprecatedCount: 0,
+      source: { draftCount: 0, publishedCount: 1, publishedRecords: [{ kind: 'team', historyPreview: HISTORY_PREVIEW }] }
     })
     const [first] = await teamStore.store.hybridSearch(vectorParams)
     expect(first?.record).toMatchObject({ kind: 'team', teamSource: { id, revision: 1, url: sourceUrl } })
@@ -554,11 +557,12 @@ describe('Team Knowledge sidecar routes', () => {
     const { server } = makeServer()
     const nsHeader = { 'X-Memory-Namespace': NAMESPACE }
     const personalStore = createNamespaceAdapters({ namespace: NAMESPACE, dbPool: server.dbPool, vectorCache: server.vectorCache }).store
-    await personalStore.insert({ ...discovery(), embedding: EMBEDDING })
+    await personalStore.insert({ ...discovery(), embedding: EMBEDDING, historyPreview: HISTORY_PREVIEW })
     const personalFilters = { q: 'certificate', sourceId: 'unused-for-personal' }
     expect(personalStore.listRecordsPage(personalFilters)).toMatchObject({ total: 1, records: [{ id: PERSONAL_ID }] })
     const promoted = await request(server, 'team/records/promote', 'POST', { recordId: PERSONAL_ID }, nsHeader)
     expect(promoted.status).toBe(201)
+    expect(await promoted.json()).toMatchObject({ record: { historyPreview: HISTORY_PREVIEW } })
     const response = await request(server, 'team/records', 'POST', discovery())
     expect(response.status).toBe(201)
     const { record } = await response.json()
@@ -574,6 +578,30 @@ describe('Team Knowledge sidecar routes', () => {
     expect(list).toMatchObject({ records: [{ id: record.id }], total: 1, limit: 1, offset: 0, stats: { activeCount: 1 } })
     expect(await (await request(server, `${route}/restore`, 'POST')).json()).toMatchObject({ record: { deprecated: false } })
     expect((await request(server, `me/records/${record.id}`, 'GET', undefined, { 'X-Memory-Namespace': 'knowledge' })).status).toBe(404)
+  })
+
+  it('keeps or replaces team record previews on edit and clears stale previews after content changes', async () => {
+    const { server } = makeServer()
+    const response = await request(server, 'team/records', 'POST', { ...discovery(), historyPreview: HISTORY_PREVIEW })
+    expect(response.status).toBe(201)
+    const { record } = await response.json()
+    expect(record.historyPreview).toEqual(HISTORY_PREVIEW)
+    const route = `team/records/${record.id}`
+    const metadata = { ttlDays: 30 }
+    expect(await (await request(server, route, 'PATCH', metadata)).json())
+      .toMatchObject({ record: { ...metadata, historyPreview: HISTORY_PREVIEW } })
+
+    const historyPreview = { ...HISTORY_PREVIEW, detail: 'Use the staging check before rolling out.' }
+    const revised = { evidence: 'The staging probe checks certificate expiry.', historyPreview }
+    expect(await (await request(server, route, 'PATCH', revised)).json()).toMatchObject({ record: revised })
+
+    const content = { evidence: 'The production probe also checks certificate expiry.' }
+    const cleared = await request(server, route, 'PATCH', content)
+    expect(cleared.status).toBe(200)
+    const { record: updated } = await cleared.json()
+    expect(updated).toMatchObject(content)
+    expect(updated).not.toHaveProperty('historyPreview')
+    expect((await (await request(server, route)).json()).record.historyPreview).toBeUndefined()
   })
 
   it('checks publish versions before and after embedding and rejects a repeated publish with the old version', async () => {
