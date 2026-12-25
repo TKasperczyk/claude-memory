@@ -561,40 +561,45 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
   it.each([
     {
       style: 'terse',
-      promptCap: 140,
-      sanitizerCap: 160,
+      promptCap: 180,
+      sanitizerCap: 200,
+      sentence: 'concise, specific',
+      attribution: 'Credit helpful team entries to shared team knowledge or team documentation, never to personal learning or past sessions.',
       example: TERSE_HELPFUL_SUMMARY_EXAMPLE,
-      teamExample: 'Applied shared team knowledge on the staging deploy port, avoiding a bad restart.'
+      teamExample: 'Recalled /readyz from shared team documentation, verifying the rollout without hunting through deploy configs.'
     },
     {
       style: 'onboarding',
       promptCap: 220,
       sanitizerCap: 240,
-      example: 'In the past, I learned the staging deploy port, and the memory system helped me remember it now to avoid a bad restart.',
-      teamExample: 'From shared team knowledge, the memory system recalled the staging deploy port to avoid a bad restart.'
+      sentence: 'clear, self-explanatory',
+      attribution: 'Say that the memory system supplied the recalled detail, use first-person past learning only for untagged personal entries, credit tagged team entries to shared team knowledge or team documentation, and describe both sources accurately in one concise sentence when both helped.',
+      example: 'In an earlier session, I learned the staging deploy port, and the memory system recalled it now to avoid a bad restart.',
+      teamExample: 'The memory system recalled /readyz from shared team documentation, so I could verify the rollout without hunting through deploy configs.'
     }
   ] as const)('uses $style guidance and sanitizes helpful summaries in both rating tools', async ({
-    style, promptCap, sanitizerCap, example, teamExample
+    style, promptCap, sanitizerCap, sentence, attribution, example, teamExample
   }) => {
     const memoryId = 'mem-1'
-    const prompt = 'What is the staging deploy port?'
+    const prompt = 'Restart staging on its deploy port and verify the rollout.'
+    const answer = 'I corrected the restart target from production port 443 to staging port 8443, then verified the rollout at /readyz without reopening the deploy configs.'
     const transcript = {
-      messages: [{ role: 'user' as const, text: prompt }],
-      events: [{ type: 'user' as const, text: prompt }],
+      messages: [{ role: 'user' as const, text: prompt }, { role: 'assistant' as const, text: answer }],
+      events: [{ type: 'user' as const, text: prompt }, { type: 'assistant' as const, text: answer }],
       toolCalls: [],
       toolResults: [],
       parseErrors: 0
     }
-    const personalMemory = { id: memoryId, snippet: 'Prior fact', injectedAt: 1000 }
-    const teamMemory = { ...personalMemory, id: `${TEAM_RECORD_ID_PREFIX}deploy-port`, snippet: 'Staging deploy port' }
+    const personalMemory = { id: memoryId, snippet: 'Staging uses port 8443.', injectedAt: 1000 }
+    const teamMemory = { ...personalMemory, id: `${TEAM_RECORD_ID_PREFIX}readiness`, snippet: 'Check staging rollout readiness at /readyz.' }
     const otherPrefixedMemory = { ...personalMemory, id: 'team_other' }
     const context = { sessionId: 's-usefulness-summary', cwd: '/repo' }
     const longWord = 'x'.repeat(sanitizerCap - 2)
     const maxLengthSummary = 'x'.repeat(sanitizerCap)
-    const polishSummary = 'Przypomniano port wdrożeniowy, unikając błędnego restartu.'
-    const mixedSummary = 'The memory system recalled my rollout notes and the deploy port from shared team documentation.'
+    const polishSummary = 'Pamięć podała port 8443 dla środowiska testowego, dzięki czemu restart nie trafił na produkcję.'
+    const mixedSummary = 'The memory system recalled port 8443 from past work to fix the staging restart and /readyz from shared team documentation to verify the rollout without reopening deploy configs.'
     const cases: { ids: string[]; raw: unknown; expected?: string; batch?: typeof personalMemory[] }[] = [
-      { ids: [memoryId], raw: '  \x1b[32mRecalled\x1b[0m\r\n the\tstaging de\x00ploy \x1b]8;;https://example.test\x07port\x1b]8;;\x07, avoiding a bad restart.\x7f ', expected: TERSE_HELPFUL_SUMMARY_EXAMPLE },
+      { ids: [memoryId], raw: '  \x1b[32mRecalled\x1b[0m\r\n the staging\tde\x00ploy \x1b]8;;https://example.test\x07port\x1b]8;;\x07, avoiding a bad restart.\x7f ', expected: TERSE_HELPFUL_SUMMARY_EXAMPLE },
       { ids: [memoryId], raw: polishSummary, expected: polishSummary },
       { ids: [memoryId], raw: maxLengthSummary, expected: maxLengthSummary },
       { ids: [memoryId], raw: `${maxLengthSummary}x`, expected: `${maxLengthSummary.slice(0, -1)}…` },
@@ -608,9 +613,24 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       { ids: [otherPrefixedMemory.id], raw: example, expected: example, batch: [otherPrefixedMemory] }
     ]
     if (style === 'onboarding') {
-      const summary = 'In an earlier session, I learned which staging port the deployment uses, and the memory system helped me recall that setting during the restart so I could verify the target and keep the service available.'
+      const summary = 'In an earlier session I learned that staging uses port 8443, and the memory system recalled it this time so I could correct the restart command that was pointing at production on port 443.'
       cases.push({ ids: [memoryId], raw: summary, expected: summary })
     }
+    const guidance = [
+      `at most ${promptCap} characters, no Markdown or newlines`,
+      'in the language the user uses in this session',
+      "fall back to English only if the user's messages are purely code/commands or ambiguous",
+      'Name what was recalled and its concrete payoff for the user',
+      'which mistake or dead end it avoided',
+      'which lookup or re-investigation it skipped',
+      'which command or configuration it supplied to complete the task',
+      'State only a payoff directly supported by the transcript',
+      'On pure lookup or explanation turns, name what was answered directly or which lookup was skipped',
+      'Do not guess which steps were skipped, how many attempts were made, or which bugs were prevented',
+      'Avoid vague filler such as "helped explain", "supported", or "shaped"',
+      attribution
+    ]
+    const schemaDescription = `One ${sentence} plain-text sentence in the user's session language naming what was recalled and its concrete payoff (what it prevented or made easier), without vague filler. ${attribution}`
     const cachedByTool = new Map<string, Pick<LlmCompletionRequest, 'system' | 'tools'>>()
     for (const { ids, raw, expected, batch = [personalMemory] } of cases) {
       const llm: LlmTransport = {
@@ -621,13 +641,9 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
           if (first) expect(cached).toEqual(first)
           else cachedByTool.set(tool.name, cached)
           expect(req.system).toMatchObject([{ cacheControl: { type: 'ephemeral', ttl: '1h' } }])
-          expect(tool.input_schema).toMatchObject({
-            properties: {
-              helpfulSummary: {
-                type: 'string', maxLength: promptCap,
-                description: expect.stringContaining('shared team knowledge or team documentation')
-              }
-            }
+          const properties = tool.input_schema.properties as Record<string, { description: string }>
+          expect(properties.helpfulSummary).toMatchObject({
+            type: 'string', maxLength: promptCap, description: schemaDescription
           })
           const userPrompt = req.messages[0].content
           const merged = tool.name === 'emit_records'
@@ -646,21 +662,14 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
               ? `[${entry.id}] ${entry.snippet}`
               : `- id: ${entry.id}\n  injected_at:`)
           }
-          const systemText = typeof req.system === 'string'
-            ? req.system
-            : (Array.isArray(req.system) ? req.system.map(b => b.text).join('\n') : '')
-          const promptText = `${systemText}\n${userPrompt}`
-          expect(promptText).toContain('in the language the user uses in this session')
-          expect(promptText).toContain("fall back to English only if the user's messages are purely code/commands or ambiguous")
-          expect(promptText).toContain(`at most ${promptCap} characters, no Markdown or newlines`)
+          const promptText = merged
+            ? userPrompt
+            : typeof req.system === 'string' ? req.system : req.system.map(b => b.text).join('\n')
+          for (const phrase of guidance) {
+            expect(promptText).toContain(phrase)
+          }
           expect(promptText).toContain(example)
           expect(promptText).toContain(teamExample)
-          if (style === 'onboarding') {
-            expect(promptText).toContain('first-person past learning only for untagged personal entries')
-            expect(promptText).toContain('When helpful entries come from both sources, describe both accurately in one concise sentence.')
-          } else {
-            expect(promptText).toContain('Never credit them to personal learning or past sessions.')
-          }
           const input = merged ? { records: [], helpfulMemoryIds: ids } : { helpfulIds: ids }
           return { toolUse: { name: tool.name, input: { ...input, helpfulSummary: raw } }, usage: emptyTokenUsage() }
         }

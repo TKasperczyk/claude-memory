@@ -301,39 +301,48 @@ export type HelpfulSummaryStyle = 'terse' | 'onboarding'
 const DEFAULT_HELPFUL_SUMMARY_STYLE = 'terse'
 const HELPFUL_SUMMARY_STYLES = {
   terse: {
-    promptCap: 140,
-    sanitizerCap: 160,
+    promptCap: 180,
+    sanitizerCap: 200,
     sentence: 'concise, specific',
-    purpose: 'describing how the memories helped in this session',
-    attribution: 'Attribute helpful team entries to shared team knowledge or team documentation. Never credit them to personal learning or past sessions.',
+    attribution: 'Credit helpful team entries to shared team knowledge or team documentation, never to personal learning or past sessions.',
     example: 'Recalled the staging deploy port, avoiding a bad restart.',
-    teamExample: 'Applied shared team knowledge on the staging deploy port, avoiding a bad restart.'
+    teamExample: 'Recalled /readyz from shared team documentation, verifying the rollout without hunting through deploy configs.'
   },
   onboarding: {
     promptCap: 220,
     sanitizerCap: 240,
     sentence: 'clear, self-explanatory',
-    purpose: 'explaining what the memory system recalled and how it helped with the current task',
-    attribution: 'Use first-person past learning only for untagged personal entries. Attribute tagged team entries to shared team knowledge or team documentation. When helpful entries come from both sources, describe both accurately in one concise sentence.',
-    example: 'In the past, I learned the staging deploy port, and the memory system helped me remember it now to avoid a bad restart.',
-    teamExample: 'From shared team knowledge, the memory system recalled the staging deploy port to avoid a bad restart.'
+    attribution: 'Say that the memory system supplied the recalled detail, use first-person past learning only for untagged personal entries, credit tagged team entries to shared team knowledge or team documentation, and describe both sources accurately in one concise sentence when both helped.',
+    example: 'In an earlier session, I learned the staging deploy port, and the memory system recalled it now to avoid a bad restart.',
+    teamExample: 'The memory system recalled /readyz from shared team documentation, so I could verify the rollout without hunting through deploy configs.'
   }
 }
-const HELPFUL_SUMMARY_LANGUAGE = 'in the language the user uses in this session'
 const TEAM_SOURCE_FIELD = 'source: team_knowledge'
 const TEAM_PRIOR_KNOWLEDGE_TAG = '[team knowledge]'
 
 function helpfulSummaryInstruction(style: HelpfulSummaryStyle): string {
-  const { promptCap, sentence, purpose, attribution, example, teamExample } = HELPFUL_SUMMARY_STYLES[style]
-  return `When helpful IDs are present, set "helpfulSummary" to one ${sentence} plain-text sentence (at most ${promptCap} characters, no Markdown or newlines) ${purpose}. Write it ${HELPFUL_SUMMARY_LANGUAGE} (even if the injected memories or extracted records are in English; fall back to English only if the user's messages are purely code/commands or ambiguous). Team entries are marked "${TEAM_SOURCE_FIELD}" or "${TEAM_PRIOR_KNOWLEDGE_TAG}". ${attribution} Personal example (in English): "${example}" Team example (in English): "${teamExample}" Omit it or use an empty string when none helped.`
+  const { promptCap, sentence, attribution, example, teamExample } = HELPFUL_SUMMARY_STYLES[style]
+  return [
+    'When helpful IDs are present, set "helpfulSummary".',
+    `Write one ${sentence} plain-text sentence (at most ${promptCap} characters, no Markdown or newlines).`,
+    "Write it in the language the user uses in this session (even if the injected memories or extracted records are in English; fall back to English only if the user's messages are purely code/commands or ambiguous).",
+    'Name what was recalled and its concrete payoff for the user. Say which mistake or dead end it avoided, which lookup or re-investigation it skipped, or which command or configuration it supplied to complete the task.',
+    'State only a payoff directly supported by the transcript. On pure lookup or explanation turns, name what was answered directly or which lookup was skipped. Do not guess which steps were skipped, how many attempts were made, or which bugs were prevented.',
+    'Avoid vague filler such as "helped explain", "supported", or "shaped".',
+    `Team entries are marked "${TEAM_SOURCE_FIELD}" or "${TEAM_PRIOR_KNOWLEDGE_TAG}".`,
+    attribution,
+    `Personal example (in English): "${example}"`,
+    `Team example (in English): "${teamExample}"`,
+    'Omit it or use an empty string when none helped.'
+  ].join(' ')
 }
 
 function helpfulSummarySchema(style: HelpfulSummaryStyle) {
-  const { promptCap, sentence, purpose, attribution } = HELPFUL_SUMMARY_STYLES[style]
+  const { promptCap, sentence, attribution } = HELPFUL_SUMMARY_STYLES[style]
   return {
     type: 'string',
     maxLength: promptCap,
-    description: `One ${sentence} plain-text sentence ${HELPFUL_SUMMARY_LANGUAGE} ${purpose}. ${attribution}`
+    description: `One ${sentence} plain-text sentence in the user's session language naming what was recalled and its concrete payoff (what it prevented or made easier), without vague filler. ${attribution}`
   }
 }
 

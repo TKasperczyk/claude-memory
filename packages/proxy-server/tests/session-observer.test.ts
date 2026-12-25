@@ -303,7 +303,7 @@ describe('session-observer.ts — async observer, triggers, reconciliation & rat
 
       for (const [label, midSession, maxLength] of [
         ['onboarding', onboarding, 220],
-        ['terse', seed('mid-session-terse'), 140]
+        ['terse', seed('mid-session-terse'), 180]
       ] as const) {
         await observer.scheduleHelpfulRating(midSession)
         const merged = seed(`merged-${label}`)
