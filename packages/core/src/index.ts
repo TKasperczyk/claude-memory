@@ -413,6 +413,7 @@ export {
   coerceCompactionEpoch,
   getRecordCreatedTimestamp,
   getRecordEvidenceTimestamp,
+  isSameScopeAndProject,
   isValidRecord,
   mergeRecords,
   needsEmbeddingRefresh,
@@ -591,12 +592,16 @@ export {
 
 export {
   CROSS_SCOPE_RECONCILE_THRESHOLD,
+  TEAM_ARCHITECTURE_NEIGHBOR_LIMIT,
   RECONCILE_SYSTEM_PROMPT,
+  analyzeTeamRecordReconciliation,
+  isTeamArchitectureRecord,
   describeRecordForReconcile,
   reconcileIncomingRecordCore,
   sanitizeMergedUpdates,
   selectReconcileTarget,
   type NeighborCandidate,
+  type TeamRecordReview,
   type ReconcileIncomingRecordDeps,
   type SanitizeMergedUpdatesOptions,
   type WriteReconciliationAction,
@@ -779,13 +784,20 @@ export {
 
 export { runWarningSynthesisRunnerCore } from './maintenance/runners/warning-synthesis-runner.js'
 
-export { TEAM_RECORD_ID_PREFIX, isTeamRecord, isTeamRecordId, sanitizeTeamSourceTitle } from './team-record.js'
+export {
+  TEAM_RECORD_ID_PREFIX, getTeamRecordContent, hasTeamKnowledgeInjection, isTeamRecord, isTeamRecordId,
+  prepareTeamDocumentText, sanitizeTeamRecord, sanitizeTeamSourceTitle
+} from './team-record.js'
 
 export {
+  analyzeDocumentForExtraction,
   chunkDocumentForExtraction,
   extractDocumentRecordsCore,
   normalizeTeamRecordInput,
   type DocumentExtractionChunk,
+  type DocumentSection,
   type ExtractDocumentRecordsInput,
   type TeamDraftRecord
 } from './document-extract.js'
+
+export { TEAM_SOURCE_KINDS, TEAM_SOURCE_STATUSES, type TeamSourceMetadata } from './types.js'

@@ -399,6 +399,7 @@ function buildMutableColumnValues(payload: PreparedRowPayload, now: number): SQL
 
 export interface PreparedMemoryInsertRow {
   record: MemoryRecord
+  updateExisting?: boolean
   contentJson?: string
   exactText?: string
   searchText?: string
@@ -409,7 +410,7 @@ export interface PreparedMemoryInsertRow {
 }
 
 /**
- * Atomically inserts a batch of prepared memory records into `memories` using the
+ * Atomically writes a batch of prepared memory records into `memories` using the
  * store's canonical 32-column schema mapping, avoiding duplicated INSERT SQL in
  * migration/import scripts.
  */
@@ -488,6 +489,7 @@ export function insertPreparedMemoryBatch(
 
     return {
       id: normalized.id,
+      updateExisting: row.updateExisting,
       mutableValues,
       embeddingBlob,
       embeddingDim
@@ -495,9 +497,16 @@ export function insertPreparedMemoryBatch(
   })
 
   const insertStmt = db.prepare(INSERT_MEMORY_SQL)
+  const updateStmt = db.prepare(UPDATE_MEMORY_WITH_EMBEDDING_SQL)
   const tx = db.transaction(() => {
     for (const item of preparedRows) {
-      insertStmt.run(item.id, ...item.mutableValues, item.embeddingBlob, item.embeddingDim)
+      if (item.updateExisting) {
+        if (!updateStmt.run(...item.mutableValues, item.embeddingBlob, item.embeddingDim, item.id).changes) {
+          throw new Error(`Prepared memory update target missing: ${item.id}`)
+        }
+      } else {
+        insertStmt.run(item.id, ...item.mutableValues, item.embeddingBlob, item.embeddingDim)
+      }
     }
   })
   tx.immediate()
@@ -881,12 +890,16 @@ export class SqliteMemoryStore implements MemoryStore {
     }
   }
 
+  protected prepareWriteRecord(record: MemoryRecord, _apiKey?: string): MemoryRecord {
+    return record
+  }
+
   private async prepareRowPayload(
     record: MemoryRecord,
     options: { allowEmbed: boolean }
   ): Promise<PreparedRowPayload> {
     const now = this.clock.now()
-    const normalized = normalizeRecord(record, now)
+    const normalized = normalizeRecord(this.prepareWriteRecord(record), now)
     const contentJson = serializeRecord(normalized)
     if (contentJson.length > CONTENT_MAX_LENGTH) {
       throw new Error(`Record content exceeds ${CONTENT_MAX_LENGTH} chars (id: ${normalized.id})`)
@@ -989,7 +1002,7 @@ export class SqliteMemoryStore implements MemoryStore {
     const initial = await this.getById(id, { includeEmbedding: false })
     if (!initial) return false
 
-    const initialMerged = mergeRecords(initial, updates)
+    const initialMerged = this.prepareWriteRecord(mergeRecords(initial, updates), apiKey)
     initialMerged.id = id
     const initialShouldReembed = needsEmbeddingRefresh(initial, initialMerged)
     const shouldComputeEmbedding =
@@ -1031,7 +1044,7 @@ export class SqliteMemoryStore implements MemoryStore {
         const fresh = this.hydrateRow(freshRow, false)
         if (!fresh) return
 
-        const merged = mergeRecords(fresh, updates)
+        const merged = this.prepareWriteRecord(mergeRecords(fresh, updates), apiKey)
         merged.id = id
 
         const shouldReembedFresh = needsEmbeddingRefresh(fresh, merged)
@@ -1303,18 +1316,15 @@ export class SqliteMemoryStore implements MemoryStore {
         for (let i = 0; i < uniqueIds.length; i += chunkSize) {
           const chunk = uniqueIds.slice(i, i + chunkSize)
           const placeholders = chunk.map(() => '?').join(', ')
-          const res = db.run(
-            `UPDATE memories SET ${setSql} WHERE id IN (${placeholders})`,
-            ...setParams,
-            ...chunk
-          )
-          updatedCount += res.changes
+          updatedCount += db.query(
+            `UPDATE memories SET ${setSql} WHERE id IN (${placeholders}) RETURNING id`
+          ).all(...setParams, ...chunk).length
         }
         return
       }
 
       const updateOneStmt = db.prepare(
-        `UPDATE memories SET ${setClauses.join(', ')}, content_json = ? WHERE id = ?`
+        `UPDATE memories SET ${setClauses.join(', ')}, content_json = ? WHERE id = ? RETURNING id`
       )
       for (let i = 0; i < uniqueIds.length; i += chunkSize) {
         const chunk = uniqueIds.slice(i, i + chunkSize)
@@ -1326,8 +1336,7 @@ export class SqliteMemoryStore implements MemoryStore {
           .all(...chunk)
         for (const row of rows) {
           const nextContentJson = patchContentJsonForScalarPatch(row.content_json, row.type, patch)
-          const res = updateOneStmt.run(...setParams, nextContentJson, row.id)
-          updatedCount += res.changes
+          if (updateOneStmt.get(...setParams, nextContentJson, row.id)) updatedCount++
         }
       }
     })

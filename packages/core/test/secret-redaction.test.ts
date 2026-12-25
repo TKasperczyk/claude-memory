@@ -3,6 +3,7 @@ import { redactSecrets, redactSecretValues } from '@claude-memory/core'
 
 const REDACTED = '[REDACTED]'
 const OPAQUE = 'fixture-value_63XY'
+const DOTTED = 'abc.def'
 const KEY_SUFFIX = 'AbCdEf0123456789_-AbCdEf'
 const PROXY_KEY = `ap-${'a9'.repeat(24)}`
 
@@ -75,6 +76,28 @@ describe('redactSecrets', () => {
     expect(JSON.parse(redactSecrets(nested))).toEqual({ stdout: `JEV_API_KEY=${REDACTED}\n{"internalSecret":"${REDACTED}"}\nPORT=8080` })
   })
 
+  it.each([
+    ['password=', 'FakeValueForTestOnly123', ''],
+    ['spring.datasource.password=', OPAQUE, ''],
+    ['api_key=', OPAQUE, ''],
+    ['password="', OPAQUE, '"'],
+    ["clientSecret = '", OPAQUE, "' # keep"],
+    ['password=', DOTTED, ''],
+    ['DB_PASSWORD = ', DOTTED, ''],
+    ['password = ', 'FakeValue(', '']
+  ])('scrubs %s%s%s while preserving syntax', (prefix, value, suffix) => {
+    const cleaned = prefix + REDACTED + suffix
+    expect(redactSecrets(prefix + value + suffix)).toBe(cleaned)
+    expect(redactSecrets(cleaned)).toBe(cleaned)
+  })
+
+  it('scrubs query credentials while keeping adjacent parameters and fragments', () => {
+    const url = `https://example.test/?password=${OPAQUE}&page=2&api_key=${OPAQUE}&token=${DOTTED}#section`
+    const cleaned = url.replaceAll(OPAQUE, REDACTED).replace(DOTTED, REDACTED)
+    expect(redactSecrets(url)).toBe(cleaned)
+    expect(redactSecrets(cleaned)).toBe(cleaned)
+  })
+
   it('redacts matches in grep and diff output and includes ampersands in unquoted dotenv values', () => {
     const raw = [`.env:4:CLIENT_SECRET=${OPAQUE}`, `12:AWS_SESSION_TOKEN=${OPAQUE}`, '-DB_PASSWORD=abc&def', `+DB_PASSWORD=${OPAQUE}`, `-${PROXY_KEY}`, `+${PROXY_KEY}`]
     expect(redactSecrets(raw.join('\n'))).toBe([
@@ -136,7 +159,10 @@ describe('redactSecrets', () => {
 
   it.each(['', '<insert token>', '...', 'changeme', 'REDACTED', REDACTED, '$FOO', '${FOO}', 'true', 'false'])
     ('keeps empty values, placeholders, flags, and environment references (%s)', value => {
-      const raw = `API_KEY=${value}\nexport DB_PASSWORD='${value}'\n${JSON.stringify({ secret: value })}`
+      const raw = [
+        `API_KEY=${value}`, `export DB_PASSWORD='${value}'`, `password=${value}`,
+        `?api_key=${value}&page=2`, JSON.stringify({ secret: value })
+      ].join('\n')
       expect(redactSecrets(raw)).toBe(raw)
       expect(redactSecretValues({ secret: value })).toEqual({ secret: value })
     })
@@ -146,6 +172,15 @@ describe('redactSecrets', () => {
       'git show d91d62b6d84db026c83000d490a444e13c6a9c5e',
       '/opt/releases/01234567-89ab-cdef-0123-456789abcdef/src/token.ts',
       'const token = req.headers.get("Authorization")',
+      'password = opts.password',
+      'password = getPassword()',
+      'api_key=config.get("service.api_key")',
+      'password = "{db_password}"',
+      'aws_secret_access_key = xxx',
+      'client(openai_api_key=..., name="test")',
+      'https://example.test?api_key=${encodeURIComponent(API_KEY)}',
+      'password == other',
+      'password === other',
       'const API_KEY = process.env.API_KEY',
       'type Settings = { password: string; apiKey: string }',
       '  password: string\n  apiKey: process.env.API_KEY',

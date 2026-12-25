@@ -1,7 +1,15 @@
 export type RecordType = 'command' | 'error' | 'discovery' | 'procedure' | 'warning'
 export type RecordKind = 'personal' | 'team'
 
-export interface TeamSourceRef {
+export const TEAM_SOURCE_KINDS = ['guide', 'reference', 'design', 'chat', 'notes'] as const
+export const TEAM_SOURCE_STATUSES = ['current', 'historical', 'superseded'] as const
+export interface TeamSourceMetadata {
+  sourceUpdatedAt?: number
+  sourceKind?: typeof TEAM_SOURCE_KINDS[number]
+  sourceStatus?: typeof TEAM_SOURCE_STATUSES[number]
+}
+
+export interface TeamSourceRef extends TeamSourceMetadata {
   id: string
   title: string
   url?: string

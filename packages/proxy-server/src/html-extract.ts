@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { prepareTeamDocumentText, redactSecrets } from '@claude-memory/core'
 
 export type DocumentFormat = 'html' | 'markdown' | 'text'
 export type DocumentFormatInput = DocumentFormat | 'auto'
@@ -260,10 +261,12 @@ export async function normalizeDocument(input: {
   filename?: string
   title?: string
   format?: DocumentFormatInput
+  secrets?: readonly (string | undefined)[]
 }): Promise<NormalizedDocument> {
   const format = !input.format || input.format === 'auto' ? detectFormat(input.content, input.filename) : input.format
   const document = format === 'html' ? await normalizeHtml(input.content) : { text: input.content, title: undefined }
-  const cleanedText = document.text.replace(/\r\n?/g, '\n').trimEnd().replace(/^(?:[ \t]*\n)+/, '')
-  const title = input.title?.trim() || document.title || /^#\s+(.+?)\s*#*\s*$/m.exec(cleanedText)?.[1]
-  return { title, format, cleanedText, contentHash: createHash('sha256').update(cleanedText).digest('hex') }
+  const normalizedText = document.text.replace(/\r\n?/g, '\n').trimEnd().replace(/^(?:[ \t]*\n)+/, '')
+  const title = input.title?.trim() || document.title || /^#\s+(.+?)\s*#*\s*$/m.exec(normalizedText)?.[1]
+  const cleanedText = prepareTeamDocumentText(normalizedText, input.secrets)
+  return { title: title && redactSecrets(title, input.secrets), format, cleanedText, contentHash: createHash('sha256').update(cleanedText).digest('hex') }
 }

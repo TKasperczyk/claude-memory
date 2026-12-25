@@ -1,9 +1,16 @@
 import {
+  TEAM_SOURCE_KINDS,
+  TEAM_SOURCE_STATUSES,
+  analyzeDocumentForExtraction,
   applyMemoryUpdateCore,
   asScope,
   deprecateMemoryCore,
+  hasTeamKnowledgeInjection,
+  isPlainObject,
   isTeamRecordId,
   normalizePortableProject,
+  redactSecrets,
+  redactSecretValues,
   restoreMemoryCore,
   type Clock
 } from '@claude-memory/core'
@@ -13,7 +20,7 @@ import { errorJson, noStoreJson, sanitizeClientErrorMessage } from './http-utils
 import { mapMeMutationFailure, parsePage, parseRecordListOptions, readJsonObjectBody, validatePathIdParam } from './me-handler.js'
 import { formatMeRecordPayload } from './sqlite-analytics.js'
 import { SqliteMemoryStore } from './sqlite-memory-store.js'
-import { TeamKnowledgeError, type TeamKnowledgeStore } from './team-store.js'
+import { canonicalTeamSourceUrl, TeamKnowledgeError, type TeamKnowledgeStore, type TeamPublishAction } from './team-store.js'
 import type { VectorIndexCache } from './vector-index.js'
 
 export const TEAM_ROUTE_PREFIX = '/v1/memory/team/'
@@ -57,7 +64,9 @@ function optionalVersion(body: Record<string, unknown>, key: string, min: number
   return value
 }
 
-async function uploadDocument(ctx: TeamRouteContext, body: Record<string, unknown>, actor: { userId?: string; name?: string }) {
+async function uploadDocument(
+  ctx: TeamRouteContext, body: Record<string, unknown>, actor: { userId?: string; name?: string }, preflightOnly = false
+) {
   if (typeof body.content !== 'string' || !body.content.trim()) return errorJson(400, 'content must be a non-empty string')
   const format = body.format ?? 'auto'
   if (typeof format !== 'string' || !['html', 'markdown', 'text', 'auto'].includes(format)) {
@@ -71,19 +80,45 @@ async function uploadDocument(ctx: TeamRouteContext, body: Record<string, unknow
   }
   const filename = optionalText(body, 'filename')
   const title = optionalText(body, 'title')
-  const sourceUrl = optionalText(body, 'sourceUrl') ?? optionalText(body, 'url')
-  if (sourceUrl && !/^https?:\/\/[^\s]+$/i.test(sourceUrl)) return errorJson(400, 'Invalid source URL')
+  const rawUrl = optionalText(body, 'sourceUrl') ?? optionalText(body, 'url')
+  const secrets = [ctx.openRouterApiKey]
+  const sourceUrl = rawUrl && redactSecrets(rawUrl, secrets)
+  if (sourceUrl) {
+    if (!/^https?:\/\/[^\s]+$/i.test(sourceUrl)) return errorJson(400, 'Invalid source URL')
+    try { canonicalTeamSourceUrl(sourceUrl) } catch { return errorJson(400, 'Invalid source URL') }
+  }
+  const sourceUpdatedAt = optionalVersion(body, 'sourceUpdatedAt', 1)
+  const sourceKind = TEAM_SOURCE_KINDS.find(kind => kind === body.sourceKind)
+  const sourceStatus = TEAM_SOURCE_STATUSES.find(status => status === body.sourceStatus)
+  if (body.sourceKind !== undefined && !sourceKind) return errorJson(400, 'Invalid sourceKind')
+  if (body.sourceStatus !== undefined && !sourceStatus) return errorJson(400, 'Invalid sourceStatus')
   const scopeHint = optionalText(body, 'scope')
   const scope = asScope(scopeHint)
   if (scopeHint && !scope) return errorJson(400, 'Invalid scope hint')
-  const project = optionalText(body, 'project')
+  const projectHint = optionalText(body, 'project')
+  const project = projectHint && redactSecrets(projectHint, secrets)
   if (scope === 'project' && !project) return errorJson(400, 'Project scope requires a project hint')
-  const normalized = await normalizeDocument({ content: body.content, format: format as DocumentFormatInput, filename, title })
+  const normalized = await normalizeDocument({ content: body.content, format: format as DocumentFormatInput, filename, title, secrets })
+  if (hasTeamKnowledgeInjection([normalized.title, filename, sourceUrl, project])) {
+    return errorJson(400, 'Invalid document title, source URL, filename or project hint')
+  }
   if (!normalized.cleanedText.trim()) return errorJson(400, 'Document contains no extractable text')
-  const result = ctx.teamStore.uploadSource({ ...normalized, sourceId, sourceUrl, filename, scope, project, actor, forceReextract })
+  let preflight: ReturnType<typeof analyzeDocumentForExtraction>
+  try { preflight = analyzeDocumentForExtraction(normalized.cleanedText) } catch (error) {
+    return errorJson(400, sanitizeClientErrorMessage(error, [], 'Document exceeds extraction limits'))
+  }
+  if (preflightOnly) {
+    const match = ctx.teamStore.findMatchingSource(normalized.contentHash, sourceUrl, sourceId)
+    return noStoreJson({ ok: true, preflight, match })
+  }
+  const result = ctx.teamStore.uploadSource({
+    ...normalized, ...(sourceId && title === undefined ? { title: undefined } : {}),
+    sourceId, sourceUrl, filename, scope, project, actor, forceReextract,
+    sourceUpdatedAt, sourceKind, sourceStatus, apiKey: ctx.openRouterApiKey
+  })
   return result.unchanged
-    ? noStoreJson({ ok: true, unchanged: true, source: result.source })
-    : noStoreJson({ ok: true, queued: true, source: result.source }, 202)
+    ? noStoreJson({ ok: true, ...result, preflight })
+    : noStoreJson({ ok: true, queued: true, source: result.source, preflight }, 202)
 }
 
 export async function handleTeamRoute(ctx: TeamRouteContext): Promise<Response> {
@@ -138,6 +173,13 @@ export async function handleTeamRoute(ctx: TeamRouteContext): Promise<Response> 
       return noStoreJson({ ok: true, record: formatMeRecordPayload(record) }, 201)
     }
 
+    if (path === 'sources/preflight') {
+      if (method !== 'POST') return invalidMethod('POST')
+      const body = await readBody()
+      if (!body.ok) return body.response
+      return await uploadDocument(ctx, body.value, actor, true)
+    }
+
     if (path === 'sources') {
       if (method === 'GET') {
         const status = url.searchParams.get('status')?.trim() || undefined
@@ -166,17 +208,36 @@ export async function handleTeamRoute(ctx: TeamRouteContext): Promise<Response> 
         if (method === 'DELETE') return noStoreJson({ ok: true, deprecatedCount: teamStore.deleteSource(id) })
         return invalidMethod('GET, DELETE')
       }
-      if (action !== 'publish') return errorJson(404, 'Not found')
+      if (action !== 'publish' && action !== 'discard') return errorJson(404, 'Not found')
       if (method !== 'POST') return invalidMethod('POST')
-      const body = await readBody()
+      const body = await readBody(action === 'discard')
       if (!body.ok) return body.response
-      const { records, replaceExisting } = body.value
-      if (!Array.isArray(records)) return errorJson(400, 'records must be an array of objects')
-      if (replaceExisting !== undefined && typeof replaceExisting !== 'boolean') return errorJson(400, 'replaceExisting must be a boolean')
-      const result = await teamStore.publishSource(id, records, {
-        replaceExisting, actor, apiKey: openRouterApiKey,
+      const version = {
         expectedUpdatedAt: optionalVersion(body.value, 'expectedUpdatedAt', 0),
         expectedRevision: optionalVersion(body.value, 'expectedRevision', 1)
+      }
+      if (action === 'discard') {
+        if (version.expectedUpdatedAt === undefined) return errorJson(400, 'expectedUpdatedAt is required to discard a draft')
+        return noStoreJson({ ok: true, source: teamStore.discardDraft(id, { ...version, expectedUpdatedAt: version.expectedUpdatedAt }) })
+      }
+      if (version.expectedRevision !== undefined && version.expectedUpdatedAt === undefined) {
+        return errorJson(400, 'expectedRevision requires expectedUpdatedAt')
+      }
+
+      const { records = [], actions: rawActions = [], replaceExisting } = body.value
+      if (!Array.isArray(records)) return errorJson(400, 'records must be an array of objects')
+      if (!Array.isArray(rawActions)) return errorJson(400, 'actions must be an array of objects')
+      if (replaceExisting !== undefined && typeof replaceExisting !== 'boolean') return errorJson(400, 'replaceExisting must be a boolean')
+      const actions: TeamPublishAction[] = []
+      for (const raw of rawActions) {
+        if (!isPlainObject(raw) || typeof raw.draftRecordId !== 'string' || !isTeamRecordId(raw.draftRecordId)
+          || (raw.action !== 'update' && raw.action !== 'supersede' && raw.action !== 'link' && raw.action !== 'add')) {
+          return errorJson(400, 'Invalid publish action')
+        }
+        actions.push({ draftRecordId: raw.draftRecordId, action: raw.action })
+      }
+      const result = await teamStore.publishSource(id, records, {
+        ...version, replaceExisting, actions, actor, apiKey: openRouterApiKey, signal: req.signal
       })
       return noStoreJson({ ok: true, ...result })
     }
@@ -193,11 +254,13 @@ export async function handleTeamRoute(ctx: TeamRouteContext): Promise<Response> 
     const body = await readBody(action === 'restore')
     if (!body.ok) return body.response
 
+    if (hasTeamKnowledgeInjection(body.value)) return errorJson(400, 'Invalid or unsafe team record fields')
+    const fields = redactSecretValues(body.value, [openRouterApiKey]) as Record<string, unknown>
     const result = action === 'deprecate'
-      ? await deprecateMemoryCore({ id, reason: optionalText(body.value, 'reason') ?? '' }, { store, clock })
+      ? await deprecateMemoryCore({ id, reason: optionalText(fields, 'reason') ?? '' }, { store, clock })
       : action === 'restore'
         ? await restoreMemoryCore({ id }, { store })
-        : await applyMemoryUpdateCore({ id, fields: body.value }, {
+        : await applyMemoryUpdateCore({ id, fields }, {
             store: {
               getById: store.getById.bind(store),
               update: (id, updates) => store.update(id, updates, openRouterApiKey),
@@ -212,7 +275,9 @@ export async function handleTeamRoute(ctx: TeamRouteContext): Promise<Response> 
       ? noStoreJson({ ok: true, record: formatMeRecordPayload(result.record) })
       : errorJson(404, 'Record not found')
   } catch (error) {
-    if (error instanceof TeamKnowledgeError) return errorJson(error.status, error.message)
+    if (error instanceof TeamKnowledgeError) return error.details
+      ? noStoreJson({ error: { type: 'proxy_error', message: error.message }, ...error.details }, error.status)
+      : errorJson(error.status, error.message)
     return errorJson(502, sanitizeClientErrorMessage(error, [openRouterApiKey], 'Team Knowledge operation failed'))
   }
 }

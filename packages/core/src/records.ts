@@ -291,6 +291,12 @@ export function needsEmbeddingRefresh(existing: MemoryRecord, updated: MemoryRec
   return buildEmbeddingInput(existing) !== buildEmbeddingInput(updated)
 }
 
+/** Requires matching normalized scopes and resolved projects. */
+export function isSameScopeAndProject(a: MemoryRecord, b: MemoryRecord): boolean {
+  return normalizeScope(a.scope) === normalizeScope(b.scope)
+    && (resolveProject(a) ?? '') === (resolveProject(b) ?? '')
+}
+
 export function resolveProject(record: MemoryRecord): string | undefined {
   if (record.project) return record.project
   if ('context' in record && record.context && 'project' in record.context) {

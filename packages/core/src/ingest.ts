@@ -13,6 +13,7 @@ import {
   coerceCompactionEpoch,
   getRecordCreatedTimestamp,
   getRecordEvidenceTimestamp,
+  isSameScopeAndProject,
   mergeRecords,
   resolveProject
 } from './records.js'
@@ -23,6 +24,8 @@ import {
   reconcileIncomingRecordCore,
   type NeighborCandidate
 } from './write-reconciliation.js'
+
+export { isSameScopeAndProject } from './records.js'
 
 export interface PostSessionRecordOutcome {
   id: string
@@ -134,12 +137,6 @@ export function hasIdenticalCoreStatement(existing: MemoryRecord, incoming: Memo
         && (!inc.reason || existing.reason === inc.reason)
     }
   }
-}
-
-/** Requires matching normalized scopes and resolved projects. */
-export function isSameScopeAndProject(a: MemoryRecord, b: MemoryRecord): boolean {
-  return normalizeScope(a.scope) === normalizeScope(b.scope)
-    && (resolveProject(a) ?? '') === (resolveProject(b) ?? '')
 }
 
 /**

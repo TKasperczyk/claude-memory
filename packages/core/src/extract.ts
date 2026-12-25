@@ -206,11 +206,9 @@ Rules:
 - When transcript output includes a "[truncated]" marker, do not include that marker in extracted text.
 ${rememberMarkerSection}
 Admission test (CRITICAL) - drop the candidate if any answer is no:
-1. Would a different session, weeks from now, on a different task, act wrongly or lose real time without this?
-2. Is it absent from the repository, git history, tool documentation and workspace files?
-3. Is it a settled conclusion, not work in progress, current status, or anything tied to today's date?
-4. Does it apply beyond this one task?
-Zero records is the normal result for most windows.
+${EXTRACTION_ADMISSION_TEST}
+Also skip facts already documented in the repository, git history, tool documentation, or workspace files.
+${EXTRACTION_ZERO_RESULT} for most windows.
 Keep: user corrections and standing preferences; cause-and-fix for errors that will recur; where things live (not their contents); constraints that contradict a reasonable assumption; repeatable procedures in final form.
 A standing preference is an ongoing rule the user explicitly intends to govern future tasks ("always X", "never Y") - NOT a one-off task/migration decision, NOT a temporary quota/speed throttle, and NOT an incidental parameter from a single invocation. A successful invocation demonstrates what worked once; never infer an unspecified default, standing exception, or config override (model, speed/service tier, effort) from an assistant's choice, a delegated brief, or compliance with prior memory. Always preserve any explicit condition limiting when a rule applies.
 Externally governed policy vs learned technical knowledge (applies to ALL record types, including procedure steps, warnings, command parameters, and resolutions):
@@ -268,8 +266,8 @@ CRITICAL - No Hallucination:
 - When in doubt, include less detail rather than risk hallucination.
 
 Record consolidation:
-- Prefer fewer, comprehensive records over many granular ones (at most 4 records per call).
-- Do NOT extract both a warning AND a discovery for the same issue/fix.
+${EXTRACTION_CONSOLIDATION_RULES}
+- Emit at most 4 records per call.
 
 Iteration and refinement (CRITICAL):
 - Sessions often involve iteration: initial approach → user feedback → refinements.
@@ -287,6 +285,15 @@ Durability & Volatility:
   - "evolving": active configuration, workflow conventions, service endpoints that may change over months (default).
 `
 }
+
+export const EXTRACTION_ADMISSION_TEST = `- Would a different session, weeks from now, act wrongly or lose real time without this?
+- Does it offer a meaningful advantage over consulting ordinary reference material? Skip textbook basics and standard syntax.
+- Is it settled and reusable beyond the immediate task, rather than work in progress, a dated status report, or a one-off event?`
+
+export const EXTRACTION_ZERO_RESULT = 'Zero records is the normal result'
+
+export const EXTRACTION_CONSOLIDATION_RULES = `- Prefer fewer, comprehensive records over many granular ones. Keep one coherent memory per operational problem, with its fix and relevant constraints.
+- Do NOT extract both a warning AND a discovery for the same issue/fix.`
 
 export type HelpfulSummaryStyle = 'terse' | 'onboarding'
 
