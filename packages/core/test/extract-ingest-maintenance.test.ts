@@ -4,6 +4,7 @@ import {
   MAX_ERROR_TOOL_RESULT_CHARS,
   MAX_TOOL_RESULT_CHARS,
   NEW_EVENTS_BOUNDARY_MARKER,
+  TEAM_RECORD_ID_PREFIX,
   buildCacheControl,
   buildUpdates,
   coerceExtractionResult,
@@ -33,6 +34,7 @@ import {
   type CommandRecord,
   type DiscoveryRecord,
   type EmbeddingClient,
+  type LlmCompletionRequest,
   type LlmTransport,
   type MemoryRecord,
   type MemoryStore,
@@ -561,16 +563,18 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       style: 'terse',
       promptCap: 140,
       sanitizerCap: 160,
-      example: TERSE_HELPFUL_SUMMARY_EXAMPLE
+      example: TERSE_HELPFUL_SUMMARY_EXAMPLE,
+      teamExample: 'Applied shared team knowledge on the staging deploy port, avoiding a bad restart.'
     },
     {
       style: 'onboarding',
       promptCap: 220,
       sanitizerCap: 240,
-      example: 'In the past, I learned the staging deploy port, and the memory system helped me remember it now to avoid a bad restart.'
+      example: 'In the past, I learned the staging deploy port, and the memory system helped me remember it now to avoid a bad restart.',
+      teamExample: 'From shared team knowledge, the memory system recalled the staging deploy port to avoid a bad restart.'
     }
   ] as const)('uses $style guidance and sanitizes helpful summaries in both rating tools', async ({
-    style, promptCap, sanitizerCap, example
+    style, promptCap, sanitizerCap, example, teamExample
   }) => {
     const memoryId = 'mem-1'
     const prompt = 'What is the staging deploy port?'
@@ -581,12 +585,15 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       toolResults: [],
       parseErrors: 0
     }
-    const injectedMemories = [{ id: memoryId, snippet: 'Prior fact', injectedAt: 1000 }]
-    const context = { sessionId: 's-usefulness-summary', cwd: '/repo', injectedMemories }
+    const personalMemory = { id: memoryId, snippet: 'Prior fact', injectedAt: 1000 }
+    const teamMemory = { ...personalMemory, id: `${TEAM_RECORD_ID_PREFIX}deploy-port`, snippet: 'Staging deploy port' }
+    const otherPrefixedMemory = { ...personalMemory, id: 'team_other' }
+    const context = { sessionId: 's-usefulness-summary', cwd: '/repo' }
     const longWord = 'x'.repeat(sanitizerCap - 2)
     const maxLengthSummary = 'x'.repeat(sanitizerCap)
     const polishSummary = 'Przypomniano port wdrożeniowy, unikając błędnego restartu.'
-    const cases = [
+    const mixedSummary = 'The memory system recalled my rollout notes and the deploy port from shared team documentation.'
+    const cases: { ids: string[]; raw: unknown; expected?: string; batch?: typeof personalMemory[] }[] = [
       { ids: [memoryId], raw: '  \x1b[32mRecalled\x1b[0m\r\n the\tstaging de\x00ploy \x1b]8;;https://example.test\x07port\x1b]8;;\x07, avoiding a bad restart.\x7f ', expected: TERSE_HELPFUL_SUMMARY_EXAMPLE },
       { ids: [memoryId], raw: polishSummary, expected: polishSummary },
       { ids: [memoryId], raw: maxLengthSummary, expected: maxLengthSummary },
@@ -595,41 +602,79 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
       { ids: [memoryId], raw: ' \x1b[32m\r\n\x7f ', expected: undefined },
       { ids: [memoryId], raw: 42, expected: undefined },
       { ids: [], raw: TERSE_HELPFUL_SUMMARY_EXAMPLE, expected: undefined },
-      { ids: ['unknown'], raw: TERSE_HELPFUL_SUMMARY_EXAMPLE, expected: undefined }
+      { ids: ['unknown'], raw: TERSE_HELPFUL_SUMMARY_EXAMPLE, expected: undefined },
+      { ids: [teamMemory.id], raw: teamExample, expected: teamExample, batch: [teamMemory] },
+      { ids: [memoryId, teamMemory.id], raw: mixedSummary, expected: mixedSummary, batch: [personalMemory, teamMemory] },
+      { ids: [otherPrefixedMemory.id], raw: example, expected: example, batch: [otherPrefixedMemory] }
     ]
     if (style === 'onboarding') {
       const summary = 'In an earlier session, I learned which staging port the deployment uses, and the memory system helped me recall that setting during the restart so I could verify the target and keep the service available.'
       cases.push({ ids: [memoryId], raw: summary, expected: summary })
     }
-    for (const { ids, raw, expected } of cases) {
+    const cachedByTool = new Map<string, Pick<LlmCompletionRequest, 'system' | 'tools'>>()
+    for (const { ids, raw, expected, batch = [personalMemory] } of cases) {
       const llm: LlmTransport = {
         async complete(req) {
           const tool = req.tools![0]
+          const cached = { system: req.system, tools: req.tools }
+          const first = cachedByTool.get(tool.name)
+          if (first) expect(cached).toEqual(first)
+          else cachedByTool.set(tool.name, cached)
+          expect(req.system).toMatchObject([{ cacheControl: { type: 'ephemeral', ttl: '1h' } }])
           expect(tool.input_schema).toMatchObject({
-            properties: { helpfulSummary: { type: 'string', maxLength: promptCap } }
+            properties: {
+              helpfulSummary: {
+                type: 'string', maxLength: promptCap,
+                description: expect.stringContaining('shared team knowledge or team documentation')
+              }
+            }
           })
+          const userPrompt = req.messages[0].content
+          const merged = tool.name === 'emit_records'
+          if (merged) {
+            expect(tool.input_schema).toMatchObject({
+              properties: { helpfulMemoryIds: { description: expect.stringContaining('Exact full IDs') } }
+            })
+            expect(userPrompt).toContain('exact full ID(s)')
+            if (batch.includes(teamMemory)) expect(userPrompt).toContain(`[${teamMemory.id}] [team knowledge]`)
+          } else {
+            if (batch.includes(teamMemory)) expect(userPrompt).toContain(`- id: ${teamMemory.id}\n  source: team_knowledge`)
+          }
+          for (const entry of [personalMemory, otherPrefixedMemory]) {
+            if (!batch.includes(entry)) continue
+            expect(userPrompt).toContain(merged
+              ? `[${entry.id}] ${entry.snippet}`
+              : `- id: ${entry.id}\n  injected_at:`)
+          }
           const systemText = typeof req.system === 'string'
             ? req.system
             : (Array.isArray(req.system) ? req.system.map(b => b.text).join('\n') : '')
-          const promptText = `${systemText}\n${req.messages.map(m => m.content).join('\n')}`
+          const promptText = `${systemText}\n${userPrompt}`
           expect(promptText).toContain('in the language the user uses in this session')
           expect(promptText).toContain("fall back to English only if the user's messages are purely code/commands or ambiguous")
           expect(promptText).toContain(`at most ${promptCap} characters, no Markdown or newlines`)
           expect(promptText).toContain(example)
+          expect(promptText).toContain(teamExample)
           if (style === 'onboarding') {
-            expect(promptText).toContain('self-explanatory first-person')
-            expect(promptText).toContain('learned previously')
+            expect(promptText).toContain('first-person past learning only for untagged personal entries')
+            expect(promptText).toContain('When helpful entries come from both sources, describe both accurately in one concise sentence.')
+          } else {
+            expect(promptText).toContain('Never credit them to personal learning or past sessions.')
           }
-          const input = tool.name === 'emit_records' ? { records: [], helpfulMemoryIds: ids } : { helpfulIds: ids }
+          const input = merged ? { records: [], helpfulMemoryIds: ids } : { helpfulIds: ids }
           return { toolUse: { name: tool.name, input: { ...input, helpfulSummary: raw } }, usage: emptyTokenUsage() }
         }
       }
       const deps = { llm, model: 'claude-sonnet-5-6', maxTokens: 4000, helpfulSummaryStyle: style }
-      const extracted = await extractRecordsCore(transcript, context, deps)
-      const rated = await rateInjectedMemoriesCore(transcript, injectedMemories, deps)
+      const extracted = await extractRecordsCore(transcript, { ...context, injectedMemories: batch }, deps)
+      const rated = await rateInjectedMemoriesCore(transcript, batch, deps)
       expect(extracted.error).toBeUndefined()
       expect(extracted.helpfulSummary).toBe(expected)
       expect(rated.helpfulSummary).toBe(expected)
+      if (batch.includes(teamMemory) || batch.includes(otherPrefixedMemory)) {
+        expect(extracted.helpfulMemoryIds).toEqual(ids)
+        expect(rated.helpfulIds).toEqual(ids)
+      }
     }
   })
 

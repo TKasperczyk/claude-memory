@@ -111,6 +111,17 @@ export function retireSessionHelpfulNotices(db: Database, sessionId: string, pro
   )
 }
 
+export function retireHelpfulNoticesForMemory(
+  db: Database, sessionId: string, provider: WireProvider, memoryId: string
+): void {
+  db.run(
+    `UPDATE pending_helpful_notices SET delivered_at = -1
+     WHERE session_id = ? AND provider = ? AND delivered_at IS NULL
+       AND EXISTS (SELECT 1 FROM json_each(helpful_memory_ids_json) WHERE value = ?)`,
+    sessionId, provider, memoryId
+  )
+}
+
 export function ackHelpfulNotice(db: Database, userId: string, noticeId: number, nowMs: number): void {
   db.transaction(() => {
     const { changes } = db.run(

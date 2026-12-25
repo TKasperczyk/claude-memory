@@ -22,6 +22,7 @@ import { MaintenanceScheduler } from '../src/maintenance-scheduler.js'
 import { runPromptRetrieval } from '../src/retrieval-service.js'
 import { extractSessionDelta, writeSessionUsefulness } from '../src/session-extractor.js'
 import { createSidecarServer, type MemorySidecarServer } from '../src/server.js'
+import { recordSessionInjectionEvent, setManualSessionVerdict } from '../src/sqlite-analytics.js'
 import { TEAM_MAX_BODY_BYTES } from '../src/team-handler.js'
 import { TeamKnowledgeStore } from '../src/team-store.js'
 import { createNamespaceAdapters, createSqliteSessionInjectionRepo, SqliteSessionObserverStore } from '../src/store-adapter.js'
@@ -41,6 +42,7 @@ const UPDATED_EXCERPT = 'Use the readiness probe in staging before rotating a pa
 const SOURCE_TEXT = `# ${SOURCE_TITLE}\n## Certificate rollout\n${EXCERPT}`
 const HISTORY_PREVIEW = { topic: 'Certificate check', detail: 'Check the certificate before rolling out.' }
 const PROMPT = 'How do I validate the payments vault certificate before rolling out?'
+const TEAM_HELPFUL_SUMMARY = 'Shared team knowledge supplied the readiness check that validated the rollout.'
 const NOW = 1_800_000_000_000
 const clock = { now: () => NOW }
 const tempDirs: string[] = []
@@ -1519,7 +1521,7 @@ describe('Team Knowledge sidecar routes', () => {
     expect(calls).toBe(0)
   })
 
-  it('suppresses mixed Casper summaries and retries team retrieval counts before advancing the cursor', async () => {
+  it('retires a mixed Casper notice on a team override and retries team retrieval counts before advancing the cursor', async () => {
     const { teamStore, personal, dbPool, vectorCache, baseEmbedder, llm } = makeStores()
     const db = dbPool.getDb(NAMESPACE)
     await personal.store.insert(discovery())
@@ -1529,23 +1531,31 @@ describe('Team Knowledge sidecar routes', () => {
     const provider = 'anthropic'
     const userId = 'notices-user'
     const session = observerStore.appendEvents({ sessionId, provider, userId, project: PROJECT, events: [] })
-    const candidates = [PERSONAL_ID, team.id].map(id => ({
+    const memoryIds = [PERSONAL_ID, team.id]
+    const candidates = memoryIds.map(id => ({
       id, type: 'discovery' as const, snippet: EXCERPT, injectedAt: NOW
     }))
     createSqliteSessionInjectionRepo().commitInjectionTx(db, {
       sessionId, provider, userId, epoch: 0, anchorKey: 'prompt', anchorKind: 'prompt', occurrenceIdx: 0,
-      injectedText: EXCERPT, memoryIds: candidates.map(candidate => candidate.id), nowMs: NOW, injectedMemories: candidates
+      injectedText: EXCERPT, memoryIds, nowMs: NOW, injectedMemories: candidates
     })
     const warnings: string[] = []
     const logger = { info() {}, warn(message: string) { warnings.push(message) }, error() {} }
+    const summary = 'Personal notes and the team runbook both helped.'
     await writeSessionUsefulness({
       db, store: personal.store, observerStore, teamStore, session, candidates,
-      helpfulIds: new Set(candidates.map(candidate => candidate.id)),
-      helpfulSummary: 'Personal notes and the team runbook both helped.', ratedAt: NOW, logger
+      helpfulIds: new Set(memoryIds), helpfulSummary: summary, ratedAt: NOW, logger
     })
-    expect(db.query('SELECT id FROM pending_helpful_notices').all()).toEqual([])
+    expect(db.query('SELECT user_id, summary, helpful_memory_ids_json FROM pending_helpful_notices').get()).toEqual({
+      user_id: userId, summary, helpful_memory_ids_json: JSON.stringify(memoryIds)
+    })
     expect(await personal.store.getById(PERSONAL_ID)).toMatchObject({ usageCount: 1 })
     expect(await teamStore.store.getById(team.id)).toMatchObject({ usageCount: 1 })
+    const override = setManualSessionVerdict({
+      db, store: personal.store, sessionId, provider, memoryId: team.id, verdict: 'unhelpful', nowMs: NOW
+    })
+    expect(override).toMatchObject({ ok: true, effectiveVerdict: 'unhelpful' })
+    expect(db.query('SELECT delivered_at FROM pending_helpful_notices').all()).toEqual([{ delivered_at: -1 }])
 
     const incrementCounters = teamStore.incrementCounters.bind(teamStore)
     teamStore.incrementCounters = async () => { throw new Error('test counter failure') }
@@ -1564,7 +1574,7 @@ describe('Team Knowledge sidecar routes', () => {
     expect(await teamStore.store.getById(team.id)).toMatchObject({ retrievalCount: 1 })
   })
 
-  it('includes team provenance in simulator and session detail and routes retrieval and verdict counters safely', async () => {
+  it('delivers an extraction notice for team-only memories and reports team provenance and counters', async () => {
     let helpfulId: string | undefined
     let visibleToExtractor = false
     const { server } = makeServer(true, {
@@ -1573,10 +1583,9 @@ describe('Team Knowledge sidecar routes', () => {
         if (tool === 'emit_document_records') return documentReply(req)
         if (tool === 'emit_reranked_memories') return makeLlm().complete(req)
         visibleToExtractor ||= !!helpfulId && req.messages[0]!.content.includes(helpfulId)
-        const helpfulSummary = 'The certificate readiness check helped with rollout validation.'
         return {
           toolUse: { name: tool ?? '', input: {
-            records: [], helpfulMemoryIds: [helpfulId], helpfulIds: [helpfulId], helpfulSummary
+            records: [], helpfulMemoryIds: [helpfulId], helpfulSummary: TEAM_HELPFUL_SUMMARY
           } }, usage: emptyTokenUsage()
         }
       }
@@ -1612,8 +1621,27 @@ describe('Team Knowledge sidecar routes', () => {
     })
     await server.observer.flushSession(namespace, sessionId, 'idle', { provider })
     expect(visibleToExtractor).toBe(true)
-    expect(db.query('SELECT id FROM pending_helpful_notices').all()).toEqual([])
+    const notice = db.query<{ id: number; helpful_memory_ids_json: string }, []>(
+      'SELECT id, helpful_memory_ids_json FROM pending_helpful_notices'
+    ).get()
+    expect(notice).toMatchObject({ helpful_memory_ids_json: JSON.stringify([record.id]) })
     expect(db.query('SELECT id FROM memories').all()).toEqual([])
+    const prepare = await request(server, 'prepare', 'POST', {
+      model: 'claude-sonnet-5-6', stream: true,
+      tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+      messages: [
+        { role: 'user', content: PROMPT },
+        { role: 'assistant', content: EXCERPT },
+        { role: 'user', content: 'ok' }
+      ]
+    }, {
+      ...nsHeader,
+      'X-Memory-Wire-Format': 'raw', 'X-Memory-Provider': provider,
+      'X-Memory-Session-Id': sessionId, 'X-Memory-User-Id': userId,
+      'X-Memory-Headers': JSON.stringify({ 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' })
+    })
+    expect(prepare.headers.get('x-memory-helpful-notice-id')).toBe(String(notice!.id))
+    expect(prepare.headers.get('x-memory-helpful-notice-text')).toBe(Buffer.from(TEAM_HELPFUL_SUMMARY).toString('base64url'))
     const detailRoute = `me/sessions/${sessionId}`
     const detail = await request(server, detailRoute, 'GET', undefined, nsHeader)
     expect(await detail.json()).toMatchObject({ injectedMemories: [{
@@ -1621,5 +1649,67 @@ describe('Team Knowledge sidecar routes', () => {
     }] })
     const verdict = await request(server, `${detailRoute}/verdicts`, 'POST', { memoryId: record.id, verdict: 'unhelpful', provider }, nsHeader)
     expect(await verdict.json()).toMatchObject({ usageDelta: -1, recordStats: { retrievalCount: 1, usageCount: 0 } })
+    expect(db.query('SELECT delivered_at FROM pending_helpful_notices WHERE id = ?').get(notice!.id))
+      .toEqual({ delivered_at: -1 })
   })
+
+  for (const manualVerdict of [null, 'unhelpful'] as const) {
+    it(manualVerdict ? 'blocks a mid-session team notice after a manual unhelpful verdict' : 'enqueues a mid-session team notice', async () => {
+      let memoryId: string
+      let ratingCalls = 0
+      const { server } = makeServer(true, {
+        async complete(req) {
+          const name = req.tools![0]!.name
+          expect(name).toBe('emit_usefulness')
+          expect(req.messages[0]!.content).toContain(`- id: ${memoryId}\n  source: team_knowledge`)
+          ratingCalls++
+          return { toolUse: { name, input: { helpfulIds: [memoryId], helpfulSummary: TEAM_HELPFUL_SUMMARY } }, usage: emptyTokenUsage() }
+        }
+      })
+      const created = await request(server, 'team/records', 'POST', discovery())
+      expect(created.status).toBe(201)
+      memoryId = (await created.json()).record.id
+      const sessionId = 'team-mid-session'
+      const provider = 'anthropic'
+      const userId = 'team-mid-user'
+      const db = server.dbPool.getDb(NAMESPACE)
+      const injectedAt = NOW - 10
+      const entry = { id: memoryId, type: 'discovery' as const, snippet: EXCERPT, injectedAt }
+      createSqliteSessionInjectionRepo().commitInjectionTx(db, {
+        sessionId, provider, userId, epoch: 0, anchorKey: 'prompt', anchorKind: 'prompt', occurrenceIdx: 0,
+        injectedText: EXCERPT, memoryIds: [memoryId], nowMs: injectedAt, project: PROJECT,
+        injectedMemories: [entry]
+      })
+      recordSessionInjectionEvent(db, {
+        sessionId, provider, project: PROJECT, compactionEpoch: 0, kind: 'prompt', status: 'injected',
+        pipeline: 'test', injectedCount: 1, contextChars: EXCERPT.length, totalMs: 0, matches: [entry], nowMs: injectedAt
+      })
+      const observerStore = new SqliteSessionObserverStore({ namespace: NAMESPACE, dbPool: server.dbPool, clock })
+      observerStore.appendEvents({
+        sessionId, provider, userId, project: PROJECT,
+        events: [
+          { type: 'user', text: PROMPT, timestampMs: injectedAt },
+          { type: 'assistant', text: EXCERPT, timestampMs: injectedAt + 1 }
+        ]
+      })
+      if (manualVerdict) {
+        const manual = await request(server, `me/sessions/${sessionId}/verdicts`, 'POST', {
+          memoryId, verdict: manualVerdict, provider
+        }, { 'X-Memory-Namespace': NAMESPACE })
+        expect(manual.status).toBe(200)
+      }
+
+      await server.observer.scheduleHelpfulRating({
+        namespace: NAMESPACE, sessionId, provider, userId, promptArrivalMs: NOW,
+        incomingPromptText: 'The readiness check worked. How do I confirm the rollout?'
+      })
+      expect(ratingCalls).toBe(1)
+      expect(observerStore.loadSession(sessionId, provider)?.ratedMemoryIds).toEqual([memoryId])
+      expect(db.query('SELECT auto_verdict, user_verdict FROM session_memory_verdicts WHERE memory_id = ?').get(memoryId))
+        .toEqual({ auto_verdict: 'helpful', user_verdict: manualVerdict })
+      expect(db.query('SELECT summary, helpful_memory_ids_json FROM pending_helpful_notices').all()).toEqual(
+        manualVerdict ? [] : [{ summary: TEAM_HELPFUL_SUMMARY, helpful_memory_ids_json: JSON.stringify([memoryId]) }]
+      )
+    })
+  }
 })

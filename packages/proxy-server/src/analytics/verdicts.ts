@@ -5,6 +5,7 @@ import {
   type MemoryCounterDelta
 } from '@claude-memory/core'
 import { clampSafeInt } from '../sqlite-bm25.js'
+import { retireHelpfulNoticesForMemory } from '../sqlite-helpful-notices.js'
 import type { WireProvider } from '../wire-types.js'
 import {
   computeEffectiveVerdict,
@@ -310,6 +311,10 @@ export function setManualSessionVerdict(
       resolvedProvider,
       memoryId
     )
+
+    if (effectiveVerdict !== 'helpful') {
+      retireHelpfulNoticesForMemory(db, sessionId, resolvedProvider, memoryId)
+    }
 
     const synced = syncSessionHistoryVerdictCounts(db, sessionId, resolvedProvider)
     sessionCounts = {

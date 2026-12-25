@@ -28,6 +28,7 @@ import {
 import { asHistoryPreview, getRecordSchemaOneOf } from './record-schema.js'
 import { redactSecrets, redactSecretValues } from './secret-redaction.js'
 import { buildRecordSnippet, truncateSnippet } from './shared.js'
+import { isTeamRecordId } from './team-record.js'
 import { emptyTokenUsage } from './token-usage.js'
 import type { CoreTranscript, CoreTranscriptEvent } from './transcript-types.js'
 import type {
@@ -304,38 +305,42 @@ const HELPFUL_SUMMARY_STYLES = {
     sanitizerCap: 160,
     sentence: 'concise, specific',
     purpose: 'describing how the memories helped in this session',
-    example: 'Recalled the staging deploy port, avoiding a bad restart.'
+    attribution: 'Attribute helpful team entries to shared team knowledge or team documentation. Never credit them to personal learning or past sessions.',
+    example: 'Recalled the staging deploy port, avoiding a bad restart.',
+    teamExample: 'Applied shared team knowledge on the staging deploy port, avoiding a bad restart.'
   },
   onboarding: {
     promptCap: 220,
     sanitizerCap: 240,
-    sentence: 'clear, self-explanatory first-person',
-    purpose: 'explaining what you learned previously and how the memory system helped you recall it for the current task',
-    example: 'In the past, I learned the staging deploy port, and the memory system helped me remember it now to avoid a bad restart.'
+    sentence: 'clear, self-explanatory',
+    purpose: 'explaining what the memory system recalled and how it helped with the current task',
+    attribution: 'Use first-person past learning only for untagged personal entries. Attribute tagged team entries to shared team knowledge or team documentation. When helpful entries come from both sources, describe both accurately in one concise sentence.',
+    example: 'In the past, I learned the staging deploy port, and the memory system helped me remember it now to avoid a bad restart.',
+    teamExample: 'From shared team knowledge, the memory system recalled the staging deploy port to avoid a bad restart.'
   }
 }
 const HELPFUL_SUMMARY_LANGUAGE = 'in the language the user uses in this session'
+const TEAM_SOURCE_FIELD = 'source: team_knowledge'
+const TEAM_PRIOR_KNOWLEDGE_TAG = '[team knowledge]'
 
 function helpfulSummaryInstruction(style: HelpfulSummaryStyle): string {
-  const { promptCap, sentence, purpose, example } = HELPFUL_SUMMARY_STYLES[style]
-  return `When helpful IDs are present, set "helpfulSummary" to one ${sentence} plain-text sentence (at most ${promptCap} characters, no Markdown or newlines) ${purpose}. Write it ${HELPFUL_SUMMARY_LANGUAGE} (even if the injected memories or extracted records are in English; fall back to English only if the user's messages are purely code/commands or ambiguous). Example (in English): "${example}" Omit it or use an empty string when none helped.`
+  const { promptCap, sentence, purpose, attribution, example, teamExample } = HELPFUL_SUMMARY_STYLES[style]
+  return `When helpful IDs are present, set "helpfulSummary" to one ${sentence} plain-text sentence (at most ${promptCap} characters, no Markdown or newlines) ${purpose}. Write it ${HELPFUL_SUMMARY_LANGUAGE} (even if the injected memories or extracted records are in English; fall back to English only if the user's messages are purely code/commands or ambiguous). Team entries are marked "${TEAM_SOURCE_FIELD}" or "${TEAM_PRIOR_KNOWLEDGE_TAG}". ${attribution} Personal example (in English): "${example}" Team example (in English): "${teamExample}" Omit it or use an empty string when none helped.`
 }
 
 function helpfulSummarySchema(style: HelpfulSummaryStyle) {
-  const { promptCap, sentence, purpose } = HELPFUL_SUMMARY_STYLES[style]
+  const { promptCap, sentence, purpose, attribution } = HELPFUL_SUMMARY_STYLES[style]
   return {
     type: 'string',
     maxLength: promptCap,
-    description: style === 'onboarding'
-      ? `One ${sentence} plain-text sentence ${HELPFUL_SUMMARY_LANGUAGE} ${purpose}.`
-      : `One plain-text sentence ${HELPFUL_SUMMARY_LANGUAGE} describing how the helpful memories contributed.`
+    description: `One ${sentence} plain-text sentence ${HELPFUL_SUMMARY_LANGUAGE} ${purpose}. ${attribution}`
   }
 }
 
 const usefulnessSystemPrompt = (style: HelpfulSummaryStyle): string => `You evaluate which injected memories genuinely helped achieve a correct outcome in this session.
 
 Rules:
-- Only return IDs from the provided list.
+- Only return exact full IDs from the provided list.
 - Include a memory ONLY when it materially helped achieve a beneficial result (saved debugging time, prevented a real mistake, or supplied a needed fact/command).
 - Do NOT credit a memory merely because the assistant followed or mentioned it, because it caused an unnecessary override, or when the user corrected or rejected its advice.
 - If unsure, omit it.
@@ -364,7 +369,7 @@ const recordsTool = (includeHistoryPreview: boolean, style: HelpfulSummaryStyle)
       helpfulMemoryIds: {
         type: 'array',
         items: { type: 'string' },
-        description: 'UUIDs from the Prior knowledge section (excluding entries marked already rated) that materially helped achieve a correct outcome in this session. Do NOT credit mere compliance, unnecessary overrides, or user-corrected obedience. Pass [] explicitly when evaluated and none genuinely helped.'
+        description: 'Exact full IDs from the Prior knowledge section (excluding entries marked already rated) that materially helped achieve a correct outcome in this session. Do NOT credit mere compliance, unnecessary overrides, or user-corrected obedience. Pass [] explicitly when evaluated and none genuinely helped.'
       },
       helpfulSummary: helpfulSummarySchema(style)
     }
@@ -872,7 +877,8 @@ ${transcriptText}
 function formatInjectedMemory(entry: InjectedMemoryEntry): string {
   const injectedAt = new Date(entry.injectedAt).toISOString()
   const snippet = cleanInline(entry.snippet)
-  return `- id: ${entry.id}\n  injected_at: ${injectedAt}\n  snippet: ${snippet}`
+  const source = isTeamRecordId(entry.id) ? `\n  ${TEAM_SOURCE_FIELD}` : ''
+  return `- id: ${entry.id}${source}\n  injected_at: ${injectedAt}\n  snippet: ${snippet}`
 }
 
 export function buildPriorKnowledgeSection(
@@ -898,16 +904,17 @@ export function buildPriorKnowledgeSection(
 
   const memoriesText = injectedMemories
     .map(entry => {
-      const tag = rateableIdSet !== null && !rateableIdSet.has(entry.id)
+      const source = isTeamRecordId(entry.id) ? ` ${TEAM_PRIOR_KNOWLEDGE_TAG}` : ''
+      const ratedTag = rateableIdSet !== null && !rateableIdSet.has(entry.id)
         ? ' (already rated - dedup/change-detection only)'
         : ''
-      return `- [${entry.id}]${tag} ${cleanInline(entry.snippet)}`
+      return `- [${entry.id}]${source}${ratedTag} ${cleanInline(entry.snippet)}`
     })
     .join('\n')
 
   const usefulnessSection = hasAnyRateable
     ? `\nIMPORTANT - Usefulness rating:
-In the same "${EMIT_RECORDS_TOOL_NAME}" tool call, also populate "helpfulMemoryIds" with the exact full UUID(s) from the Prior knowledge list above${rateableIdSet !== null ? ' (excluding entries marked already rated)' : ''} that materially helped achieve a correct outcome in this session (saved debugging time, prevented a mistake, or supplied a needed fact/command). Do NOT credit a memory merely because the assistant followed or mentioned it, made an unnecessary override, or was corrected/rejected by the user. Explicitly pass "helpfulMemoryIds": [] if you evaluated them and none genuinely helped (do not omit the field).
+In the same "${EMIT_RECORDS_TOOL_NAME}" tool call, also populate "helpfulMemoryIds" with the exact full ID(s) from the Prior knowledge list above${rateableIdSet !== null ? ' (excluding entries marked already rated)' : ''} that materially helped achieve a correct outcome in this session (saved debugging time, prevented a mistake, or supplied a needed fact/command). Do NOT credit a memory merely because the assistant followed or mentioned it, made an unnecessary override, or was corrected/rejected by the user. Explicitly pass "helpfulMemoryIds": [] if you evaluated them and none genuinely helped (do not omit the field).
 ${helpfulSummaryInstruction(helpfulSummaryStyle)}`
     : ''
 

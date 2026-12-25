@@ -141,11 +141,10 @@ export async function writeSessionUsefulness(params: Pick<
       params.logger.warn(`Failed to update team usefulness counters: ${error instanceof Error ? error.message : String(error)}`)
     })
   }
-  const personalHelpfulIds = new Set([...helpfulIds].filter(id => !isTeamRecordId(id)))
   const userId = normalizeNoticeUserId(session.userId)
-  if (personalHelpfulIds.size > 0 && personalHelpfulIds.size === helpfulIds.size && helpfulSummary && userId) {
+  if (helpfulIds.size > 0 && helpfulSummary && userId) {
     try {
-      const idList = [...personalHelpfulIds]
+      const idList = [...helpfulIds]
       const placeholders = idList.map(() => '?').join(', ')
       const effectiveRows = db.query<{ memory_id: string }, (string | number)[]>(
         `SELECT memory_id FROM session_memory_verdicts
@@ -154,7 +153,7 @@ export async function writeSessionUsefulness(params: Pick<
       ).all(sessionId, provider, ...idList)
       if (effectiveRows.length === idList.length
         && normalizeNoticeUserId(readSessionNoticeUserId(db, sessionId, provider)) === userId) {
-        enqueueHelpfulNotice(db, { userId, sessionId, provider, summary: helpfulSummary, helpfulIds: personalHelpfulIds, nowMs: ratedAt })
+        enqueueHelpfulNotice(db, { userId, sessionId, provider, summary: helpfulSummary, helpfulIds, nowMs: ratedAt })
       }
     } catch (error) {
       params.logger.warn(`Failed to enqueue helpful memory notice: ${error instanceof Error ? error.message : String(error)}`)
@@ -717,6 +716,7 @@ export async function extractSessionDelta(
         const helpfulIds = new Set(
           rawHelpfulIds.filter(id => typeof id === 'string' && allowedIds.has(id))
         )
+        const allIdsAccepted = !hadUnknownIds && helpfulIds.size === rawHelpfulIds.length
         await writeSessionUsefulness({
           teamStore,
           db: dbPool.getDb(namespace),
@@ -725,7 +725,7 @@ export async function extractSessionDelta(
           session,
           candidates: unratedMemories,
           helpfulIds,
-          ...(helpfulSummary ? { helpfulSummary } : {}),
+          ...(allIdsAccepted && helpfulSummary ? { helpfulSummary } : {}),
           ratedAt: clock.now(),
           allowNegatives: canRecordNegatives && !hadUnknownIds,
           snapshotMemoryCount,

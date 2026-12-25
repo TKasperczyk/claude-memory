@@ -331,6 +331,27 @@ describe('session-observer.ts — async observer, triggers, reconciliation & rat
     }
   })
 
+  it('keeps valid positive verdicts but drops extraction summaries that also cite an unknown ID', async () => {
+    const fixture = setupHelpfulRating({
+      async complete(req) {
+        const name = req.tools![0]!.name
+        const input = {
+          records: [], helpfulMemoryIds: [fixture.memoryId, 'unknown'], helpfulSummary: HELPFUL_RATING_SUMMARY
+        }
+        return { toolUse: { name, input }, usage: emptyTokenUsage() }
+      }
+    })
+    try {
+      const { namespace, sessionId, provider } = fixture.seed('mixed-unknown-rating')
+      await fixture.observer.flushSession(namespace, sessionId, 'idle', { provider })
+      expect(fixture.db.query('SELECT memory_id, auto_verdict FROM session_memory_verdicts').all())
+        .toEqual([{ memory_id: fixture.memoryId, auto_verdict: 'helpful' }])
+      expect(fixture.db.query('SELECT id FROM pending_helpful_notices').all()).toEqual([])
+    } finally {
+      await fixture.close()
+    }
+  })
+
   it('advances the helpfulness cursor for empty, unknown-ID and truncated ratings without writing verdicts', async () => {
     const calls: LlmCompletionRequest[] = []
     let response: LlmCompletionResponse
