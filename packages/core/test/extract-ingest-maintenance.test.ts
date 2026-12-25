@@ -605,6 +605,33 @@ describe('updates, prompt cache, sha256, extraction, reconciliation, and ingest'
     }
   })
 
+  it('scrubs incoming and neighbor record text before the reconciliation LLM sees it', async () => {
+    const incomingSecret = 'incoming-fixture-128'
+    const neighborSecret = 'neighbor-fixture-67'
+    const incoming: DiscoveryRecord = {
+      id: 'incoming-scrub', type: 'discovery', scope: 'global', project: '', confidence: 'verified',
+      what: 'Postgres connects over a Unix socket',
+      evidence: `Opened local socket.\nPGPASSWORD=${incomingSecret}`
+    }
+    const neighbor: DiscoveryRecord = {
+      ...incoming, id: 'neighbor-scrub', evidence: 'The database listens on a local socket.',
+      sourceExcerpt: `Checked the connection with redis://:${neighborSecret}@localhost:6379`
+    }
+    const complete: LlmTransport['complete'] = async req => {
+      expect(req.messages[0]?.content).toContain('PGPASSWORD=[REDACTED]')
+      expect(req.messages[0]?.content).toContain('redis://:[REDACTED]@localhost:6379')
+      expect(req.messages[0]?.content).not.toContain(incomingSecret)
+      expect(req.messages[0]?.content).not.toContain(neighborSecret)
+      return { toolUse: { name: 'emit_reconciliation_decision', input: { action: 'ADD' } }, usage: emptyTokenUsage() }
+    }
+    const decision = await reconcileIncomingRecordCore(incoming, [{ record: neighbor, similarity: 0.8 }], {
+      llm: { complete }, model: 'claude-sonnet-5-6'
+    })
+    expect(decision?.action).toBe('ADD')
+    expect(incoming.evidence).toContain(incomingSecret)
+    expect(neighbor.sourceExcerpt).toContain(neighborSecret)
+  })
+
   it('reconciles and ingests records through MemoryStore and EmbeddingClient', async () => {
     const existing: DiscoveryRecord = {
       id: 'existing-1',

@@ -158,6 +158,114 @@ afterEach(async () => {
 })
 
 describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /mcp, /me/*', () => {
+  it('keeps secrets in all three prepared provider bodies while scrubbing observed copies and SQLite previews', async () => {
+    const namespace = 'prepare_secret_redaction'
+    const secret = 'fixture-nonstandard-secret-47'
+    const replaySecret = 'fixture-replay-only-secret'
+    const redactedReplayLine = 'PGPASSWORD=[REDACTED]'
+    const bodyField = `MEMORY_INTERNAL_SECRET=${secret}`
+    const prompt = `How do I enable WAL for concurrent SQLite writes?\n${bodyField}`
+    const assignmentRedacted = 'MEMORY_INTERNAL_SECRET=[REDACTED]'
+    const embedder = {
+      dimensions: DEFAULT_SERVER_EMBEDDING_DIM,
+      async embed(texts: string[]) { return texts.map(() => new Float32Array(unitBasis(5))) }
+    }
+    const server = createSidecarServer(loadProxyServerConfig({
+      MEMORY_DATA_DIR: makeTempDir(),
+      MEMORY_INTERNAL_SECRET: TEST_INTERNAL_SECRET,
+      OPENROUTER_API_KEY: 'test-embedding-key'
+    }), {
+      baseEmbedder: embedder,
+      llm: {
+        async complete(req) {
+          const name = req.tools![0]!.name
+          return {
+            toolUse: { name, input: name === 'emit_reranked_memories' ? { selectedIndices: [0] } : { records: [] } },
+            usage: emptyTokenUsage()
+          }
+        }
+      }
+    })
+    runningServers.push(server)
+    const { store, settingsStore } = createNamespaceAdapters({
+      namespace, dbPool: server.dbPool, vectorCache: server.vectorCache, embedder
+    })
+    settingsStore.saveSettings({ extractionMinTokens: 0 })
+    await store.insert({
+      id: 'memory-for-redaction-test', type: 'discovery', scope: 'global', project: '',
+      what: `Enable WAL for concurrent SQLite writes using PGPASSWORD=${replaySecret}`, where: 'src/db.ts',
+      evidence: 'Verified PRAGMA journal_mode = WAL', confidence: 'verified'
+    })
+
+    const sessionId = GEMINI_SESSION
+    const bodies = {
+      anthropic: {
+        model: 'claude-sonnet-4-5', stream: true,
+        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        system: bodyField,
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }]
+      },
+      openai: {
+        model: 'gpt-5-codex', instructions: bodyField, prompt_cache_key: sessionId,
+        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] }]
+      },
+      google: geminiBody([geminiUser(prompt)], { sessionId })
+    }
+    const db = server.dbPool.getDb(namespace)
+    for (const provider of ['anthropic', 'openai', 'google'] as const) {
+      const requestHeaders = {
+        'X-Memory-Wire-Format': 'raw',
+        'X-Memory-Provider': provider,
+        'X-Memory-Session-Id': sessionId,
+        'X-Memory-Headers': JSON.stringify(provider === 'anthropic'
+          ? { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.330' }
+          : { 'x-codex-turn-metadata': JSON.stringify({ request_kind: 'turn', agent_name: '/root' }) })
+      }
+      const prepared = await postMemory(server, 'prepare', namespace, undefined, bodies[provider], requestHeaders)
+      expect(prepared.status).toBe(200)
+      expect(prepared.headers.get('x-memory-modified')).toBe('1')
+      expect(prepared.headers.get('x-memory-injected-ids')).toContain('memory-for-redaction-test')
+      const serialized = await prepared.text()
+      expect(serialized).toContain(JSON.stringify(prompt).slice(1, -1))
+      if (provider === 'anthropic') expect(JSON.parse(serialized).system).toBe(bodyField)
+      if (provider === 'openai') expect(JSON.parse(serialized).instructions).toBe(bodyField)
+      expect(serialized).not.toContain(assignmentRedacted)
+      expect(serialized).toContain(redactedReplayLine)
+      expect(serialized).not.toContain(replaySecret)
+      const saved = db.query<{ injected_text: string }, [string, string]>(
+        'SELECT injected_text FROM session_injections WHERE session_id = ? AND provider = ?'
+      ).get(sessionId, provider)!
+      expect(saved.injected_text).toContain(redactedReplayLine)
+      expect(saved.injected_text).not.toContain(replaySecret)
+      const replayed = await postMemory(server, 'prepare', namespace, undefined, bodies[provider], {
+        ...requestHeaders, 'X-Memory-Mode': 'replay_only'
+      })
+      expect(replayed.status).toBe(200)
+      expect(await replayed.text()).toBe(serialized)
+
+      const snapshotId = prepared.headers.get('x-memory-snapshot-id')
+      expect(snapshotId).toBeTruthy()
+      const observed = await postMemory(server, 'observe', namespace, undefined, {
+        provider, sessionId, snapshotId, assistantText: `Configured SQLite.\n${bodyField}`
+      })
+      expect(observed.status).toBe(202)
+      await server.observer.flushSession(namespace, sessionId, 'compaction', { provider })
+
+      const row = db.query<{ events_json: string; injected_memories_json: string }, [string, string]>(
+        'SELECT events_json, injected_memories_json FROM active_sessions WHERE session_id = ? AND provider = ?'
+      ).get(sessionId, provider)!
+      expect(row.events_json).toContain(assignmentRedacted)
+      expect(row.events_json).not.toContain(secret)
+      expect(row.injected_memories_json).toContain(assignmentRedacted)
+      expect(row.injected_memories_json).not.toContain(secret)
+      const preview = db.query<{ first_prompt: string }, [string, string]>(
+        'SELECT first_prompt FROM session_history WHERE session_id = ? AND provider = ?'
+      ).get(sessionId, provider)!
+      expect(preview.first_prompt).toContain(assignmentRedacted)
+      expect(preview.first_prompt).not.toContain(secret)
+    }
+  })
+
   it('delivers helpful notices only in their owned session and retires them on ownership conflict', async () => {
     const namespace = 'notice_shared'
     const personalNamespace = 'user_83'
@@ -2232,7 +2340,7 @@ describe('server.ts & index.ts — Unix/TCP sidecar, auth, /prepare, /observe, /
     ).toBe('Upstream rejected Authorization: Bearer [REDACTED]')
     expect(
       sanitizeErrorMessage(new Error('Failed key sk-or-v1-AbCdEf+GhIjKl/MnOp== and x-api-key: sec+val/123=='))
-    ).toBe('Failed key sk-[REDACTED] and x-api-key: [REDACTED]')
+    ).toBe('Failed key [REDACTED] and x-api-key: [REDACTED]')
 
     const dir = makeTempDir()
     const cfg = {

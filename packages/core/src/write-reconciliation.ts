@@ -1,6 +1,7 @@
 import { DISCOVERY_REWRITE_GUIDANCE, MEMORY_MERGE_GUIDANCE } from './constants.js'
 import { formatRecordSnippet } from './context.js'
 import { completeWithTool } from './llm-helpers.js'
+import { redactSecrets, redactSecretValues } from './secret-redaction.js'
 import { asConfidence, asOutcome, asSeverity, asTrimmedString, isPlainObject } from './parsing.js'
 import {
   systemClock,
@@ -129,6 +130,7 @@ function recordFieldText(
   maxChars: number = MAX_RECONCILE_FIELD_CHARS
 ): void {
   if (!value) return
+  value = redactSecrets(value)
   if (value.length > maxChars) {
     fields[key] = truncateText(value, maxChars)
     truncatedFields.add(key)
@@ -146,6 +148,7 @@ function recordListField(
   if (!Array.isArray(items) || items.length === 0) return
   let anyTruncated = false
   fields[key] = items.map(item => {
+    item = redactSecrets(item)
     if (item.length > MAX_RECONCILE_FIELD_CHARS) {
       anyTruncated = true
       return truncateText(item, MAX_RECONCILE_FIELD_CHARS)
@@ -175,12 +178,14 @@ function describeRecordForReconcileWithMeta(
     ...(record.type === 'warning' ? { severity: record.severity } : {}),
     ...(record.type === 'command' ? { outcome: record.outcome } : {}),
     ...(record.type === 'error' ? { errorType: record.errorType } : {}),
-    ...(record.sourceExcerpt ? { sourceExcerpt: truncateText(record.sourceExcerpt, MAX_RECONCILE_SOURCE_EXCERPT_CHARS) } : {})
+    ...(record.sourceExcerpt
+      ? { sourceExcerpt: truncateText(redactSecrets(record.sourceExcerpt), MAX_RECONCILE_SOURCE_EXCERPT_CHARS) }
+      : {})
   }
   switch (record.type) {
     case 'command':
       recordFieldText(fields, truncatedFields, 'command', record.command)
-      if (record.context?.intent) fields.intent = truncateText(record.context.intent, 500)
+      if (record.context?.intent) fields.intent = truncateText(redactSecrets(record.context.intent), 500)
       recordFieldText(fields, truncatedFields, 'resolution', record.resolution)
       break
     case 'error':
@@ -453,9 +458,9 @@ export async function reconcileIncomingRecordCore(
       const incomingBlock = describeRecordForReconcile(incoming, {
         observedIn: deps.observedProjects?.join(', ') || CATCH_ALL_OBSERVATION_SITE
       })
-      const userPrompt = `INCOMING:\n${incomingBlock}\n\nNEIGHBORS:\n${neighborBlock}`
+      const userPrompt = redactSecrets(`INCOMING:\n${incomingBlock}\n\nNEIGHBORS:\n${neighborBlock}`)
       const includeHistoryPreview = Boolean(incoming.historyPreview || neighbors.some(n => n.record.historyPreview))
-      const { toolInput, usage: tokenUsage } = await completeWithTool({
+      const { toolInput: rawToolInput, usage: tokenUsage } = await completeWithTool({
         llm: deps.llm,
         model,
         maxTokens: RECONCILE_MAX_TOKENS,
@@ -473,6 +478,7 @@ export async function reconcileIncomingRecordCore(
         }
       })
 
+      const toolInput = redactSecretValues(rawToolInput)
       if (!isPlainObject(toolInput)) return null
       const rawAction = toolInput.action
       if (rawAction !== 'ADD' && rawAction !== 'NOOP' && rawAction !== 'UPDATE' && rawAction !== 'SUPERSEDE') {

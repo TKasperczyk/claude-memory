@@ -11,6 +11,7 @@ import {
 } from './ports.js'
 import { formatTeamSourceTitle, isTeamRecord } from './team-record.js'
 import { getRecordEvidenceTimestamp } from './records.js'
+import { redactSecrets } from './secret-redaction.js'
 import { truncateText, withTimeout } from './shared.js'
 import type { HybridSearchResult, MemoryRecord, TokenUsage } from './types.js'
 
@@ -88,6 +89,7 @@ export interface RerankInputSnapshot {
   turns: TranscriptContextTurn[]
   candidates: RerankCaptureCandidate[]
   maxRecords: number
+  redacted?: true
 }
 
 export interface RerankFailureMeta {
@@ -110,8 +112,9 @@ export interface RerankCandidatesRequest {
   timeoutMs?: number
   signal?: AbortSignal
   model?: string
-  /** Optional hook receiving the exact structured input snapshot immediately before LLM dispatch. */
+  /** Receives the structured snapshot used for LLM dispatch. */
   onInputPrepared?: (snapshot: RerankInputSnapshot) => void
+  redactionSecrets?: readonly (string | undefined)[]
   /** Optional diagnostic callback reporting why a rerank call returned `null`. */
   onFailure?: (reason: RerankFailureReason, meta?: RerankFailureMeta) => void
 }
@@ -172,34 +175,42 @@ export function formatCompactAge(timestampMs?: number, nowMs: number = Date.now(
   return `${Math.floor(months / 12)}y`
 }
 
-export function summarizeCandidateForRerank(record: MemoryRecord): string {
+export function summarizeCandidateForRerank(record: MemoryRecord, cleanText?: (text: string) => string): string {
+  const clip = (text: string) => truncateText(cleanText ? cleanText(text) : text, MAX_CANDIDATE_CHARS)
   switch (record.type) {
     case 'command': {
       const parts = [`cmd: ${record.command}`]
       if (record.context?.intent) parts.push(`intent: ${record.context.intent}`)
       if (record.outcome === 'failure') parts.push('outcome: failure')
       if (record.resolution) parts.push(`fix: ${record.resolution}`)
-      return truncateText(parts.join(' | '), MAX_CANDIDATE_CHARS)
+      return clip(parts.join(' | '))
     }
     case 'error': {
       const parts = [`err: ${record.errorText}`]
       if (record.cause) parts.push(`cause: ${record.cause}`)
       if (record.resolution) parts.push(`fix: ${record.resolution}`)
-      return truncateText(parts.join(' | '), MAX_CANDIDATE_CHARS)
+      return clip(parts.join(' | '))
     }
     case 'discovery': {
       const parts = [record.what]
       if (record.where) parts.push(`where: ${record.where}`)
       if (record.evidence) parts.push(record.evidence)
-      return truncateText(parts.join(' — '), MAX_CANDIDATE_CHARS)
+      return clip(parts.join(' — '))
     }
     case 'procedure': {
-      return formatProcedureText(record, { includePrerequisites: true })
+      const procedure = cleanText ? {
+        ...record,
+        name: cleanText(record.name),
+        steps: record.steps.map(cleanText),
+        prerequisites: record.prerequisites?.map(cleanText),
+        verification: record.verification && cleanText(record.verification)
+      } : record
+      return formatProcedureText(procedure, { includePrerequisites: true })
     }
     case 'warning': {
       const parts = [`[${record.severity}] avoid: ${record.avoid} -> use: ${record.useInstead}`]
       if (record.reason) parts.push(`why: ${record.reason}`)
-      return truncateText(parts.join(' | '), MAX_CANDIDATE_CHARS)
+      return clip(parts.join(' | '))
     }
   }
 }
@@ -234,7 +245,15 @@ export function buildRerankInputSnapshot(params: {
   candidates: HybridSearchResult[]
   maxRecords: number
   nowMs?: number
+  redactionSecrets?: readonly (string | undefined)[]
 }): RerankInputSnapshot {
+  let redacted = false
+  const clean = (text: string) => {
+    const scrubbed = redactSecrets(text, params.redactionSecrets)
+    if (scrubbed !== text) redacted = true
+    return scrubbed
+  }
+  const cleanTurn = (text: string) => truncateText(clean(text).replace(/\s+/g, ' ').trim(), MAX_RERANK_TURN_CHARS)
   const nowMs = params.nowMs ?? Date.now()
   const projectLabel = params.project
     ? `${defaultProjectLabel(params.project) || params.project} (${params.project})`
@@ -243,10 +262,8 @@ export function buildRerankInputSnapshot(params: {
   const normalizedTurns: TranscriptContextTurn[] = params.turns
     .slice(-MAX_RERANK_CONTEXT_TURNS)
     .map(turn => ({
-      user: truncateText(turn.user.replace(/\s+/g, ' ').trim(), MAX_RERANK_TURN_CHARS),
-      ...(turn.assistant
-        ? { assistant: truncateText(turn.assistant.replace(/\s+/g, ' ').trim(), MAX_RERANK_TURN_CHARS) }
-        : {})
+      user: cleanTurn(turn.user),
+      ...(turn.assistant ? { assistant: cleanTurn(turn.assistant) } : {})
     }))
   const capturedCandidates: RerankCaptureCandidate[] = params.candidates.map((candidate, index) => {
     const { record } = candidate
@@ -255,7 +272,7 @@ export function buildRerankInputSnapshot(params: {
       id: record.id,
       type: record.type,
       scope: record.scope,
-      provenance: formatCandidateProvenance(record, params.project, nowMs),
+      provenance: clean(formatCandidateProvenance(record, params.project, nowMs)),
       ephemeral: record.volatility === 'ephemeral',
       similarity: Number(candidate.similarity.toFixed(4)),
       ...(candidate.bm25Score !== undefined
@@ -263,17 +280,18 @@ export function buildRerankInputSnapshot(params: {
         : {}),
       keywordMatch: Boolean(candidate.keywordMatch),
       score: Number(candidate.score.toFixed(4)),
-      summary: summarizeCandidateForRerank(record)
+      summary: summarizeCandidateForRerank(record, clean)
     }
   })
   return {
     prompt: truncateText(params.prompt.trim(), MAX_RERANK_PROMPT_CHARS),
-    ...(params.project ? { project: params.project } : {}),
-    projectLabel,
-    ...(trimmedHarness ? { harness: trimmedHarness } : {}),
+    ...(params.project ? { project: clean(params.project) } : {}),
+    projectLabel: clean(projectLabel),
+    ...(trimmedHarness ? { harness: clean(trimmedHarness) } : {}),
     turns: normalizedTurns,
     candidates: capturedCandidates,
-    maxRecords: params.maxRecords
+    maxRecords: params.maxRecords,
+    ...(redacted ? { redacted: true } : {})
   }
 }
 
@@ -386,7 +404,8 @@ export async function rerankRetrievedCandidatesCore(
         turns,
         candidates,
         maxRecords,
-        nowMs: clock.now()
+        nowMs: clock.now(),
+        redactionSecrets: request.redactionSecrets
       })
       request.onInputPrepared?.(snapshot)
 

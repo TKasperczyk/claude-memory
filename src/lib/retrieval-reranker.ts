@@ -1,6 +1,7 @@
 import {
   RERANK_SYSTEM_PROMPT,
   buildRerankTool,
+  redactSecrets,
   rerankRetrievedCandidatesCore,
   systemClock,
   type RerankCandidatesRequest as CoreRerankCandidatesRequest,
@@ -30,6 +31,7 @@ export async function rerankRetrievedCandidates(
   return rerankRetrievedCandidatesCore(
     {
       ...request,
+      prompt: redactSecrets(request.prompt, request.redactionSecrets),
       transcriptProvider: request.transcriptProvider ?? createLocalTranscriptProvider(request.transcriptPath)
     },
     createLocalLlmTransport(createAnthropicClient),

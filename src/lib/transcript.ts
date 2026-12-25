@@ -2,6 +2,7 @@ import fs from 'fs'
 import readline from 'readline'
 import {
   computeIncrementalStartIndex,
+  redactSecrets,
   truncateTextWithMarker,
   type CoreToolCall,
   type CoreToolResult,
@@ -190,7 +191,7 @@ export async function parseTranscript(path: string): Promise<Transcript> {
 
       const role = resolveMessageRole(entry)
       if (role && extracted.text.trim()) {
-        const truncatedText = truncateTextWithMarker(extracted.text, MESSAGE_TEXT_MAX_CHARS)
+        const truncatedText = truncateTextWithMarker(redactSecrets(extracted.text), MESSAGE_TEXT_MAX_CHARS)
         messages.push({
           role,
           text: truncatedText,
@@ -448,7 +449,7 @@ function extractMessageContent(
       const isError = (block as { is_error?: unknown }).is_error === true
       toolResults.push({
         toolUseId,
-        outputText: truncateTextWithMarker(outputText, TOOL_OUTPUT_MAX_CHARS),
+        outputText: truncateTextWithMarker(redactSecrets(outputText ?? ''), TOOL_OUTPUT_MAX_CHARS),
         isError,
         timestampMs: context.timestampMs,
         rawTimestamp: context.rawTimestamp,
@@ -509,7 +510,7 @@ function attachToolUseResult(results: ToolResult[], toolUseResult: unknown): voi
   if (!target.outputText) {
     const outputText = formatToolUseResult(toolUseResult)
     if (outputText) {
-      target.outputText = truncateTextWithMarker(outputText, TOOL_OUTPUT_MAX_CHARS)
+      target.outputText = truncateTextWithMarker(redactSecrets(outputText), TOOL_OUTPUT_MAX_CHARS)
     }
   }
 }
@@ -521,7 +522,7 @@ function buildToolResultFromMetadata(
   const outputText = formatToolUseResult(toolUseResult)
   if (!outputText) return null
   return {
-    outputText: truncateTextWithMarker(outputText, TOOL_OUTPUT_MAX_CHARS),
+    outputText: truncateTextWithMarker(redactSecrets(outputText), TOOL_OUTPUT_MAX_CHARS),
     metadata: toolUseResult,
     timestampMs: context.timestampMs,
     rawTimestamp: context.rawTimestamp,

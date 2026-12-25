@@ -8,6 +8,7 @@ import {
   isPlainObject,
   isToolUseBlock,
   mutateToolUseNames,
+  redactSecrets,
   transformOutboundOAuthToolsBody,
   transformSseEventToolNames,
   type EphemeralCacheControl,
@@ -68,15 +69,6 @@ function readServingTokenHeader(res: Response): string | undefined {
 interface OAuthToolTransformState {
   renamedTools: ReadonlyMap<string, string>
   trackedRequestTools: boolean
-}
-
-function redactSecrets(message: string, secrets: Array<string | undefined>): string {
-  let out = message
-  for (const secret of secrets) {
-    if (!secret) continue
-    out = out.split(secret).join('[REDACTED]')
-  }
-  return out
 }
 
 function makeAbortError(signal: AbortSignal): Error {

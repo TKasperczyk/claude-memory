@@ -26,6 +26,7 @@ import {
   type TokenUsageRecorder
 } from './ports.js'
 import { asHistoryPreview, getRecordSchemaOneOf } from './record-schema.js'
+import { redactSecrets, redactSecretValues } from './secret-redaction.js'
 import { buildRecordSnippet, truncateSnippet } from './shared.js'
 import { emptyTokenUsage } from './token-usage.js'
 import type { CoreTranscript, CoreTranscriptEvent } from './transcript-types.js'
@@ -89,7 +90,7 @@ const defaultIdGenerator: IdGenerator = {
 }
 
 function sanitizeFailureMessage(message: string): string {
-  return message.split('\n')[0].slice(0, 200)
+  return redactSecrets(message).split('\n')[0].slice(0, 200)
 }
 
 export function sanitizeExtractionFailure(failure: ExtractionFailure | undefined): ExtractionFailure | undefined {
@@ -442,7 +443,7 @@ export async function extractRecordsCore(
   const derivedIntent = context.intent ?? inferIntent(transcript) ?? 'unknown'
   const resolvedContext: ExtractionContext = {
     ...context,
-    intent: truncateIntent(stripNoiseWords(derivedIntent))
+    intent: truncateIntent(stripNoiseWords(redactSecrets(derivedIntent)))
   }
   const systemPrompt = buildExtractionSystemPrompt({
     rememberMarker: deps.rememberMarker,
@@ -561,7 +562,7 @@ export async function extractRecordsCore(
       onInvalidProject: requested => invalidProjects.push(requested)
     })
     if (invalidProjects.length > 0) {
-      console.warn(`[claude-memory] Dropped ${invalidProjects.length} extracted record(s) with an off-list or missing project: ${invalidProjects.map(p => p?.slice(0, 80) ?? '(missing)').join(', ')}`)
+      console.warn(`[claude-memory] Dropped ${invalidProjects.length} extracted record(s) with an off-list or missing project: ${invalidProjects.map(p => p === undefined ? '(missing)' : redactSecrets(p).slice(0, 80)).join(', ')}`)
     }
 
     return {
@@ -579,7 +580,6 @@ export async function extractRecordsCore(
       ...(extractionError ? { error: extractionError } : {})
     }
   } catch (error) {
-    console.error('[claude-memory] extractRecords failed:', error)
     const errorRecord = error && typeof error === 'object' ? error as Record<string, unknown> : undefined
     const status = typeof errorRecord?.status === 'number' ? errorRecord.status : undefined
     const sdkError = errorRecord?.error && typeof errorRecord.error === 'object'
@@ -590,7 +590,8 @@ export async function extractRecordsCore(
       : typeof errorRecord?.code === 'string'
         ? errorRecord.code
         : undefined
-    const message = typeof errorRecord?.message === 'string' ? errorRecord.message : String(error)
+    const message = redactSecrets(typeof errorRecord?.message === 'string' ? errorRecord.message : String(error))
+    console.error('[claude-memory] extractRecords failed:', message)
     const requestId = typeof errorRecord?.requestID === 'string' ? errorRecord.requestID : undefined
     const failure: ExtractionFailure = {
       kind: 'api_error',
@@ -759,7 +760,7 @@ Skip repeats of these records. If new transcript evidence corrects an earlier cl
       : `\nNote: This is an incremental extraction of an ongoing session. Earlier events were already extracted — extract ONLY new, settled knowledge from this window.\n`
     : ''
 
-  return `Context:
+  return redactSecrets(`Context:
 - session_id: ${context.sessionId}
 - project: ${project}${allowedProjectsLine}${projectEvidence}
 - cwd: ${cwd}
@@ -784,7 +785,7 @@ Formatting rules:
 
 Transcript:
 ${transcriptText}
-`
+`)
 }
 
 export function buildMemoryWriteHintSection(hints?: MemoryWriteHintEvent[]): string {
@@ -794,13 +795,13 @@ export function buildMemoryWriteHintSection(hints?: MemoryWriteHintEvent[]): str
     index,
     timestamp: hint.timestamp,
     payload: {
-      name: hint.name,
-      ...(hint.description ? { description: hint.description } : {}),
+      name: redactSecrets(hint.name),
+      ...(hint.description ? { description: redactSecrets(hint.description) } : {}),
       ...(hint.nativeMemoryType ? { native_memory_type: hint.nativeMemoryType } : {}),
       written_at: new Date(hint.timestamp).toISOString(),
       ...(hint.content
         ? {
-            captured_tool_input: hint.content,
+            captured_tool_input: redactSecrets(hint.content),
             ...(hint.contentTruncated ? { captured_tool_input_truncated: true } : {})
           }
         : {})
@@ -851,14 +852,14 @@ function buildUsefulnessPromptFromText(
 ): string {
   const memoriesText = injectedMemories.map(formatInjectedMemory).join('\n')
 
-  return `Question: Which of these injected memories materially helped achieve a correct outcome in the user's task? (Do NOT credit mere compliance, mention, unnecessary overrides, or advice the user corrected/rejected.)
+  return redactSecrets(`Question: Which of these injected memories materially helped achieve a correct outcome in the user's task? (Do NOT credit mere compliance, mention, unnecessary overrides, or advice the user corrected/rejected.)
 
 Injected memories:
 ${memoriesText || '(none)'}
 
 Transcript:
 ${transcriptText}
-`
+`)
 }
 
 function formatInjectedMemory(entry: InjectedMemoryEntry): string {
@@ -1387,6 +1388,7 @@ export function compactToolResultForExtraction(
   value: string,
   options?: { isError?: boolean; maxChars?: number }
 ): string {
+  value = redactSecrets(value)
   const maxLength = Math.max(
     64,
     Math.trunc(options?.maxChars ?? (options?.isError ? MAX_ERROR_TOOL_RESULT_CHARS : MAX_TOOL_RESULT_CHARS))
@@ -1437,10 +1439,10 @@ function formatEvent(event: CoreTranscriptEvent): string | null {
     case 'user': {
       const cleaned = stripStandaloneWrappersForView(event.text)
       if (!cleaned) return null
-      return `[User${cwd}]\n${cleaned}`
+      return `[User${cwd}]\n${redactSecrets(cleaned)}`
     }
     case 'assistant':
-      return `[Assistant${cwd}]\n${event.text}`
+      return `[Assistant${cwd}]\n${redactSecrets(event.text)}`
     case 'tool_call': {
       const header = `[Tool Call${cwd}] name=${event.name}${event.id ? ` id=${event.id}` : ''}`
       const input = formatJson(event.input)
@@ -1479,9 +1481,9 @@ function formatToolResultMeta(meta: unknown, isError?: boolean): string | undefi
 function formatJson(value: unknown): string | undefined {
   if (value === undefined) return undefined
   try {
-    return JSON.stringify(value, null, 2)
+    return JSON.stringify(redactSecretValues(value), null, 2)
   } catch {
-    return String(value)
+    return redactSecrets(String(value))
   }
 }
 
@@ -1879,7 +1881,7 @@ export function inferIntent(transcript: CoreTranscript): string | undefined {
     const message = transcript.messages[i]
     if (message.role !== 'user') continue
     const text = stripStandaloneWrappersForView(message.text)
-    if (text) return text.slice(0, MAX_INTENT_CHARS)
+    if (text) return redactSecrets(text).slice(0, MAX_INTENT_CHARS)
   }
   return undefined
 }

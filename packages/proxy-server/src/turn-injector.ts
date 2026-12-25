@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite'
 import {
   isPlainObject,
+  redactSecrets,
   systemClock,
   type Clock,
   type InjectedMemoryEntry,
@@ -703,7 +704,7 @@ export class SessionInjectionStore {
   }
 
   commitInjection(params: CommitInjectionParams): PrepareResult {
-    const { db, ctx, injectedText, memoryIds, kind, suppression, signal } = params
+    const { db, ctx, memoryIds, kind, suppression, signal } = params
     const now = params.nowMs ?? ctx.nowMs ?? this.clock.now()
 
     if (signal?.aborted) {
@@ -723,7 +724,7 @@ export class SessionInjectionStore {
       || !ctx.stringify
       || !ctx.adapter
       || !ctx.currentAnchor
-      || !injectedText.trim()
+      || !params.injectedText.trim()
       || memoryIds.length === 0
     ) {
       return this.recordNoopOrReplay({
@@ -733,6 +734,7 @@ export class SessionInjectionStore {
       })
     }
 
+    const injectedText = redactSecrets(params.injectedText)
     const anchorTargets = ctx.wire?.anchorTargets
     const edit = ctx.adapter.stageAnchor(
       ctx.parsedBody,

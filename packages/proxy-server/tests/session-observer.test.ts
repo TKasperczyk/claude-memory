@@ -144,6 +144,138 @@ afterEach(() => {
 })
 
 describe('session-observer.ts — async observer, triggers, reconciliation & rating', () => {
+  it('scrubs tool output and arguments before SQLite persistence and legacy events before extraction', async () => {
+    const namespace = 'observe_secret_redaction'
+    const provider = 'anthropic' as const
+    const sessionId = 'sess-raw-secret-redaction'
+    const snapshotSessionId = 'sess-snapshot-secret-redaction'
+    const legacyId = 'sess-legacy-secret-redaction'
+    const toolId = 'toolu_redaction'
+    const internalSecret = 'internal-fixture-789'
+    const OAuthSecret = 'oauth-fixture-456'
+    const apiKey = `ap-${'df'.repeat(24)}`
+    const privateKeyLine = 'fixture-private-key-material'
+    const privateKey = [
+      '-----BEGIN PRIVATE KEY-----',
+      privateKeyLine.repeat(MAX_TOOL_RESULT_CHARS),
+      '-----END PRIVATE KEY-----'
+    ].join('\n')
+    const userText = `Inspect audit findings.\nFALLBACK_AUTH_TOKEN=${internalSecret}`
+    const assistantText = `Audit results copied from ${apiKey}`
+    const outputText = `PORT=8080\nGOOGLE_OAUTH_CLIENT_SECRET=${OAuthSecret}\n${privateKey}\nDB_PATH=/opt/app/data`
+    const toolInput = { command: `JEV_API_KEY=${OAuthSecret} printenv`, config: { internalSecret } }
+    const emittedSecret = 'fixture-pg-password-from-llm'
+    const clippedSecret = 'fixture-db-password-from-write'
+    const clipAt = 16 * 1024
+    const clippedWrite = JSON.stringify({
+      file_path: '.env', content: `PORT=1000\nDB_PASSWORD=${clippedSecret}\n${'x'.repeat(clipAt)}`
+    }).slice(0, clipAt)
+    const embeddingInputs: string[] = []
+    const extractionPrompts: string[] = []
+    const pool = new NamespaceDbPool({ dataDir: makeTempDir() })
+    const vectorCache = new VectorIndexCache({ dim: DIM })
+    const embedder = makeEmbedder(texts => embeddingInputs.push(...texts))
+    const observer = new SessionObserver({
+      dbPool: pool, vectorCache, baseEmbedder: embedder,
+      llm: {
+        async complete(req) {
+          extractionPrompts.push(String(req.messages[0]!.content))
+          const records = extractionPrompts.length === 1 ? [{
+            type: 'discovery', scope: 'global', what: 'The service accepts a database password', where: '.env',
+            evidence: `Tool result included PGPASSWORD=${emittedSecret}`, confidence: 'verified',
+            sourceExcerpt: 'Inspect audit findings.'
+          }] : []
+          return { toolUse: { name: 'emit_records', input: { records } }, usage: emptyTokenUsage() }
+        }
+      }
+    })
+    try {
+      const { store, settingsStore } = createNamespaceAdapters({ namespace, dbPool: pool, vectorCache, embedder })
+      settingsStore.saveSettings({ extractionMinTokens: 0, extractionContextOverlapTurns: 1 })
+      const requestBody = {
+        messages: [
+          { role: 'user', content: userText },
+          { role: 'assistant', content: [{ type: 'tool_use', id: toolId, name: 'Bash', input: toolInput }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: outputText }] }
+        ]
+      }
+      const requestPath = '/v1/messages'
+      const observe = {
+        namespace, provider, path: requestPath, assistantText,
+        toolCalls: [{ name: 'Write', input: clippedWrite }]
+      }
+      observer.enqueue({ ...observe, sessionId, requestBody })
+      await observer.flushSession(namespace, sessionId, 'compaction', { provider })
+
+      const db = pool.getDb(namespace)
+      expect(embeddingInputs.join('\n')).toContain('PGPASSWORD=[REDACTED]')
+      expect(embeddingInputs.join('\n')).not.toContain(emittedSecret)
+      const stored = await store.listEarlierSessionRecords(sessionId, provider, 5)
+      expect(stored).toMatchObject([
+        { evidence: 'Tool result included PGPASSWORD=[REDACTED]' }
+      ])
+      const selectEvents = db.query<{ events_json: string }, [string]>(
+        'SELECT events_json FROM active_sessions WHERE session_id = ?'
+      )
+      const persisted = selectEvents.get(sessionId)!.events_json
+      expect(JSON.parse(persisted)).toMatchObject([
+        { type: 'user', text: 'Inspect audit findings.\nFALLBACK_AUTH_TOKEN=[REDACTED]' },
+        { type: 'tool_call', input: {
+          command: 'JEV_API_KEY=[REDACTED] printenv', config: { internalSecret: '[REDACTED]' }
+        } },
+        { type: 'tool_result', outputText: 'PORT=8080\nGOOGLE_OAUTH_CLIENT_SECRET=[REDACTED]\n[REDACTED]\nDB_PATH=/opt/app/data' },
+        { type: 'tool_call', name: 'Write', input: clippedWrite.replace(clippedSecret, '[REDACTED]') },
+        { type: 'assistant', text: 'Audit results copied from [REDACTED]' }
+      ])
+      expect(requestBody.messages[1]!.content).toEqual([{ type: 'tool_use', id: toolId, name: 'Bash', input: toolInput }])
+      expect(toolInput.config.internalSecret).toBe(internalSecret)
+
+      const wire = analyzeAnthropicRequest({
+        path: requestPath,
+        headers: { 'x-app': 'cli', 'user-agent': 'claude-cli/2.1.331' },
+        body: requestBody,
+        sessionId: snapshotSessionId
+      })
+      const snapshot = extractCompactObserveSnapshot(wire, requestBody)!
+      const snapshotId = observer.putPreparedSnapshot(namespace, snapshot)
+      observer.enqueue({ ...observe, sessionId: snapshotSessionId, snapshotId })
+      await observer.flushSession(namespace, snapshotSessionId, 'compaction', { provider })
+      const fromSnapshot = selectEvents.get(snapshotSessionId)!.events_json
+      expect(fromSnapshot).not.toContain(privateKeyLine)
+      expect(fromSnapshot).toContain('DB_PATH=/opt/app/data')
+
+      // Simulate rows written before redaction existed by bypassing the store's writer.
+      const legacyEvents: CoreTranscriptEvent[] = [
+        { type: 'assistant', text: 'Older turn already extracted.' },
+        { type: 'user', text: userText },
+        { type: 'tool_call', name: 'Bash', input: toolInput },
+        { type: 'assistant', text: assistantText },
+        { type: 'tool_result', name: 'Bash', outputText }
+      ]
+      const now = Date.now()
+      db.run(`INSERT INTO active_sessions (session_id, provider, created_at, last_seen_at, events_json)
+              VALUES (?, ?, ?, ?, ?)`, legacyId, provider, now, now, JSON.stringify(legacyEvents))
+      const observerStore = new SqliteSessionObserverStore({ namespace, dbPool: pool })
+      observerStore.appendEvents({ sessionId: legacyId, provider, events: [{ type: 'assistant', text: assistantText }] })
+      const appended = JSON.parse(selectEvents.get(legacyId)!.events_json)
+      expect(appended.slice(0, -1)).toEqual(legacyEvents)
+      expect(appended.at(-1)).toEqual({ type: 'assistant', text: 'Audit results copied from [REDACTED]' })
+      await observer.flushSession(namespace, legacyId, 'compaction', { provider })
+      expect(JSON.parse(selectEvents.get(legacyId)!.events_json)).toEqual(appended.slice(1))
+      expect(extractionPrompts).toHaveLength(3)
+      for (const prompt of extractionPrompts) {
+        for (const value of [internalSecret, OAuthSecret, apiKey, privateKeyLine, clippedSecret]) expect(prompt).not.toContain(value)
+        expect(prompt).toContain('FALLBACK_AUTH_TOKEN=[REDACTED]')
+        expect(prompt).toContain('"internalSecret": "[REDACTED]"')
+        expect(prompt).toContain('GOOGLE_OAUTH_CLIENT_SECRET=[REDACTED]')
+        expect(prompt).toContain('DB_PATH=/opt/app/data')
+      }
+    } finally {
+      await observer.stop()
+      pool.closeAll()
+    }
+  })
+
   it('switches mid-session, extraction, and fallback ratings to terse after the tenth delivery', async () => {
     const calls: LlmCompletionRequest[] = []
     let forceFallback = false

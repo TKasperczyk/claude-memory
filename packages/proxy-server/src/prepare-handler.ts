@@ -2,6 +2,7 @@ import {
   formatRecordSnippet,
   isPlainObject,
   isStandaloneVardePeerMessage,
+  redactSecrets,
   stripStandaloneWrappersForView,
   type Clock,
   type EmbeddingClient,
@@ -480,7 +481,7 @@ export async function handlePrepareRoute(
       })
       .catch(error => {
         console.error(
-          `[proxy-server:prepare] Compaction flush failed for ${namespace}/${compactionSessionId}: ${error instanceof Error ? error.message : String(error)}`
+          `[proxy-server:prepare] Compaction flush failed for ${namespace}/${compactionSessionId}: ${redactSecrets(error instanceof Error ? error.message : String(error))}`
         )
       })
   }

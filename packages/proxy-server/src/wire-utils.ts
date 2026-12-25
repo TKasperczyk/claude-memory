@@ -5,6 +5,8 @@ import {
   deriveUserPartsView,
   isPlainObject,
   normalizePortableProject,
+  redactSecretValues,
+  redactSecrets,
   sha256Hex,
   stripStandaloneWrappersForView,
   type PortableProject,
@@ -844,15 +846,18 @@ function buildAnthropicSnapshotUserViewFields(
   }
 }
 
+function cleanSnapshotText(raw: string): string {
+  return redactSecrets(stripInjectedAndMachineText(raw).replace(BASE64_DATA_URI_RE, '[base64-omitted]'))
+}
+
 export function sanitizeCompactText(raw: string, maxChars: number): string {
-  if (!raw) return ''
-  const cleaned = stripInjectedAndMachineText(raw).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+  const cleaned = cleanSnapshotText(raw)
   return cleaned.length > maxChars ? cleaned.slice(0, maxChars).trim() : cleaned
 }
 
 function sanitizeCompactToolResultText(raw: string, isError: boolean): string {
   if (!raw) return ''
-  const cleaned = stripInjectedAndMachineText(raw).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+  const cleaned = cleanSnapshotText(raw)
   return compactToolResultForExtraction(cleaned, { isError })
 }
 
@@ -883,7 +888,7 @@ function sanitizeCompactValue(value: unknown, depth = 0): unknown {
 }
 
 function sanitizeCompactToolInput(input: unknown): unknown {
-  const sanitized = sanitizeCompactValue(input)
+  const sanitized = sanitizeCompactValue(redactSecretValues(input))
   try {
     const serialized = JSON.stringify(sanitized)
     if (serialized && serialized.length > COMPACT_MAX_TOOL_INPUT_CHARS) {
@@ -901,7 +906,7 @@ function compactAnthropicMessages(messages: unknown): Array<Record<string, unkno
   for (const msg of messages) {
     if (!isPlainObject(msg) || (msg.role !== 'user' && msg.role !== 'assistant')) continue
     if (typeof msg.content === 'string') {
-      const unclipped = stripInjectedAndMachineText(msg.content).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+      const unclipped = cleanSnapshotText(msg.content)
       const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
         ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS).trim()
         : unclipped
@@ -918,7 +923,7 @@ function compactAnthropicMessages(messages: unknown): Array<Record<string, unkno
     for (const block of msg.content) {
       if (!isPlainObject(block) || typeof block.type !== 'string') continue
       if (block.type === 'text' && typeof block.text === 'string') {
-        const unclipped = stripInjectedAndMachineText(block.text).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+        const unclipped = cleanSnapshotText(block.text)
         const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
           ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS).trim()
           : unclipped
@@ -950,7 +955,7 @@ function compactAnthropicMessages(messages: unknown): Array<Record<string, unkno
           let totalLen = 0
           for (const part of block.content) {
             if (isPlainObject(part) && part.type === 'text' && typeof part.text === 'string') {
-              const cleaned = stripInjectedAndMachineText(part.text).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+              const cleaned = cleanSnapshotText(part.text)
               if (cleaned) {
                 cleanedParts.push({ type: 'text', text: cleaned })
                 totalLen += cleaned.length
@@ -1006,7 +1011,7 @@ function compactCodexInput(input: unknown): Array<Record<string, unknown>> {
       let rawCleanParts: Array<{ type: string; text: string }> | null = null
       let fullCleanText = ''
       if (typeof item.output === 'string') {
-        fullCleanText = stripInjectedAndMachineText(item.output).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+        fullCleanText = cleanSnapshotText(item.output)
       } else if (Array.isArray(item.output)) {
         rawCleanParts = []
         for (const p of item.output) {
@@ -1015,7 +1020,7 @@ function compactCodexInput(input: unknown): Array<Record<string, unknown>> {
             && (p.type === 'input_text' || p.type === 'output_text' || p.type === 'text')
             && typeof p.text === 'string'
           ) {
-            const cleaned = stripInjectedAndMachineText(p.text).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+            const cleaned = cleanSnapshotText(p.text)
             if (cleaned) rawCleanParts.push({ type: p.type, text: cleaned })
           }
         }
@@ -1054,7 +1059,7 @@ function compactCodexInput(input: unknown): Array<Record<string, unknown>> {
       || type === 'agent_message'
     ) {
       if (typeof item.content === 'string') {
-        const unclipped = stripInjectedAndMachineText(item.content).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+        const unclipped = cleanSnapshotText(item.content)
         const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
           ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS)
           : unclipped
@@ -1077,7 +1082,7 @@ function compactCodexInput(input: unknown): Array<Record<string, unknown>> {
             && (p.type === 'input_text' || p.type === 'output_text' || p.type === 'text')
             && typeof p.text === 'string'
           ) {
-            const unclipped = stripInjectedAndMachineText(p.text).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
+            const unclipped = cleanSnapshotText(p.text)
             const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
               ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS)
               : unclipped
@@ -1232,9 +1237,7 @@ function compactGeminiContents(contents: unknown): Array<Record<string, unknown>
         })
       } else if (isGeminiTextPart(part)) {
         const rawText = content.role === 'user' ? extractGeminiHumanText(part.text) : part.text
-        const unclipped = rawText
-          ? stripInjectedAndMachineText(rawText).replace(BASE64_DATA_URI_RE, '[base64-omitted]')
-          : ''
+        const unclipped = cleanSnapshotText(rawText)
         const text = unclipped.length > COMPACT_MAX_TEXT_CHARS
           ? unclipped.slice(0, COMPACT_MAX_TEXT_CHARS)
           : unclipped

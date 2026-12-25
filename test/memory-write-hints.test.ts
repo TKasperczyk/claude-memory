@@ -95,6 +95,26 @@ describe('memory_write hint normalization and storage', () => {
     expect(hints.loadMemoryWriteHints('probe-session')).toEqual([event])
   })
 
+  it('scrubs captured hint names, descriptions, and content before persistence', () => {
+    const key = `ap-${'d1'.repeat(24)}`
+    const secret = 'fixture-db-password-hint'
+    const event = hints.createMemoryWriteHint(probePayload({ tool_input: {
+      name: `Database setup using ${key}`,
+      description: `Contains PGPASSWORD=${secret}`,
+      content: `PORT=1000\nDB_PASSWORD=${secret}`
+    } }), 100)
+    expect(event).toMatchObject({
+      name: 'Database setup using [REDACTED]',
+      description: 'Contains PGPASSWORD=[REDACTED]',
+      content: 'PORT=1000\nDB_PASSWORD=[REDACTED]'
+    })
+    if (!event) throw new Error('expected redacted hint')
+    expect(hints.appendMemoryWriteHint(event)).toBe(true)
+    const stored = fs.readFileSync(hintPath(event.sessionId), 'utf8')
+    expect(stored).not.toContain(key)
+    expect(stored).not.toContain(secret)
+  })
+
   it('captures only matcher-qualified PostToolUse memory_write payloads in the blocking hook', async () => {
     const { captureMemoryWriteHint } = await import('../src/hooks/memory-write-hint.js')
 

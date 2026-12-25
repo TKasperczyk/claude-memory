@@ -33,6 +33,7 @@ import {
   type RerankFailureReason,
   type RerankInputSnapshot
 } from './retrieval-reranker.js'
+import { redactSecrets } from './secret-redaction.js'
 import { offsetSimilarityThreshold } from './settings-schema.js'
 import { truncateText, withTimeout } from './shared.js'
 import type {
@@ -246,6 +247,8 @@ export interface CoreRetrievalInput {
   stageBudgets?: RetrievalStageBudgets
   /** Opt-in flag to attach a contemporaneous Stage-2 rerank capture snapshot to the result. */
   captureRerank?: boolean
+  /** Caller credentials that may also appear in memory text. */
+  redactionSecrets?: readonly (string | undefined)[]
 }
 
 export interface CoreRetrievalDeps {
@@ -488,12 +491,14 @@ export async function runStage1Stage2Retrieval(args: {
   )
   const rerankTimeoutMs = settings.rerankTimeoutMs ?? 4000
 
-  const rawSemanticQuery = buildSemanticQuery(cleanPrompt, input.signals, settings)
+  const prompt = redactSecrets(input.prompt, input.redactionSecrets)
+  const semanticPrompt = prompt === input.prompt ? cleanPrompt : stripNoiseWords(prompt)
+  const rawSemanticQuery = buildSemanticQuery(semanticPrompt, input.signals, settings)
   const signalNeedles = [
     ...input.signals.errors.slice(0, settings.maxKeywordErrors),
     ...input.signals.commands.slice(0, settings.maxKeywordCommands)
   ].slice(0, settings.maxKeywordQueries)
-  const broadBm25Query = truncateText(cleanPrompt, 400).trim()
+  const broadBm25Query = truncateText(semanticPrompt, 400).trim()
   const bm25QueryLabels: string[] = [
     ...signalNeedles,
     ...(broadBm25Query ? [broadBm25Query] : [])
@@ -876,7 +881,7 @@ export async function runStage1Stage2Retrieval(args: {
           rerankerCalled = true
           const rerankStartMs = clock.now()
           rerankOutcome = await rerankRetrievedCandidatesCore({
-            prompt: input.prompt,
+            prompt,
             cwd: input.cwd,
             project,
             ...(input.harness ? { harness: input.harness } : {}),
@@ -886,6 +891,7 @@ export async function runStage1Stage2Retrieval(args: {
             maxRecords: rerankMaxRecords,
             timeoutMs: effectiveRerankTimeoutMs,
             signal,
+            redactionSecrets: input.redactionSecrets,
             ...(input.captureRerank && !diagnostic
               ? {
                   onInputPrepared: (snapshot) => {
@@ -978,14 +984,15 @@ export async function runStage1Stage2Retrieval(args: {
 
       if (input.captureRerank && !diagnostic && !signal?.aborted && rerankPool.length > 0 && deps.llm) {
         const snapshot = preparedRerankInput ?? buildRerankInputSnapshot({
-          prompt: input.prompt,
+          prompt,
           cwd: input.cwd,
           project,
           harness: input.harness,
           turns: input.turns ?? [],
           candidates: rerankPool,
           maxRecords: rerankMaxRecords,
-          nowMs: clock.now()
+          nowMs: clock.now(),
+          redactionSecrets: input.redactionSecrets
         })
         const captureModel = rerankOutcome?.model ?? rerankFailureMeta?.model
         const captureUsage = rerankOutcome?.tokenUsage ?? rerankFailureMeta?.tokenUsage
@@ -998,6 +1005,7 @@ export async function runStage1Stage2Retrieval(args: {
           turns: snapshot.turns,
           candidates: snapshot.candidates,
           maxRecords: snapshot.maxRecords,
+          ...(snapshot.redacted || prompt !== input.prompt ? { redacted: true } : {}),
           ...(rerankStatus ? { rerankOutcome: rerankStatus } : {}),
           selectedIndices: rerankOutcome?.selectedIndices ?? [],
           selectedIds: finalResults.map(item => item.record.id),

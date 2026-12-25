@@ -4,6 +4,7 @@ import path from 'node:path'
 import {
   DEFAULT_SERVER_EMBEDDING_DIM,
   isPlainObject,
+  redactSecrets,
   resolveEmbeddingThresholdDefaults,
   systemClock,
   type Clock,
@@ -126,13 +127,7 @@ function prepareSocketPath(socketPath: string): void {
 
 export function sanitizeErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err)
-  return raw
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
-    .replace(/\bsk-[A-Za-z0-9._~+/=-]+/g, 'sk-[REDACTED]')
-    .replace(
-      /\b(x-api-key|x-memory-internal-secret|x-memory-openrouter-key)(\s*[:=]\s*)\S+/gi,
-      '$1$2[REDACTED]'
-    )
+  return redactSecrets(raw)
 }
 
 async function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {

@@ -18,6 +18,7 @@ import {
   isExtractionRunFailure,
   normalizePortableProject,
   rateInjectedMemoriesCore,
+  redactSecretValues,
   sanitizeExtractionFailure,
   stripStandaloneWrappersForView,
   type Clock,
@@ -581,8 +582,9 @@ export async function extractSessionDelta(
 
     const now = clock.now()
     const resolvedSourceEpoch = coerceCompactionEpoch(params.sourceCompactionEpoch) ?? session.compactionEpoch
+    const redactionSecrets = [apiKey]
     augmented = extractResult.records.map(record => ({
-      ...record,
+      ...redactSecretValues(record, redactionSecrets) as MemoryRecord,
       sourceSessionId: sessionId,
       sourceCompactionEpoch: resolvedSourceEpoch,
       timestamp: record.timestamp ?? now

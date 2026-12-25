@@ -4,6 +4,7 @@ import {
   getRecordSummary,
   getRunStatus,
   isTeamRecord,
+  redactSecrets,
   stripRecordEmbedding,
   stripVardeWrappersForPreview,
   type ExtractionRun,
@@ -83,7 +84,7 @@ export function extractProjectDisplayName(raw: string | null | undefined): strin
 export function sanitizePreviewText(raw: string | null | undefined, maxChars: number): string {
   if (typeof raw !== 'string' || raw.length === 0 || maxChars <= 0) return ''
   const stripped = stripInjectedAndMachineText(stripGeminiPromptBoilerplate(raw))
-  const collapsed = stripped.replace(/\s+/g, ' ').trim()
+  const collapsed = redactSecrets(stripped).replace(/\s+/g, ' ').trim()
   if (!collapsed) return ''
   return collapsed.length <= maxChars ? collapsed : collapsed.slice(0, maxChars)
 }
@@ -144,10 +145,11 @@ export function extractHumanPromptPreview(
   options?: { clipped?: boolean }
 ): string {
   if (typeof raw !== 'string' || raw.length === 0 || maxChars <= 0) return ''
-  const wasClipped = options?.clipped === true || raw.length > MAX_PROMPT_PREVIEW_SCAN_CHARS
-  const bounded = raw.length > MAX_PROMPT_PREVIEW_SCAN_CHARS
-    ? safeSliceUtf16(raw, MAX_PROMPT_PREVIEW_SCAN_CHARS)
-    : raw
+  const redacted = redactSecrets(raw)
+  const wasClipped = options?.clipped === true || redacted.length > MAX_PROMPT_PREVIEW_SCAN_CHARS
+  const bounded = redacted.length > MAX_PROMPT_PREVIEW_SCAN_CHARS
+    ? safeSliceUtf16(redacted, MAX_PROMPT_PREVIEW_SCAN_CHARS)
+    : redacted
   let cleaned = stripTagBlocksLinear(bounded, {
     exactTags: CODEX_WRAPPER_TAGS,
     stripUnclosed: true,

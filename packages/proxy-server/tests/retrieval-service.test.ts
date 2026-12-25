@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'bun:test'
+import { MAX_RERANK_TURN_CHARS } from '@claude-memory/core'
 import type {
   DiscoveryRecord,
   EmbeddingClient,
@@ -1360,6 +1361,9 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         embeddingDim: DIM
       })
       const callerKey = 'or-custom-caller-key-987654321'
+      const turnPadding = 'z'.repeat(MAX_RERANK_TURN_CHARS - 12)
+      const rerankPrompts: string[] = []
+      const embeddingQueries: string[] = []
       await adapters.store.insert({
         id: 'mem-secret-1',
         type: 'discovery',
@@ -1376,11 +1380,13 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       const embedder: EmbeddingClient = {
         dimensions: DIM,
         async embed(texts) {
+          embeddingQueries.push(...texts)
           return texts.map(() => new Float32Array(vec))
         }
       }
       const llm: LlmTransport = {
-        async complete() {
+        async complete(req) {
+          rerankPrompts.push(String(req.messages[0]!.content))
           return {
             toolUse: {
               name: 'emit_reranked_memories',
@@ -1407,7 +1413,7 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
         sessionId: 'sess-no-extract',
         provider: 'anthropic',
         project: 'repo:priv',
-        prompt: 'Sensitive prompt that must not be stored when autoExtract is off',
+        prompt: `Sensitive prompt including PGPASSWORD=${callerKey} when autoExtract is off`,
         turns: [{ user: 'Prior private user msg', assistant: 'Prior private reply' }]
       })
       expect(noCapRes.status).toBe('no_matches')
@@ -1415,6 +1421,8 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       const capStore = new SqliteRerankCaptureStore({ namespace: 'ret_priv_ns', dbPool: pool })
       expect(telStore.listRecent(10)).toHaveLength(1)
       expect(capStore.listRecent(10)).toHaveLength(0)
+      expect(embeddingQueries.at(-1)).not.toContain(callerKey)
+      expect(rerankPrompts.at(-1)).toContain('PGPASSWORD=[REDACTED]')
 
       // 2. autoExtract: true -> secrets redacted from prompt/turns/candidates/briefCheck, paths & newlines preserved, redacted: true
       adapters.settingsStore.saveSettings({ autoExtract: true, autoInject: true })
@@ -1433,7 +1441,8 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
           {
             user: 'Passed sk-ant-turn-user-secret123456',
             assistant: 'Got Authorization: Bearer turn-asst-secret-789'
-          }
+          },
+          { user: `${turnPadding} ${callerKey}` }
         ]
       })
       const captures = capStore.listRecent(10)
@@ -1453,8 +1462,17 @@ describe('retrieval-service.ts — Stage-0/1/2 retrieval & telemetry', () => {
       expect(serialized).not.toContain('sk-or-v1-secretcandidate999')
       expect(serialized).not.toContain('cand-bearer-tok-123')
       expect(payload.redacted).toBe(true)
+      expect(payload.turns[1]!.user).toBe(`${turnPadding} [REDACTED]`)
+      const outboundRerank = rerankPrompts.at(-1)!
+      expect(outboundRerank).toContain(payload.turns[1]!.user)
+      expect(outboundRerank).toContain(payload.candidates[0]!.summary)
+      for (const secret of [callerKey, 'prompt-bearer-secret-456', 'sk-ant-turn-user-secret123456',
+        'turn-asst-secret-789', 'sk-or-v1-secretcandidate999', 'cand-bearer-tok-123']) {
+        expect(outboundRerank).not.toContain(secret)
+        expect(embeddingQueries.at(-1)).not.toContain(secret)
+      }
       // Multiline structure and host paths are preserved for offline replay fidelity
-      expect(payload.prompt).toContain('/mnt/Programming/ai-proxy/src/proxy.ts\nUse key [REDACTED] and [REDACTED]')
+      expect(payload.prompt).toContain('/mnt/Programming/ai-proxy/src/proxy.ts\nUse key [REDACTED] and Bearer [REDACTED]')
       expect(payload.candidates[0]?.summary).toContain('/mnt/Programming/ai-proxy/src/proxy.ts')
     } finally {
       pool.closeAll()

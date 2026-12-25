@@ -406,6 +406,7 @@ export {
   withTimeout,
   type TimeoutResult
 } from './shared.js'
+export { redactSecrets, redactSecretValues } from './secret-redaction.js'
 
 export {
   buildEmbeddingInput,

@@ -4,6 +4,7 @@ import {
   HOUR_MS,
   formatTranscript,
   rateInjectedMemoriesCore,
+  redactSecrets,
   systemClock,
   truncateTextWithMarker,
   withTimeout,
@@ -141,17 +142,19 @@ interface HelpfulRatingPrompt {
 }
 
 function clipHelpfulRatingEvent(event: CoreTranscriptEvent): CoreTranscriptEvent {
-  if (!('text' in event) || event.text.length <= HELPFUL_RATING_TEXT_EVENT_CHARS) return event
+  if (!('text' in event)) return event
+  const text = redactSecrets(event.text)
+  if (text.length <= HELPFUL_RATING_TEXT_EVENT_CHARS) return { ...event, text }
   return {
     ...event,
-    text: truncateTextWithMarker(event.text, HELPFUL_RATING_TEXT_EVENT_CHARS, {
+    text: truncateTextWithMarker(text, HELPFUL_RATING_TEXT_EVENT_CHARS, {
       tailLength: HELPFUL_RATING_TEXT_EVENT_CHARS / 2
     })
   }
 }
 
 function normalizePromptForMatch(text: string): string {
-  return text.replace(/\s+/g, ' ').trim()
+  return redactSecrets(text).replace(/\s+/g, ' ').trim()
 }
 
 function selectHelpfulRatingCandidates<T extends { injectedAt: number }>(
@@ -271,8 +274,8 @@ const defaultIds: IdGenerator = {
 
 const defaultLogger: SessionObserverLogger = {
   info: () => {},
-  warn: (msg) => console.warn(`[proxy-server:observer] ${msg}`),
-  error: (msg, meta) => console.error(`[proxy-server:observer] ${msg}`, meta ?? '')
+  warn: (msg) => console.warn(`[proxy-server:observer] ${redactSecrets(msg)}`),
+  error: (msg, meta) => console.error(`[proxy-server:observer] ${redactSecrets(msg)}`, meta ?? '')
 }
 
 function makeAbortError(signal: AbortSignal): Error {

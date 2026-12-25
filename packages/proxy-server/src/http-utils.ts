@@ -1,3 +1,5 @@
+import { redactSecrets } from '@claude-memory/core'
+
 export class BodyTooLargeError extends Error {
   readonly maxBytes: number
 
@@ -97,33 +99,8 @@ export async function readUtf8WithLimit(req: Request, maxBytes: number): Promise
   return new TextDecoder().decode(bytes)
 }
 
-const SECRET_TOKEN_RE =
-  /\b(?:sk-[a-zA-Z0-9_-]{8,}|Bearer\s+[^\s,;'"`]+|Basic\s+[A-Za-z0-9+/=]{12,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})/gi
-const SECRET_HEADER_RE =
-  /\b(x-api-key|x-memory-internal-secret|x-memory-openrouter-key|x-ai-proxy-internal-secret)(\s*[:=]\s*)[^\s,;'"`]+/gi
 const ABS_PATH_RE = /(?:\/(?:home|opt|var|tmp|etc|srv|root|Users|run)\/[^\s"'`):,]+|[A-Za-z]:\\[^\s"'`):,]+)/g
 const SQLITE_INTERNAL_RE = /\bSQLITE_[A-Z_]+\b/i
-
-/**
- * Redacts explicit caller secrets and common credential patterns while preserving
- * multiline structure and file paths (suitable for replay captures).
- */
-export function redactSecretsInText(
-  text: string,
-  secrets: Array<string | undefined> = []
-): { text: string; redacted: boolean } {
-  let out = text
-  for (const secret of secrets) {
-    if (!secret) continue
-    const trimmed = secret.trim()
-    if (!trimmed) continue
-    out = out.split(trimmed).join('[REDACTED]')
-  }
-  out = out
-    .replace(SECRET_TOKEN_RE, '[REDACTED]')
-    .replace(SECRET_HEADER_RE, '$1$2[REDACTED]')
-  return { text: out, redacted: out !== text }
-}
 
 export function sanitizeClientErrorMessage(
   error: unknown,
@@ -131,16 +108,14 @@ export function sanitizeClientErrorMessage(
   fallback = 'Internal storage error'
 ): string {
   const raw = error instanceof Error ? error.message : String(error ?? '')
-  const singleLine = raw.split(/\r?\n/, 1)[0]?.trim() ?? ''
+  const singleLine = redactSecrets(raw, secrets).split(/\r?\n/, 1)[0]?.trim() ?? ''
   if (!singleLine) return fallback
 
   if (SQLITE_INTERNAL_RE.test(singleLine) || /\bdatabase is locked\b/i.test(singleLine)) {
     return 'Storage operation failed'
   }
 
-  const sanitized = redactSecretsInText(singleLine, secrets).text
-    .replace(ABS_PATH_RE, '[path]')
-    .trim()
+  const sanitized = singleLine.replace(ABS_PATH_RE, '[path]').trim()
 
   if (!sanitized) return fallback
   return sanitized.length > 300 ? `${sanitized.slice(0, 297)}...` : sanitized

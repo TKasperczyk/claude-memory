@@ -7,6 +7,7 @@ import {
   formatPortableProjectLabel,
   isTrivialPrompt,
   normalizePortableProject,
+  redactSecrets,
   retrieveContextCore,
   systemClock,
   type Clock,
@@ -26,7 +27,7 @@ import {
   type TranscriptContextTurn
 } from '@claude-memory/core'
 import { validateNamespace, type NamespaceDbPool } from './db.js'
-import { redactSecretsInText, sanitizeClientErrorMessage } from './http-utils.js'
+import { sanitizeClientErrorMessage } from './http-utils.js'
 import {
   SqliteRerankCaptureStore,
   SqliteRetrievalTelemetryStore,
@@ -50,13 +51,13 @@ const MAX_REASON_CHARS = 200
 
 function sanitizeRerankCapturePayload(
   capture: RerankCaptureData,
-  secrets: Array<string | undefined>
+  secrets: readonly (string | undefined)[]
 ): RerankCaptureData {
   let redacted = Boolean(capture.redacted)
   const clean = (value: string): string => {
-    const res = redactSecretsInText(value, secrets)
-    if (res.redacted) redacted = true
-    return res.text
+    const cleaned = redactSecrets(value, secrets)
+    if (cleaned !== value) redacted = true
+    return cleaned
   }
   const cleanOptional = (value: string | undefined, maxChars?: number): string | undefined => {
     if (!value) return undefined
@@ -65,22 +66,8 @@ function sanitizeRerankCapturePayload(
   }
   const cleanBriefCheck = cleanOptional(capture.briefCheck, MAX_REASON_CHARS)
   const cleanAbstainReason = cleanOptional(capture.abstainReason, MAX_REASON_CHARS)
-  const cleanProject = cleanOptional(capture.project)
-  const cleanProjectLabel = cleanOptional(capture.projectLabel)
   return {
     ...capture,
-    prompt: clean(capture.prompt),
-    ...(cleanProject ? { project: cleanProject } : {}),
-    ...(cleanProjectLabel ? { projectLabel: cleanProjectLabel } : {}),
-    turns: capture.turns.map(turn => ({
-      user: clean(turn.user),
-      ...(turn.assistant ? { assistant: clean(turn.assistant) } : {})
-    })),
-    candidates: capture.candidates.map(candidate => ({
-      ...candidate,
-      provenance: clean(candidate.provenance),
-      summary: clean(candidate.summary)
-    })),
     ...(cleanBriefCheck ? { briefCheck: cleanBriefCheck } : {}),
     ...(cleanAbstainReason ? { abstainReason: cleanAbstainReason } : {}),
     ...(redacted ? { redacted: true } : {})
@@ -527,6 +514,7 @@ export async function runPromptRetrieval(
   const compactionEpoch = Math.max(0, Math.trunc(params.compactionEpoch ?? 0))
   const harness = wireProviderToHarnessLabel(params.provider)
   const signals = extractSignalsFromPrompt(params.prompt)
+  const redactionSecrets = [params.openRouterApiKey]
   let result
   try {
     result = await retrieveContextCore(
@@ -553,6 +541,7 @@ export async function runPromptRetrieval(
         ...(harness ? { harness } : {}),
         turns: params.turns,
         ...(persisted.autoExtract ? { captureRerank: true } : {}),
+        redactionSecrets,
         ...(params.signal ? { signal: params.signal } : {}),
         ...(effectiveDeadlineMs !== undefined
           ? {
@@ -600,7 +589,7 @@ export async function runPromptRetrieval(
     }
     const errorReason = sanitizeClientErrorMessage(
       error,
-      [params.openRouterApiKey],
+      redactionSecrets,
       'retrieval_error'
     ).slice(0, MAX_REASON_CHARS)
     const durationMs = recordTelemetrySafe('error', {
@@ -625,10 +614,9 @@ export async function runPromptRetrieval(
     const capture = result.rerankCapture
     if (!persisted.autoExtract || !capture || params.signal?.aborted) return
     try {
-      const secrets = [params.openRouterApiKey]
-      const cleanPayload = sanitizeRerankCapturePayload(capture, secrets)
+      const cleanPayload = sanitizeRerankCapturePayload(capture, redactionSecrets)
       const cleanColumnProject = cleanPayload.project
-        ?? (project ? redactSecretsInText(project, secrets).text : undefined)
+        ?? (project ? redactSecrets(project, redactionSecrets) : undefined)
       rerankCaptureStore.record({
         timestamp: clock.now(),
         ...(params.sessionId ? { sessionId: params.sessionId } : {}),

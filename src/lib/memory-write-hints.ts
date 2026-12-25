@@ -3,7 +3,8 @@ import { safeJsonStringify } from './json.js'
 import {
   asInteger,
   asTrimmedString,
-  isPlainObject
+  isPlainObject,
+  redactSecrets
 } from '@claude-memory/core'
 import {
   sanitizeSessionId,
@@ -35,16 +36,17 @@ type NativeMemoryMetadata = {
   nativeMemoryType?: string
 }
 
-function boundedString(value: unknown, maxChars: number): string | undefined {
+function boundedString(value: unknown, maxChars: number, redact = false): string | undefined {
   const normalized = asTrimmedString(value)
-  return normalized ? truncateText(normalized, maxChars) : undefined
+  return normalized ? truncateText(redact ? redactSecrets(normalized) : normalized, maxChars) : undefined
 }
 
 function boundContent(value: string): { content: string; contentTruncated?: true } {
-  if (value.length <= CONTENT_MAX_CHARS) return { content: value }
+  const content = redactSecrets(value)
+  if (content.length <= CONTENT_MAX_CHARS) return { content }
   const helperLimit = CONTENT_MAX_CHARS - CONTENT_TRUNCATION_MARKER.length
   return {
-    content: truncateTextWithMarker(value, helperLimit, {
+    content: truncateTextWithMarker(content, helperLimit, {
       tailLength: CONTENT_TAIL_CHARS,
       marker: CONTENT_TRUNCATION_MARKER
     }),
@@ -99,12 +101,11 @@ function readNativeMemoryMetadata(toolInput: unknown, content: string | undefine
 
   const metadata = isPlainObject(toolInput.metadata) ? toolInput.metadata : undefined
   return {
-    name: boundedString(toolInput.name, NAME_MAX_CHARS)
-      ?? boundedString(frontmatter.name, NAME_MAX_CHARS)
-      ?? boundedString(toolInput.path, NAME_MAX_CHARS)
-      ?? boundedString(toolInput.file_path, NAME_MAX_CHARS),
-    description: boundedString(toolInput.description, DESCRIPTION_MAX_CHARS)
-      ?? boundedString(frontmatter.description, DESCRIPTION_MAX_CHARS),
+    name: asTrimmedString(toolInput.name)
+      ?? frontmatter.name
+      ?? asTrimmedString(toolInput.path)
+      ?? asTrimmedString(toolInput.file_path),
+    description: asTrimmedString(toolInput.description) ?? frontmatter.description,
     nativeMemoryType: boundedString(metadata?.type, NATIVE_TYPE_MAX_CHARS)
       ?? boundedString(toolInput.nativeMemoryType, NATIVE_TYPE_MAX_CHARS)
       ?? boundedString(toolInput.type, NATIVE_TYPE_MAX_CHARS)
@@ -116,10 +117,10 @@ export function coerceMemoryWriteHintEvent(value: unknown): MemoryWriteHintEvent
   if (!isPlainObject(value)) return null
   const sessionId = boundedString(value.sessionId, SESSION_ID_MAX_CHARS)
   const timestamp = asInteger(value.timestamp)
-  const name = boundedString(value.name, NAME_MAX_CHARS)
+  const name = boundedString(value.name, NAME_MAX_CHARS, true)
   if (!sessionId || timestamp === null || timestamp < 0 || timestamp > MAX_DATE_TIMESTAMP || !name) return null
 
-  const description = boundedString(value.description, DESCRIPTION_MAX_CHARS)
+  const description = boundedString(value.description, DESCRIPTION_MAX_CHARS, true)
   const nativeMemoryType = boundedString(value.nativeMemoryType, NATIVE_TYPE_MAX_CHARS)
   const toolUseId = boundedString(value.toolUseId, TOOL_USE_ID_MAX_CHARS)
   const rawContent = typeof value.content === 'string' ? value.content : undefined

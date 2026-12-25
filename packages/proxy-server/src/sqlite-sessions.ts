@@ -14,6 +14,8 @@ import {
   isPlainObject,
   isStandaloneVardePeerMessage,
   normalizePortableProject,
+  redactSecretValues,
+  redactSecrets,
   stripStandaloneWrappersForView,
   systemClock,
   type Clock,
@@ -231,7 +233,7 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
         anchorKey: row.anchor_key,
         anchorKind: row.anchor_kind === 'failure' ? 'failure' : 'prompt',
         occurrenceIdx: row.occurrence_idx,
-        injectedText: row.injected_text,
+        injectedText: redactSecrets(row.injected_text),
         memoryIds: parseStringIdsArraySafe(row.memory_ids_json),
         createdAt: row.created_at,
         previousResponseId: row.previous_response_id ?? null
@@ -380,6 +382,7 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
       const now = clampSafeInt(params.nowMs, 0)
       const safeEpoch = clampSafeNonNegativeInt(params.epoch, 0)
       const safeOcc = clampSafeNonNegativeInt(params.occurrenceIdx, 0)
+      const injectedText = redactSecrets(params.injectedText)
       const cleanProject = params.project && params.project.trim() ? params.project.trim() : null
       const cleanCwd = params.cwd && params.cwd.trim() ? params.cwd.trim() : null
       const hasProgressBytes = params.progressBytes !== undefined
@@ -402,7 +405,7 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
             }))
           : params.memoryIds.map(id => ({
               id,
-              snippet: params.injectedText,
+              snippet: injectedText,
               injectedAt: now
             }))
 
@@ -417,7 +420,7 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
           params.anchorKey,
           params.anchorKind === 'failure' ? 'failure' : 'prompt',
           safeOcc,
-          params.injectedText,
+          injectedText,
           JSON.stringify(params.memoryIds),
           safeEpoch,
           params.previousResponseId ?? null,
@@ -435,7 +438,7 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
             inserted: false,
             injectedCount: 0,
             existing: winner && {
-              injectedText: winner.injected_text,
+              injectedText: redactSecrets(winner.injected_text),
               memoryIds: parseStringIdsArraySafe(winner.memory_ids_json)
             }
           } as const
@@ -509,7 +512,7 @@ export function createSqliteSessionInjectionRepo(): SessionInjectionRepo {
           safeEpoch,
           nextRetrievalVersion,
           nextRecentIdsJson,
-          JSON.stringify(mergedMemories),
+          JSON.stringify(redactSecretValues(mergedMemories)),
           updateProgressInt
         )
 
@@ -1107,6 +1110,7 @@ export class SqliteSessionObserverStore {
     const cleanProject = params.project && params.project.trim() ? params.project.trim() : null
     const cleanCwd = params.cwd && params.cwd.trim() ? params.cwd.trim() : null
     const clearStaleProject = cleanProject === null && cleanCwd !== null && isCatchAllDirectory(cleanCwd)
+    const newEvents = redactSecretValues(params.events) as CoreTranscriptEvent[]
     let result: ObservedSessionState | null = null
 
     const tx = db.transaction(() => {
@@ -1119,9 +1123,10 @@ export class SqliteSessionObserverStore {
         )
         .get(params.sessionId, params.provider)
 
-      const mergedEvents = existing
-        ? [...parseTranscriptEventsArraySafe(existing.events_json), ...params.events]
-        : [...params.events]
+      const mergedEvents = [
+        ...parseTranscriptEventsArraySafe(existing?.events_json),
+        ...newEvents
+      ]
       const wmHighWater = existing ? existing.extracted_high_water : readWatermarkHighWater(db, params.sessionId, params.provider)
       const nextIngestedMsgCount = params.ingestCursor
         ? clampSafeNonNegativeInt(params.ingestCursor.msgCount, 0)
@@ -1487,7 +1492,7 @@ export class SqliteSessionObserverStore {
              rated_memory_ids_json = ?,
              rated_memory_count = ?
          WHERE session_id = ? AND provider = ?`,
-        JSON.stringify(updatedEntries),
+        JSON.stringify(redactSecretValues(updatedEntries)),
         JSON.stringify(Array.from(mergedRated)),
         nextRatedCount,
         sessionId,

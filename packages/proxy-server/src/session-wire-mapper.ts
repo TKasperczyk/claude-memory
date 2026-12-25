@@ -5,6 +5,7 @@ import {
   deriveUserPartsView,
   isPlainObject,
   normalizePortableProject,
+  redactSecrets,
   sha256Hex,
   stripStandaloneWrappersForView,
   type CoreToolCall,
@@ -248,10 +249,10 @@ export function computeAnthropicMessageHash(msg: unknown): string {
 export function computeCodexItemHash(item: unknown): string {
   if (!isPlainObject(item)) return sha256Hex('invalid')
   if (isCodexUserItem(item)) {
-    return sha256Hex(`user\0${extractCodexText(item.content).cleanText}`)
+    return sha256Hex(`user\0${redactSecrets(extractCodexText(item.content).cleanText)}`)
   }
   if (isCodexAssistantItem(item)) {
-    return sha256Hex(`assistant\0${extractCodexText(item.content).cleanText}`)
+    return sha256Hex(`assistant\0${redactSecrets(extractCodexText(item.content).cleanText)}`)
   }
   if (item.type === 'function_call' || item.type === 'custom_tool_call') {
     const callId = typeof item.call_id === 'string' ? item.call_id : ''
@@ -263,7 +264,7 @@ export function computeCodexItemHash(item: unknown): string {
     if (callId) {
       return sha256Hex(`output\0${item.type}\0${callId}`)
     }
-    const outText = extractCodexOutputText(item.output, { sanitize: true }).slice(0, 256)
+    const outText = redactSecrets(extractCodexOutputText(item.output, { sanitize: true })).slice(0, 256)
     return sha256Hex(`output\0${item.type}\0\0${outText}`)
   }
   const type = typeof item.type === 'string' ? item.type : ''

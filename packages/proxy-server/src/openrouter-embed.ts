@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_EMBEDDING_DIM,
+  redactSecrets,
   truncateAndNormalizeMrl,
   withTimeout,
   type EmbeddingClient,
@@ -53,11 +54,6 @@ interface OpenRouterEmbeddingItem {
 interface OpenRouterEmbeddingResponse {
   data?: unknown
   error?: { message?: unknown; code?: unknown }
-}
-
-function sanitizeSecret(message: string, secret?: string): string {
-  if (!secret || secret.length === 0) return message
-  return message.split(secret).join('[REDACTED]')
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
@@ -217,7 +213,7 @@ export function createOpenRouterEmbedder(
             })
           } catch (error) {
             const rawMsg = error instanceof Error ? error.message : String(error)
-            throw new Error(`OpenRouter embedding request failed: ${sanitizeSecret(rawMsg, apiKey)}`)
+            throw new Error(`OpenRouter embedding request failed: ${redactSecrets(rawMsg, [apiKey])}`)
           }
 
           if (signal.aborted) {
@@ -230,7 +226,7 @@ export function createOpenRouterEmbedder(
             try {
               const rawErr = await readResponseTextWithAbort(response, signal)
               if (rawErr) {
-                detail = `: ${sanitizeSecret(rawErr, apiKey).slice(0, 300)}`
+                detail = `: ${redactSecrets(rawErr, [apiKey]).slice(0, 300)}`
               }
             } catch (error) {
               if (signal.aborted) {
@@ -249,7 +245,7 @@ export function createOpenRouterEmbedder(
               throw error
             }
             const rawMsg = error instanceof Error ? error.message : String(error)
-            throw new Error(`OpenRouter embedding request failed: ${sanitizeSecret(rawMsg, apiKey)}`)
+            throw new Error(`OpenRouter embedding request failed: ${redactSecrets(rawMsg, [apiKey])}`)
           }
 
           let payload: OpenRouterEmbeddingResponse
@@ -257,12 +253,12 @@ export function createOpenRouterEmbedder(
             payload = JSON.parse(rawBody) as OpenRouterEmbeddingResponse
           } catch (error) {
             const rawMsg = error instanceof Error ? error.message : String(error)
-            throw new Error(`OpenRouter embedding response is not valid JSON: ${sanitizeSecret(rawMsg, apiKey)}`)
+            throw new Error(`OpenRouter embedding response is not valid JSON: ${redactSecrets(rawMsg, [apiKey])}`)
           }
 
           if (!Array.isArray(payload?.data)) {
             const apiErrMsg = typeof payload?.error?.message === 'string'
-              ? sanitizeSecret(payload.error.message, apiKey)
+              ? redactSecrets(payload.error.message, [apiKey])
               : 'missing data array'
             throw new Error(`Invalid OpenRouter embedding response: ${apiErrMsg}`)
           }
