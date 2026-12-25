@@ -8,6 +8,7 @@ import {
   isPlainObject,
   startOfDayUtc,
   systemClock,
+  isTeamRecordId,
   toDateKeyUtc,
   type ExtractionRecordSummary,
   type ExtractionRun,
@@ -922,20 +923,25 @@ export function getSessionDetail(params: GetSessionDetailParams): SessionDetailR
     )
     .all(sessionId, provider)
 
+  const teamIds = verdictRows.map(row => row.memory_id).filter(isTeamRecordId)
   const existingMemoryIds = verdictRows
-    .filter(row => row.m_id !== null)
+    .filter(row => row.m_id !== null && !isTeamRecordId(row.memory_id))
     .map(row => row.memory_id)
   const hydratedInjectedById = new Map<string, MemoryRecord>(
-    loadMemoryRecordsByIds(db, existingMemoryIds, nowMs).map(rec => [rec.id, rec])
+    [
+      ...loadMemoryRecordsByIds(db, existingMemoryIds, nowMs),
+      ...(teamIds.length ? params.teamStore?.loadSessionRecords(teamIds, nowMs) ?? [] : [])
+    ].map(rec => [rec.id, rec])
   )
 
   const injectedMemories: SessionInjectedMemoryItem[] = verdictRows.map(row => {
     const autoVerdict = normalizeNullableVerdict(row.auto_verdict)
     const userVerdict = normalizeNullableVerdict(row.user_verdict)
-    const exists = row.m_id !== null
-    const retrievalCount = row.m_retrieval_count ?? 0
-    const usageCount = row.m_usage_count ?? 0
-    const hydratedRecord = exists ? hydratedInjectedById.get(row.memory_id) : undefined
+    const team = isTeamRecordId(row.memory_id)
+    const hydratedRecord = hydratedInjectedById.get(row.memory_id)
+    const exists = team ? Boolean(hydratedRecord) : row.m_id !== null
+    const retrievalCount = hydratedRecord?.retrievalCount ?? row.m_retrieval_count ?? 0
+    const usageCount = hydratedRecord?.usageCount ?? row.m_usage_count ?? 0
     let title: string
     let details: string | null
     let snippet: string
@@ -953,14 +959,15 @@ export function getSessionDetail(params: GetSessionDetailParams): SessionDetailR
     }
     return {
       memoryId: row.memory_id,
-      type: normalizeRecordType(row.m_type ?? row.memory_type),
-      scope: normalizeNullableScope(row.m_scope),
-      project: normalizeNullableText(row.m_project),
+      ...(team ? { kind: 'team' as const, ...(hydratedRecord?.teamSource ? { teamSource: hydratedRecord.teamSource } : {}) } : {}),
+      type: hydratedRecord?.type ?? normalizeRecordType(row.m_type ?? row.memory_type),
+      scope: normalizeNullableScope(hydratedRecord?.scope ?? row.m_scope),
+      project: normalizeNullableText(hydratedRecord?.project ?? row.m_project),
       title,
       details,
       snippet,
       exists,
-      deprecated: exists ? (row.m_deprecated ?? 0) !== 0 : false,
+      deprecated: hydratedRecord?.deprecated ?? (exists && (row.m_deprecated ?? 0) !== 0),
       firstInjectedAt: row.first_injected_at,
       lastInjectedAt: row.last_injected_at,
       injectCount: clampSafeNonNegativeInt(row.inject_count, 1),

@@ -1,11 +1,16 @@
+import { CompositeRetrievalStore } from './composite-store.js'
+import type { TeamKnowledgeStore } from './team-store.js'
 import {
   applyMemoryUpdateCore,
   asRecordType,
   asScope,
   deprecateMemoryCore,
+  extractRepoProjectCandidates,
   extractSignalsFromPrompt,
   filterServerUserEditableSettings,
   isPlainObject,
+  isTeamRecord,
+  isTeamRecordId,
   mergeNearMisses,
   normalizePortableProject,
   restoreMemoryCore,
@@ -91,6 +96,7 @@ const EXTRACTION_STATUS_VALUES = new Set<ExtractionStatusFilter>([
 const RECORDS_SORT_VALUES = new Set<ListRecordsSort>(['recent', 'helpful', 'retrieved'])
 
 export interface HandleMeRouteContext {
+  teamStore?: TeamKnowledgeStore
   req: Request
   url: URL
   namespace: string
@@ -150,7 +156,7 @@ function formatMeSettings(
   }
 }
 
-function validatePathIdParam(
+export function validatePathIdParam(
   rawId: string,
   options: { decode?: boolean } = { decode: true }
 ): string | null {
@@ -198,7 +204,7 @@ function parseClampedIntQueryParam(
   return { ok: true, value: clamped }
 }
 
-function parsePage(
+export function parsePage(
   url: URL,
   options: { defaultLimit: number; maxLimit: number }
 ): { ok: true; limit: number; offset: number } | { ok: false; response: Response } {
@@ -320,13 +326,13 @@ function parseOptionalWireProvider(
   return { ok: false, message: 'Invalid provider parameter' }
 }
 
-async function readJsonObjectBody(
+export async function readJsonObjectBody(
   req: Request,
-  options: { allowEmpty?: boolean } = {}
+  options: { allowEmpty?: boolean; maxBytes?: number } = {}
 ): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: Response }> {
   let raw: string
   try {
-    raw = await readUtf8WithLimit(req, ME_MAX_BODY_BYTES)
+    raw = await readUtf8WithLimit(req, options.maxBytes ?? ME_MAX_BODY_BYTES)
   } catch (error) {
     if (error instanceof BodyTooLargeError) {
       return { ok: false, response: errorJson(413, error.message) }
@@ -370,7 +376,7 @@ function classifyReembedErrorStatus(error: unknown): 422 | 502 {
   return 502
 }
 
-function mapMeMutationFailure(
+export function mapMeMutationFailure(
   failure: MemoryMutationFailure,
   openRouterApiKey: string | undefined,
   fallbackStoreError = 'Failed to update record'
@@ -417,9 +423,13 @@ function combineNearMisses(...sources: Array<NearMissRecord[] | undefined>): Nea
   return Array.from(merged.values()).sort((a, b) => b.record.similarity - a.record.similarity)
 }
 
+function formatSimulateRecord(record: ScoredRecord['record']) {
+  return { ...formatMeRecordPayload(record), kind: isTeamRecord(record) ? 'team' : 'personal' }
+}
+
 function formatSimulateResult(item: ScoredRecord): Record<string, unknown> {
   return {
-    record: formatMeRecordPayload(item.record),
+    record: formatSimulateRecord(item.record),
     score: item.score,
     similarity: item.similarity,
     keywordMatch: item.keywordMatch,
@@ -430,7 +440,7 @@ function formatSimulateResult(item: ScoredRecord): Record<string, unknown> {
 function formatSimulateNearMiss(nearMiss: NearMissRecord): Record<string, unknown> {
   const scored = nearMiss.record
   return {
-    record: formatMeRecordPayload(scored.record),
+    record: formatSimulateRecord(scored.record),
     score: scored.score,
     similarity: scored.similarity,
     keywordMatch: scored.keywordMatch,
@@ -462,9 +472,17 @@ function sanitizeSimulateTelemetry(
 
 function handleGetStats(rt: MeRouteRuntime): Response {
   const stats = rt.adapters.store.getStats()
+  let teamActiveCount = 0
+  try {
+    teamActiveCount = rt.ctx.teamStore?.store.getStats().activeCount ?? 0
+  } catch (error) {
+    console.warn(`[proxy-server:team] Stats failed: ${sanitizeClientErrorMessage(error)}`)
+  }
   return noStoreJson(
     {
       ...stats,
+      teamEnabled: Boolean(rt.ctx.teamStore),
+      teamActiveCount,
       namespace: rt.namespace,
       serverHasOpenRouterKey: Boolean(rt.ctx.serverHasOpenRouterKey)
     },
@@ -560,6 +578,7 @@ function handleGetSessionDetail(rt: MeRouteRuntime): Response {
 
   const db = rt.ctx.dbPool.getDb(rt.namespace)
   const detail = getSessionDetail({
+    teamStore: rt.ctx.teamStore,
     db,
     namespace: rt.namespace,
     sessionId,
@@ -616,6 +635,22 @@ async function handlePostSessionVerdict(rt: MeRouteRuntime): Promise<Response> {
       return errorJson(404, result.message)
     }
     return errorJson(400, result.message)
+  }
+
+  if (isTeamRecordId(memoryId) && rt.ctx.teamStore) {
+    const teamStore = rt.ctx.teamStore
+    const now = rt.clock.now()
+    if (result.usageDelta) {
+      await teamStore.incrementCounters([{
+        id: memoryId, usageDelta: result.usageDelta, ...(result.usageDelta > 0 ? { lastUsed: now } : {})
+      }]).catch(error => console.warn(`[proxy-server:team] Verdict counter failed: ${sanitizeClientErrorMessage(error)}`))
+    }
+    const [record] = teamStore.loadSessionRecords([memoryId], now)
+    if (record) {
+      const retrievalCount = record.retrievalCount ?? 0
+      const usageCount = record.usageCount ?? 0
+      result.recordStats = { retrievalCount, usageCount, usageRatio: retrievalCount ? usageCount / retrievalCount : 0 }
+    }
   }
 
   return noStoreJson(result, 200)
@@ -761,7 +796,10 @@ async function handlePostSimulate(rt: MeRouteRuntime): Promise<Response> {
     minRerankBudgetMs: 500
   })
 
+  const composite = rt.ctx.teamStore
+    ? new CompositeRetrievalStore(rt.adapters.store, rt.ctx.teamStore.store) : undefined
   let resolvedProject: string | undefined
+  let linkedWorkspaces: string[] = []
   let onlySharedScopes = false
   if (rawProject.length > 0) {
     const normalized = normalizePortableProject(rawProject)
@@ -770,6 +808,15 @@ async function handlePostSimulate(rt: MeRouteRuntime): Promise<Response> {
       resolvedProject = distinctProjects.includes(rawProject) ? rawProject : normalized.project
     } else {
       onlySharedScopes = true
+    }
+  }
+
+  if (composite && onlySharedScopes) {
+    const mentioned = extractRepoProjectCandidates(prompt, { knownProjects: composite.listActiveRepoProjects() })
+    if (mentioned.length) {
+      resolvedProject = mentioned[0]
+      linkedWorkspaces = mentioned.slice(1)
+      onlySharedScopes = false
     }
   }
 
@@ -807,7 +854,7 @@ async function handlePostSimulate(rt: MeRouteRuntime): Promise<Response> {
         },
         project: resolvedProject,
         ancestorProjects: [],
-        linkedWorkspaces: [],
+        linkedWorkspaces,
         onlySharedScopes,
         skipSuppressionWriteback: true,
         diagnostic,
@@ -815,7 +862,7 @@ async function handlePostSimulate(rt: MeRouteRuntime): Promise<Response> {
         ...(rt.req.signal ? { signal: rt.req.signal } : {})
       },
       buildRetrievalCoreDeps({
-        store: rt.adapters.store,
+        store: composite ?? rt.adapters.store,
         embedder: trackingEmbedder,
         llm: rt.ctx.llm,
         clock: rt.clock
@@ -852,7 +899,7 @@ async function handlePostSimulate(rt: MeRouteRuntime): Promise<Response> {
         queryInfo: result.diagnostics?.search.queryInfo ?? null,
         telemetry: sanitizeSimulateTelemetry(result.telemetry, rt.effectiveOpenRouterApiKey),
         results: result.results.map(formatSimulateResult),
-        injectedRecords: result.injectedRecords.map(formatMeRecordPayload),
+        injectedRecords: result.injectedRecords.map(formatSimulateRecord),
         nearMisses: combinedNearMisses.map(formatSimulateNearMiss),
         context: result.context ?? null
       },
@@ -867,47 +914,57 @@ async function handlePostSimulate(rt: MeRouteRuntime): Promise<Response> {
   }
 }
 
-function handleListRecords(rt: MeRouteRuntime): Response {
-  const qParam = parseBoundedTextParam(rt.url, 'q', MAX_QUERY_Q_CHARS)
-  if (!qParam.ok) return qParam.response
+export function parseRecordListOptions(url: URL) {
+  const qParam = parseBoundedTextParam(url, 'q', MAX_QUERY_Q_CHARS)
+  if (!qParam.ok) return qParam
 
   let typeFilter: RecordType | undefined
-  const rawType = rt.url.searchParams.get('type')
+  const rawType = url.searchParams.get('type')
   if (rawType !== null && rawType.trim() !== '') {
     typeFilter = asRecordType(rawType.trim())
-    if (!typeFilter) return errorJson(400, 'Invalid type filter')
+    if (!typeFilter) return { ok: false as const, response: errorJson(400, 'Invalid type filter') }
   }
 
   let scopeFilter: RecordScope | undefined
-  const rawScope = rt.url.searchParams.get('scope')
+  const rawScope = url.searchParams.get('scope')
   if (rawScope !== null && rawScope.trim() !== '') {
     scopeFilter = asScope(rawScope.trim())
-    if (!scopeFilter) return errorJson(400, 'Invalid scope filter')
+    if (!scopeFilter) return { ok: false as const, response: errorJson(400, 'Invalid scope filter') }
   }
 
-  const projectParam = parseBoundedTextParam(rt.url, 'project', MAX_QUERY_PROJECT_CHARS)
-  if (!projectParam.ok) return projectParam.response
+  const projectParam = parseBoundedTextParam(url, 'project', MAX_QUERY_PROJECT_CHARS)
+  if (!projectParam.ok) return projectParam
 
-  const deprecatedParam = parseOptionalBoolQueryParam(rt.url, 'deprecated')
-  if (!deprecatedParam.ok) return deprecatedParam.response
+  const deprecatedParam = parseOptionalBoolQueryParam(url, 'deprecated')
+  if (!deprecatedParam.ok) return deprecatedParam
 
-  const sortParam = parseEnumParam(rt.url, 'sort', RECORDS_SORT_VALUES, 'Invalid sort parameter')
-  if (!sortParam.ok) return sortParam.response
+  const sortParam = parseEnumParam(url, 'sort', RECORDS_SORT_VALUES, 'Invalid sort parameter')
+  if (!sortParam.ok) return sortParam
 
-  const pageParam = parsePage(rt.url, { defaultLimit: 25, maxLimit: 100 })
-  if (!pageParam.ok) return pageParam.response
+  const pageParam = parsePage(url, { defaultLimit: 25, maxLimit: 100 })
+  if (!pageParam.ok) return pageParam
 
-  const page = rt.adapters.store.listRecordsPage({
-    q: qParam.value,
-    type: typeFilter,
-    scope: scopeFilter,
-    project: projectParam.value,
-    deprecated: deprecatedParam.value,
-    sort: sortParam.value,
-    limit: pageParam.limit,
-    offset: pageParam.offset
-  })
+  return {
+    ok: true as const,
+    options: {
+      q: qParam.value,
+      type: typeFilter,
+      scope: scopeFilter,
+      project: projectParam.value,
+      deprecated: deprecatedParam.value,
+      sort: sortParam.value,
+      limit: pageParam.limit,
+      offset: pageParam.offset
+    }
+  }
+}
 
+
+function handleListRecords(rt: MeRouteRuntime): Response {
+  const parsed = parseRecordListOptions(rt.url)
+  if (!parsed.ok) return parsed.response
+
+  const page = rt.adapters.store.listRecordsPage(parsed.options)
   return noStoreJson(
     {
       records: page.records.map(formatMeRecordPayload),

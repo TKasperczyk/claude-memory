@@ -35,6 +35,7 @@ export class ProxyConfigError extends Error {
 
 export interface ProxyServerConfig {
   dataDir: string
+  teamEnabled: boolean
   socketPath?: string
   socketMode: number
   host: string
@@ -352,6 +353,7 @@ export function loadProxyServerConfig(
 
   return {
     dataDir,
+    teamEnabled: parseOptionalStrictBoolean('MEMORY_TEAM_ENABLED', env.MEMORY_TEAM_ENABLED) ?? false,
     ...(socketPath ? { socketPath } : {}),
     socketMode,
     host,

@@ -9,6 +9,7 @@ import {
   type TranscriptContextProvider,
   type TranscriptContextTurn
 } from './ports.js'
+import { formatTeamSourceTitle, isTeamRecord } from './team-record.js'
 import { getRecordEvidenceTimestamp } from './records.js'
 import { truncateText, withTimeout } from './shared.js'
 import type { HybridSearchResult, MemoryRecord, TokenUsage } from './types.js'
@@ -34,6 +35,8 @@ You will receive:
 
 Your job:
 Select ONLY the 0 to MAX_RECORDS candidate indices that are genuinely, materially helpful for the current USER_PROMPT, ordered most helpful first.
+
+Team candidates are curated team documentation. Prefer applicable team procedures over generic personal workarounds, preserve personal local and environment details, and defer to current user instructions and live state over stale team documentation.
 
 Strict precision & abstention rules:
 1. Prefer abstaining (selectedIndices: []) over injecting tangential, generic, or loosely-related memories. Injecting noise degrades assistant performance.
@@ -216,6 +219,9 @@ export function formatCandidateProvenance(
           ? (defaultProjectLabel(record.project) || record.project)
           : 'project'
   const age = formatCompactAge(getRecordEvidenceTimestamp(record), nowMs)
+  if (isTeamRecord(record)) {
+    return ['team', formatTeamSourceTitle(record), scopeLabel, age].filter(Boolean).join(' | ')
+  }
   return age ? `${scopeLabel} | ${age}` : scopeLabel
 }
 

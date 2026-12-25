@@ -101,3 +101,19 @@ declare const Bun: {
     stop(closeActiveConnections?: boolean): void
   }
 }
+
+declare class HTMLRewriter {
+  on(selector: string, handler: {
+    element?(element: {
+      readonly tagName: string
+      readonly removed: boolean
+      getAttribute(name: string): string | null
+      remove(): void
+      onEndTag(handler: () => void): void
+    }): void
+  }): this
+  onDocument(handler: {
+    text?(text: { readonly text: string; readonly lastInTextNode: boolean }): void
+  }): this
+  transform(response: Response): Response
+}

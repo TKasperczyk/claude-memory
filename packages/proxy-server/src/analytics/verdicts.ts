@@ -1,5 +1,6 @@
 import {
   systemClock,
+  isTeamRecordId,
   type InjectedMemoryEntry,
   type MemoryCounterDelta
 } from '@claude-memory/core'
@@ -172,8 +173,9 @@ export function applyAutoSessionVerdicts(
     sessionCounts = syncSessionHistoryVerdictCounts(db, sessionId, provider)
     counterDeltas = deltas
 
-    if (counterDeltas.length > 0) {
-      utilityChangedIds = store.incrementCountersInTx(db, counterDeltas)
+    const personalDeltas = counterDeltas.filter(delta => !isTeamRecordId(delta.id))
+    if (personalDeltas.length > 0) {
+      utilityChangedIds = store.incrementCountersInTx(db, personalDeltas)
     }
   })
   tx.immediate()
@@ -182,9 +184,11 @@ export function applyAutoSessionVerdicts(
     store.refreshVectorCacheMetadataForActiveIds?.(db, utilityChangedIds)
   }
 
+  const teamUsageDeltas = counterDeltas.filter(delta => isTeamRecordId(delta.id))
   return {
     updatedCount,
-    usageDeltasApplied: counterDeltas.length,
+    usageDeltasApplied: counterDeltas.length - teamUsageDeltas.length,
+    ...(teamUsageDeltas.length ? { teamUsageDeltas } : {}),
     sessionCounts
   }
 }
@@ -314,7 +318,7 @@ export function setManualSessionVerdict(
       ratedCount: synced.ratedCount
     }
 
-    if (usageDelta !== 0) {
+    if (usageDelta !== 0 && !isTeamRecordId(memoryId)) {
       utilityChangedIds = store.incrementCountersInTx(db, [
         {
           id: memoryId,

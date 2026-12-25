@@ -27,6 +27,8 @@ import {
 } from './http-utils.js'
 import { createProxyOAuthLlmTransport } from './llm-transport.js'
 import { MaintenanceScheduler } from './maintenance-scheduler.js'
+import { TEAM_PROMOTE_PATH, TEAM_ROUTE_PREFIX, handleTeamRoute } from './team-handler.js'
+import { TeamKnowledgeStore } from './team-store.js'
 import { handleMcpRoute } from './mcp-handler.js'
 import { handleMeRoute, isKnownMeRoute } from './me-handler.js'
 import {
@@ -266,10 +268,20 @@ export function createSidecarServer(
       ? llm
       : undefined
 
+  const teamStore = config.teamEnabled ? new TeamKnowledgeStore({
+    dataDir: config.dataDir,
+    baseEmbedder,
+    llm: retrievalLlm,
+    vectorMaxBytes: config.vectorMaxBytes,
+    vectorIdleTtlMs: config.vectorIdleTtlMs,
+    clock
+  }) : undefined
+
   const apiKeyRegistry = new NamespaceApiKeyRegistry()
   let maintenanceScheduler!: MaintenanceScheduler
 
   const observer = new SessionObserver({
+    teamStore,
     dbPool,
     vectorCache,
     baseEmbedder,
@@ -520,6 +532,20 @@ export function createSidecarServer(
       return errorJson(403, 'Invalid internal secret')
     }
 
+    if (pathname.startsWith(TEAM_ROUTE_PREFIX)) {
+      if (!teamStore) return errorJson(404, 'Not found')
+      const rawNamespace = req.headers.get('x-memory-namespace')
+      let namespace: string | undefined
+      if (rawNamespace !== null || pathname === TEAM_PROMOTE_PATH) {
+        try {
+          namespace = validateNamespace(rawNamespace ?? '')
+        } catch (error) {
+          return errorJson(400, error instanceof InvalidNamespaceError ? error.message : 'Invalid X-Memory-Namespace')
+        }
+      }
+      return handleTeamRoute({ req, url, namespace, teamStore, dbPool, vectorCache, clock })
+    }
+
     const isNoticeAck = pathname === '/v1/memory/notices/ack'
     const isKnownRoute =
       pathname === '/v1/memory/prepare'
@@ -576,6 +602,7 @@ export function createSidecarServer(
 
     if (pathname === '/v1/memory/prepare') {
       return handlePrepareRoute({
+        teamStore,
         req,
         namespace,
         userId: resolvedKeys.userId,
@@ -594,6 +621,7 @@ export function createSidecarServer(
 
     if (pathname === '/v1/memory/mcp') {
       return handleMcpRoute({
+        teamStore,
         req,
         namespace,
         openRouterApiKey: resolvedKeys.callTimeKey,
@@ -605,6 +633,7 @@ export function createSidecarServer(
     }
 
     return handleMeRoute({
+      teamStore,
       req,
       url,
       namespace,
@@ -734,7 +763,8 @@ export function createSidecarServer(
           Promise.allSettled([
             drainInFlightRequests(),
             observer.stop(),
-            maintenanceScheduler.stop()
+            maintenanceScheduler.stop(),
+            teamStore?.stopExtraction()
           ]),
           shutdownTimeoutMs
         )
@@ -748,6 +778,7 @@ export function createSidecarServer(
         }
         bunServer = null
 
+        teamStore?.close()
         vectorCache.clear()
         dbPool.closeAll()
 

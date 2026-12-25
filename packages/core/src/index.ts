@@ -54,7 +54,9 @@ export type {
   NearMissRecord,
   OperationResult,
   ProcedureRecord,
+  RecordKind,
   RecordScope,
+  TeamSourceRef,
   RecordType,
   RecordVolatility,
   Relation,
@@ -522,6 +524,7 @@ export {
   buildRerankInputSnapshot,
   buildRerankTool,
   formatRerankUserPrompt,
+  formatCandidateProvenance,
   rerankRetrievedCandidatesCore,
   type RerankCandidatesRequest,
   type RerankCandidatesResult,
@@ -531,6 +534,7 @@ export {
 
 export {
   SHARED_SCOPE_MIN_SIMILARITY,
+  assignTieAwareDenseRanks,
   applyMMR,
   applyRecentlyInjectedSuppression,
   computeEmbeddingTimeoutMs,
@@ -772,3 +776,14 @@ export {
 } from './maintenance/runners/relations.js'
 
 export { runWarningSynthesisRunnerCore } from './maintenance/runners/warning-synthesis-runner.js'
+
+export { TEAM_RECORD_ID_PREFIX, isTeamRecord, isTeamRecordId } from './team-record.js'
+
+export {
+  chunkDocumentForExtraction,
+  extractDocumentRecordsCore,
+  normalizeTeamRecordInput,
+  type DocumentExtractionChunk,
+  type ExtractDocumentRecordsInput,
+  type TeamDraftRecord
+} from './document-extract.js'

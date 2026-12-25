@@ -1,3 +1,4 @@
+import type { TeamKnowledgeStore } from './team-store.js'
 import {
   DAY_MS,
   HOUR_MS,
@@ -91,6 +92,7 @@ const MID_SESSION_GUIDANCE = 'This session is ongoing. Credit a memory only for 
 export type SessionObserverLogger = SessionExtractorLogger
 
 export interface SessionObserverOptions {
+  teamStore?: TeamKnowledgeStore
   dbPool: NamespaceDbPool
   vectorCache: VectorIndexCache
   baseEmbedder: EmbeddingClient
@@ -337,6 +339,7 @@ async function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal):
 }
 
 export class SessionObserver {
+  private readonly teamStore?: TeamKnowledgeStore
   private readonly dbPool: NamespaceDbPool
   private readonly vectorCache: VectorIndexCache
   private readonly baseEmbedder: EmbeddingClient
@@ -385,6 +388,7 @@ export class SessionObserver {
   private stopped = false
 
   constructor(options: SessionObserverOptions) {
+    this.teamStore = options.teamStore
     this.dbPool = options.dbPool
     this.vectorCache = options.vectorCache
     this.baseEmbedder = options.baseEmbedder
@@ -931,7 +935,8 @@ export class SessionObserver {
       // part of the set it describes, avoiding duplicate credit in the notice.
       const summary = helpfulIds.size === rawHelpfulIds.size ? rating.helpfulSummary : undefined
 
-      writeSessionUsefulness({
+      await writeSessionUsefulness({
+        teamStore: this.teamStore,
         db: dbPool.getDb(namespace),
         store: adapters.store,
         observerStore,
@@ -1601,6 +1606,7 @@ export class SessionObserver {
     )
     try {
       return await extractSessionDelta({
+        teamStore: this.teamStore,
         namespace,
         sessionId,
         reason,

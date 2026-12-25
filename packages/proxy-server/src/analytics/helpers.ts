@@ -3,6 +3,7 @@ import {
   getRecordCreatedTimestamp,
   getRecordSummary,
   getRunStatus,
+  isTeamRecord,
   stripRecordEmbedding,
   stripVardeWrappersForPreview,
   type ExtractionRun,
@@ -308,6 +309,7 @@ export function formatMeRecordPayload(record: MemoryRecord): MeRecordPayload {
   const readable = formatReadableMemory(record)
   return {
     ...clean,
+    ...(isTeamRecord(record) ? { kind: 'team' } : {}),
     title: readable.title,
     details: readable.details,
     createdAt: getRecordCreatedTimestamp(clean) ?? 0,

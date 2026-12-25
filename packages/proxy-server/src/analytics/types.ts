@@ -1,3 +1,5 @@
+import type { TeamKnowledgeStore } from '../team-store.js'
+import type { TeamSourceRef } from '@claude-memory/core'
 import type { Database } from 'bun:sqlite'
 import type {
   ExtractionFailure,
@@ -64,6 +66,8 @@ export interface SessionInjectionEventItem {
 }
 
 export interface SessionInjectedMemoryItem {
+  kind?: 'team'
+  teamSource?: TeamSourceRef
   memoryId: string
   type: RecordType
   scope: RecordScope | null
@@ -178,6 +182,7 @@ export interface SessionExtractedRecordItem {
 }
 
 export interface GetSessionDetailParams {
+  teamStore?: Pick<TeamKnowledgeStore, 'loadSessionRecords'>
   db: Database
   namespace: string
   sessionId: string
@@ -253,6 +258,7 @@ export interface ApplyAutoSessionVerdictsParams {
 }
 
 export interface ApplyAutoSessionVerdictsResult {
+  teamUsageDeltas?: MemoryCounterDelta[]
   updatedCount: number
   usageDeltasApplied: number
   sessionCounts: {

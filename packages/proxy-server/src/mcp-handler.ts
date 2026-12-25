@@ -1,3 +1,5 @@
+import { CompositeRetrievalStore } from './composite-store.js'
+import type { TeamKnowledgeStore } from './team-store.js'
 import {
   applyMemoryUpdateCore,
   asRecordType,
@@ -6,6 +8,7 @@ import {
   formatRecordForTool,
   formatSearchResultForTool,
   isPlainObject,
+  isTeamRecordId,
   normalizePortableProject,
   restoreMemoryCore,
   searchRankedCandidates,
@@ -50,6 +53,12 @@ export const SERVER_MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        kind: {
+          type: 'string',
+          enum: ['all', 'personal', 'team'],
+          default: 'all',
+          description: 'Which memory records to search.'
+        },
         query: { type: 'string', description: 'Search query text' },
         project: { type: 'string', description: 'Optional portable project identifier filter' },
         type: {
@@ -137,6 +146,7 @@ export const SERVER_MCP_TOOLS = [
 const ALLOWED_TOOL_NAMES = new Set<string>(SERVER_MCP_TOOLS.map(tool => tool.name))
 
 export interface HandleMcpRouteContext {
+  teamStore?: TeamKnowledgeStore
   req: Request
   namespace: string
   /** Pre-resolved OpenRouter API key supplied by the caller/dispatcher. */
@@ -239,11 +249,28 @@ async function handleToolCall(
     clock
   })
 
+  if (toolName !== 'search_memories' && typeof args.id === 'string' && isTeamRecordId(args.id.trim())) {
+    return { jsonrpc: '2.0', id, result: toolErrorResult('Team Knowledge records are read-only through MCP.') }
+  }
+
   if (toolName === 'search_memories') {
     if (typeof args.query !== 'string' || args.query.trim().length === 0) {
       return rpcError(id, -32602, 'Invalid params: query must be a non-empty string')
     }
     const query = args.query.trim()
+    const kind = args.kind === undefined ? 'all' : args.kind
+    if (kind !== 'all' && kind !== 'personal' && kind !== 'team') {
+      return rpcError(id, -32602, 'Invalid params: kind must be all, personal, or team')
+    }
+    const team = ctx.teamStore?.store
+    if (kind === 'team' && !team) {
+      return { jsonrpc: '2.0', id, result: {
+        content: [{ type: 'text', text: JSON.stringify({ records: [], total: 0 }) }]
+      } }
+    }
+    const store = kind === 'team' ? team! : kind === 'all' && team
+      ? new CompositeRetrievalStore(adapters.store, team)
+      : adapters.store
 
     let typeFilter: RecordType | undefined
     if (args.type !== undefined) {
@@ -315,12 +342,12 @@ async function handleToolCall(
         resultLimit: limit,
         signal: ctx.req.signal
       },
-      adapters.store
+      store
     )
 
     let results: HybridSearchResult[] = ranked.results
     if (results.length === 0) {
-      results = await adapters.store.bm25Search({
+      results = await store.bm25Search({
         query,
         project: projectPath,
         includeGlobal: Boolean(projectPath),

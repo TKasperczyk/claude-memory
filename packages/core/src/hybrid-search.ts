@@ -221,6 +221,7 @@ export function resolveHybridSearchConfig(
 export interface HybridKeywordCandidate {
   record: MemoryRecord
   bm25Score?: number
+  bm25Rank?: number
 }
 
 export interface HybridVectorCandidate {
@@ -310,6 +311,7 @@ export function fuseHybridSearchCandidates(
     similarity: number
     keywordMatch: boolean
     bm25Score?: number
+    bm25Rank?: number
   }
 
   const combined = new Map<string, CombinedEntry>()
@@ -329,6 +331,7 @@ export function fuseHybridSearchCandidates(
         similarity: entry.similarity,
         keywordMatch: entry.keywordMatch,
         ...(entry.bm25Score !== undefined ? { bm25Score: entry.bm25Score } : {}),
+        ...(entry.bm25Rank !== undefined ? { bm25Rank: entry.bm25Rank } : {}),
         score
       }
     }
@@ -357,7 +360,8 @@ export function fuseHybridSearchCandidates(
       record: hit.record,
       similarity: 0,
       keywordMatch: true,
-      ...(hit.bm25Score !== undefined ? { bm25Score: hit.bm25Score } : {})
+      ...(hit.bm25Score !== undefined ? { bm25Score: hit.bm25Score } : {}),
+      ...(hit.bm25Rank !== undefined ? { bm25Rank: hit.bm25Rank } : {})
     })
   }
 
@@ -422,7 +426,8 @@ export function fuseHybridSearchCandidates(
   scoredEntries.sort((a, b) => {
     if (b.scored.score !== a.scored.score) return b.scored.score - a.scored.score
     if (b.scored.similarity !== a.scored.similarity) return b.scored.similarity - a.scored.similarity
-    return b.utility - a.utility
+    if (b.utility !== a.utility) return b.utility - a.utility
+    return (a.scored.bm25Rank ?? Number.MAX_SAFE_INTEGER) - (b.scored.bm25Rank ?? Number.MAX_SAFE_INTEGER)
   })
 
   if (diagnostic && shouldApplyMinScore) {

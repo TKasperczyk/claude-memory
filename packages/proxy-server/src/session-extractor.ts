@@ -1,3 +1,4 @@
+import type { TeamKnowledgeStore } from './team-store.js'
 import {
   MAX_EARLIER_SESSION_RECORDS,
   addTokenUsage,
@@ -28,7 +29,8 @@ import {
   type HelpfulSummaryStyle,
   type IdGenerator,
   type LlmTransport,
-  type MemoryRecord
+  type MemoryRecord,
+  isTeamRecordId
 } from '@claude-memory/core'
 import { DatabasePoolClosedError, type NamespaceDbPool } from './db.js'
 import {
@@ -90,6 +92,7 @@ export interface ExtractionDeltaOutcome {
 }
 
 export interface ExtractSessionDeltaParams {
+  teamStore?: TeamKnowledgeStore
   namespace: string
   sessionId: string
   reason: FlushReason
@@ -111,27 +114,36 @@ export interface ExtractSessionDeltaParams {
   logger: SessionExtractorLogger
 }
 
-export function writeSessionUsefulness(params: Pick<
+export async function writeSessionUsefulness(params: Pick<
   ApplyAutoSessionVerdictsParams, 'db' | 'store' | 'helpfulIds' | 'ratedAt'
 > & {
   observerStore: SqliteSessionObserverStore
+  teamStore?: TeamKnowledgeStore
   session: Pick<ObservedSessionState, 'sessionId' | 'provider' | 'userId' | 'project' | 'cwd'>
   candidates: ApplyAutoSessionVerdictsParams['memories']
   helpfulSummary?: string
   allowNegatives?: boolean
   snapshotMemoryCount?: number
   logger: SessionExtractorLogger
-}): void {
+}): Promise<void> {
   const { db, store, observerStore, session, candidates, helpfulIds, helpfulSummary, ratedAt } = params
   const { sessionId, provider, project, cwd } = session
   const memories = params.allowNegatives ? candidates : candidates.filter(m => helpfulIds.has(m.id))
   if (memories.length === 0) return
 
-  applyAutoSessionVerdicts({ db, store, sessionId, provider, project, cwd, memories, helpfulIds, ratedAt })
+  const { teamUsageDeltas } = applyAutoSessionVerdicts({
+    db, store, sessionId, provider, project, cwd, memories, helpfulIds, ratedAt
+  })
+  if (teamUsageDeltas?.length) {
+    await params.teamStore?.incrementCounters(teamUsageDeltas).catch(error => {
+      params.logger.warn(`Failed to update team usefulness counters: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }
+  const personalHelpfulIds = new Set([...helpfulIds].filter(id => !isTeamRecordId(id)))
   const userId = normalizeNoticeUserId(session.userId)
-  if (helpfulIds.size > 0 && helpfulSummary && userId) {
+  if (personalHelpfulIds.size > 0 && helpfulSummary && userId) {
     try {
-      const idList = [...helpfulIds]
+      const idList = [...personalHelpfulIds]
       const placeholders = idList.map(() => '?').join(', ')
       const effectiveRows = db.query<{ memory_id: string }, (string | number)[]>(
         `SELECT memory_id FROM session_memory_verdicts
@@ -140,7 +152,7 @@ export function writeSessionUsefulness(params: Pick<
       ).all(sessionId, provider, ...idList)
       if (effectiveRows.length === idList.length
         && normalizeNoticeUserId(readSessionNoticeUserId(db, sessionId, provider)) === userId) {
-        enqueueHelpfulNotice(db, { userId, sessionId, provider, summary: helpfulSummary, helpfulIds, nowMs: ratedAt })
+        enqueueHelpfulNotice(db, { userId, sessionId, provider, summary: helpfulSummary, helpfulIds: personalHelpfulIds, nowMs: ratedAt })
       }
     } catch (error) {
       params.logger.warn(`Failed to enqueue helpful memory notice: ${error instanceof Error ? error.message : String(error)}`)
@@ -250,6 +262,7 @@ export async function extractSessionDelta(
 ): Promise<ExtractionDeltaOutcome> {
   const {
     namespace,
+    teamStore,
     sessionId,
     reason,
     provider,
@@ -321,13 +334,16 @@ export async function extractSessionDelta(
     }
     if (deltas.size > 0) {
       const now = clock.now()
-      await adapters.store.incrementCounters(
-        Array.from(deltas.entries()).map(([id, retrievalDelta]) => ({
-          id,
-          retrievalDelta,
-          lastRetrievedAt: now
-        }))
-      )
+      const updates = Array.from(deltas.entries()).map(([id, retrievalDelta]) => ({
+        id, retrievalDelta, lastRetrievedAt: now
+      }))
+      await adapters.store.incrementCounters(updates.filter(delta => !isTeamRecordId(delta.id)))
+      const teamUpdates = updates.filter(delta => isTeamRecordId(delta.id))
+      if (teamUpdates.length) {
+        await teamStore?.incrementCounters(teamUpdates).catch(error => {
+          logger.warn(`Failed to update team retrieval counters: ${error instanceof Error ? error.message : String(error)}`)
+        })
+      }
     }
     observerStore.markRetrievalCounted(sessionId, snapshotMemoryCount, effectiveProvider)
   }
@@ -701,7 +717,8 @@ export async function extractSessionDelta(
         const helpfulIds = new Set(
           rawHelpfulIds.filter(id => typeof id === 'string' && allowedIds.has(id))
         )
-        writeSessionUsefulness({
+        await writeSessionUsefulness({
+          teamStore,
           db: dbPool.getDb(namespace),
           store: adapters.store,
           observerStore,

@@ -32,7 +32,9 @@ import {
   type EmbeddingClient,
   type EmbeddingVector,
   type HybridKeywordCandidate,
+  type HybridSearchFusionInput,
   type HybridSearchParams,
+  type ResolvedHybridSearchConfig,
   type HybridSearchParamsBase,
   type HybridSearchParamsWithDiagnostic,
   type HybridSearchParamsWithoutDiagnostic,
@@ -280,6 +282,7 @@ export type ListRecordsSort = 'recent' | 'helpful' | 'retrieved'
 
 export interface ListRecordsPageOptions {
   q?: string
+  sourceId?: string
   type?: RecordType
   scope?: RecordScope
   project?: string
@@ -827,7 +830,7 @@ export class SqliteMemoryStore implements MemoryStore {
     return this.dbPool.getDb(this.namespace)
   }
 
-  private hydrateRow(row: StoredMemoryRow, includeEmbeddings: boolean): MemoryRecord | null {
+  protected hydrateRow(row: StoredMemoryRow, includeEmbeddings: boolean): MemoryRecord | null {
     return hydrateMemoryRowFromDb(row, this.clock.now(), {
       includeEmbeddings,
       embeddingDim: this.embeddingDim
@@ -1939,6 +1942,39 @@ export class SqliteMemoryStore implements MemoryStore {
       return searchCfg.diagnostic ? { qualified: [], nearMisses: [] } : []
     }
 
+    const candidates = await this.collectHybridCandidates(params, searchCfg)
+    return fuseHybridSearchCandidates({
+      ...candidates,
+      keywordLimit: searchCfg.keywordLimit,
+      limit,
+      vectorWeight: searchCfg.vectorWeight,
+      keywordWeight: searchCfg.keywordWeight,
+      minSimilarity: searchCfg.minSimilarity,
+      minScore: searchCfg.minScore,
+      usageRatioWeight: searchCfg.usageRatioWeight,
+      diagnostic: searchCfg.diagnostic
+    })
+  }
+
+  async resolveSearchEmbedding(
+    params: HybridSearchParams, config: ResolvedHybridSearchConfig
+  ): Promise<EmbeddingVector | undefined> {
+    if (params.embedding) return params.embedding
+    if (config.vectorWeight <= 0 || config.vectorLimit <= 0 || !config.trimmedQuery) return undefined
+    if (!this.embedder) {
+      throw new Error('EmbeddingClient is required for vector hybridSearch without params.embedding')
+    }
+    const [embedding] = await this.embedder.embed([config.trimmedQuery], {
+      apiKey: this.openRouterApiKey,
+      signal: params.signal
+    })
+    return embedding
+  }
+
+  async collectHybridCandidates(
+    params: HybridSearchParams, searchCfg: ResolvedHybridSearchConfig
+  ): Promise<Required<Pick<HybridSearchFusionInput, 'keywordBatches' | 'vectorCandidates' | 'belowThresholdVectorCandidates'>>> {
+    if (params.signal?.aborted) throw new Error('Search aborted')
     const keywordLimit = clampSafeNonNegativeInt(searchCfg.keywordLimit, 0)
     const vectorLimit = clampSafeNonNegativeInt(searchCfg.vectorLimit, 0)
     const perNeedleLimit = clampSafeNonNegativeInt(searchCfg.perNeedleLimit, 0)
@@ -1991,17 +2027,8 @@ export class SqliteMemoryStore implements MemoryStore {
         throw new Error('Search aborted')
       }
 
-      let queryVec: EmbeddingVector | undefined = params.embedding
-      if (!queryVec) {
-        if (!this.embedder) {
-          throw new Error('EmbeddingClient is required for vector hybridSearch without params.embedding')
-        }
-        const [embedded] = await this.embedder.embed([searchCfg.trimmedQuery], {
-          apiKey: this.openRouterApiKey,
-          signal: params.signal
-        })
-        queryVec = embedded
-      }
+      const queryVec = await this.resolveSearchEmbedding(params, searchCfg)
+      if (!queryVec) throw new Error('Missing search embedding')
 
       const tieEpsilon = 1e-6
       const activeKeywordWeight =
@@ -2067,19 +2094,7 @@ export class SqliteMemoryStore implements MemoryStore {
       }
     }
 
-    return fuseHybridSearchCandidates({
-      keywordBatches,
-      keywordLimit,
-      vectorCandidates,
-      belowThresholdVectorCandidates,
-      limit,
-      vectorWeight: searchCfg.vectorWeight,
-      keywordWeight: searchCfg.keywordWeight,
-      minSimilarity: searchCfg.minSimilarity,
-      minScore: searchCfg.minScore,
-      usageRatioWeight: searchCfg.usageRatioWeight,
-      diagnostic: searchCfg.diagnostic
-    })
+    return { keywordBatches, vectorCandidates, belowThresholdVectorCandidates }
   }
 
   getStats(): ExtendedMemoryStats {
@@ -2125,6 +2140,10 @@ export class SqliteMemoryStore implements MemoryStore {
       const pf = buildProjectFilterSql('m.project', trimmedProject)
       clauses.push(pf.clause)
       params.push(...pf.params)
+    }
+    if (options.sourceId !== undefined) {
+      clauses.push('EXISTS (SELECT 1 FROM team_source_records tsr WHERE tsr.source_id = ? AND tsr.memory_id = m.id)')
+      params.push(options.sourceId)
     }
     if (options.deprecated === true) {
       clauses.push('m.deprecated != 0')

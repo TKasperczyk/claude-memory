@@ -1,4 +1,14 @@
 export type RecordType = 'command' | 'error' | 'discovery' | 'procedure' | 'warning'
+export type RecordKind = 'personal' | 'team'
+
+export interface TeamSourceRef {
+  id: string
+  title: string
+  url?: string
+  section?: string
+  revision?: number
+}
+
 export type RecordScope = 'global' | 'environment' | 'project'
 export type RecordVolatility = 'stable' | 'evolving' | 'ephemeral'
 export type RelationKind = 'relates_to' | 'supersedes' | 'shares_entity'
@@ -15,6 +25,8 @@ export interface Relation {
 export interface BaseRecord {
   id: string
   type: RecordType
+  kind?: RecordKind
+  teamSource?: TeamSourceRef
   scope?: RecordScope
   timestamp?: number
   /** Initial persistence timestamp (ms). Never advances on edits, reconciliation, or synthesis. */
@@ -272,6 +284,8 @@ export interface SearchResult {
   similarity: number
   keywordMatch: boolean
   bm25Score?: number
+  /** Zero-based dense rank within the keyword index that produced this hit. */
+  bm25Rank?: number
   suppression?: SuppressionDiagnostic
   via?: {
     parentId: string

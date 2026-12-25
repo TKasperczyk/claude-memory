@@ -80,7 +80,7 @@ const UTILITY_NUDGE_WEIGHT = 0.005
 const SHARED_SCOPE_SIMILARITY_MARGIN = 0.10
 export const SHARED_SCOPE_MIN_SIMILARITY = 0.55
 
-function assignTieAwareDenseRanks<T>(
+export function assignTieAwareDenseRanks<T>(
   items: readonly T[],
   getScore: (item: T) => number
 ): number[] {
@@ -648,15 +648,25 @@ export async function runStage1Stage2Retrieval(args: {
   const vectorHitIds = new Set<string>()
 
   const upsertBm25 = (list: HybridSearchResult[], isSignal: boolean): void => {
-    const bm25Ranks = assignTieAwareDenseRanks(list, hit => hit.bm25Score ?? hit.score)
+    const sourceRanks = list.map(({ bm25Rank }) =>
+      bm25Rank !== undefined && Number.isFinite(bm25Rank) && bm25Rank >= 0 ? bm25Rank : undefined
+    )
+    const fallbackRanks = sourceRanks.some(rank => rank === undefined)
+      ? assignTieAwareDenseRanks(list, hit => hit.bm25Score ?? hit.score)
+      : []
     list.forEach((hit, idx) => {
-      const rank = bm25Ranks[idx]!
+      const { bm25Rank, ...result } = hit
+      const sourceRank = sourceRanks[idx]
+      const rank = sourceRank ?? fallbackRanks[idx]!
       const id = hit.record.id
       bm25HitIds.add(id)
       if (isSignal) signalBm25Ids.add(id)
       const existing = merged.get(id)
       if (existing) {
         existing.item.keywordMatch = true
+        if (sourceRank !== undefined) {
+          existing.item.bm25Rank = Math.min(existing.item.bm25Rank ?? sourceRank, sourceRank)
+        }
         if (hit.bm25Score !== undefined) {
           existing.item.bm25Score = Math.max(existing.item.bm25Score ?? 0, hit.bm25Score)
         }
@@ -664,7 +674,7 @@ export async function runStage1Stage2Retrieval(args: {
         existing.signalMatch = existing.signalMatch || isSignal
       } else {
         merged.set(id, {
-          item: { ...hit, keywordMatch: true },
+          item: { ...result, keywordMatch: true, ...(sourceRank !== undefined ? { bm25Rank: sourceRank } : {}) },
           bm25Rank: rank,
           signalMatch: isSignal,
           smoothedUtility: 0,
@@ -777,6 +787,7 @@ export async function runStage1Stage2Retrieval(args: {
       if (b.fusionScore !== a.fusionScore) return b.fusionScore - a.fusionScore
       if (b.smoothedUtility !== a.smoothedUtility) return b.smoothedUtility - a.smoothedUtility
       if (b.item.similarity !== a.item.similarity) return b.item.similarity - a.item.similarity
+      if (a.item.bm25Rank !== undefined || b.item.bm25Rank !== undefined) return 0
       return (b.item.bm25Score ?? 0) - (a.item.bm25Score ?? 0)
     })
   const stage1Candidates = stage1Sorted.map(entry => entry.item)

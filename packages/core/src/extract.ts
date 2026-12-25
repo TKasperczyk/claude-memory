@@ -75,7 +75,7 @@ export interface ExtractionContext {
   observedProjects?: string[]
 }
 
-function defaultNextId(): string {
+export function defaultNextId(): string {
   const randomUuid = globalThis.crypto?.randomUUID
   if (typeof randomUuid === 'function') {
     return randomUuid.call(globalThis.crypto)
@@ -1547,7 +1547,7 @@ export function coerceExtractionResult(
   return records
 }
 
-function coerceRecordFields(
+export function coerceRecordFields(
   input: Record<string, unknown>,
   context: ExtractionContext,
   ids: IdGenerator,

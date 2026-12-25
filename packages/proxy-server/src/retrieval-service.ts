@@ -1,3 +1,5 @@
+import { CompositeRetrievalStore } from './composite-store.js'
+import type { TeamKnowledgeStore } from './team-store.js'
 import {
   SERVER_CONTEXT_PREAMBLE,
   extractRepoProjectCandidates,
@@ -134,6 +136,7 @@ export function createScopedEmbedder(
 }
 
 export interface RunPromptRetrievalParams {
+  teamStore?: TeamKnowledgeStore
   namespace: string
   dbPool: NamespaceDbPool
   vectorCache: VectorIndexCache
@@ -464,7 +467,8 @@ export async function runPromptRetrieval(
     }
   }
 
-  if (!adapters.store.hasActiveRecords()) {
+  const store = params.teamStore ? new CompositeRetrievalStore(adapters.store, params.teamStore.store) : adapters.store
+  if (!store.hasActiveRecords()) {
     const durationMs = recordTelemetrySafe('no_matches', {
       pipeline: 'short-circuit',
       abstainReason: 'empty_store'
@@ -506,7 +510,7 @@ export async function runPromptRetrieval(
   // repos the prompt explicitly names so their project memories are reachable.
   if (!project && onlySharedScopes) {
     const mentioned = extractRepoProjectCandidates(params.prompt, {
-      knownProjects: adapters.store.listActiveRepoProjects()
+      knownProjects: store.listActiveRepoProjects()
     })
     if (mentioned.length > 0) {
       project = mentioned[0]
@@ -564,7 +568,7 @@ export async function runPromptRetrieval(
           : {})
       },
       buildRetrievalCoreDeps({
-        store: adapters.store,
+        store,
         embedder: scopedEmbedder,
         llm: params.llm,
         clock,

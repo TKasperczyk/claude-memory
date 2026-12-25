@@ -1,3 +1,4 @@
+import { formatTeamSourceTitle, isTeamRecord } from './team-record.js'
 import { buildExclusionReason } from './diagnostics.js'
 import { getRecordTextGroups } from './record-fields.js'
 import { getRecordCreatedTimestamp, getRecordEvidenceTimestamp } from './records.js'
@@ -436,13 +437,16 @@ export function formatProvenanceLabel(
   return 'project'
 }
 
-function formatProvenanceBracket(
+export function formatProvenanceBracket(
   record: MemoryRecord,
   nowMs: number,
-  formatProjectLabel: (project: string) => string
+  formatProjectLabel: (project: string) => string = defaultProjectLabel
 ): string {
   const label = formatProvenanceLabel(record, formatProjectLabel)
   const age = formatRelativeAge(getRecordEvidenceTimestamp(record), nowMs)
+  if (isTeamRecord(record)) {
+    return `[${['Team', formatTeamSourceTitle(record), label, age].filter(Boolean).join(' | ')}]`
+  }
   return age ? `[${label} | ${age}]` : `[${label}]`
 }
 
@@ -487,7 +491,12 @@ export function formatRecordForTool(record: MemoryRecord): Record<string, unknow
     deprecated: record.deprecated ?? false,
     volatility: record.volatility,
     ttlDays: record.ttlDays,
-    snippet: formatRecordSnippet(record)
+    snippet: formatRecordSnippet(record),
+    ...(isTeamRecord(record) ? {
+      kind: 'team',
+      readOnly: true,
+      ...(record.teamSource ? { source: record.teamSource } : {})
+    } : {})
   }
 
   switch (record.type) {

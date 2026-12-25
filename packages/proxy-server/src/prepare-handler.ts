@@ -11,6 +11,8 @@ import {
   type ScoredRecord
 } from '@claude-memory/core'
 import type { NamespaceDbPool } from './db.js'
+import { CompositeRetrievalStore } from './composite-store.js'
+import type { TeamKnowledgeStore } from './team-store.js'
 import { runFailedBashLookup } from './failure-lookup.js'
 import { BodyTooLargeError, errorJson, readUtf8WithLimit } from './http-utils.js'
 import { recordCommittedRetrievalEvents, runPromptRetrieval } from './retrieval-service.js'
@@ -64,6 +66,7 @@ export interface HandlePrepareRouteContext {
   dbPool: NamespaceDbPool
   vectorCache: VectorIndexCache
   baseEmbedder: EmbeddingClient
+  teamStore?: TeamKnowledgeStore
   llm?: LlmTransport
   injectionStore: SessionInjectionStore
   observer: SessionObserver
@@ -390,6 +393,7 @@ export async function handlePrepareRoute(
     dbPool,
     vectorCache,
     baseEmbedder,
+    teamStore,
     llm,
     injectionStore,
     observer,
@@ -584,7 +588,7 @@ export async function handlePrepareRoute(
     })
 
     const failRes = await runFailedBashLookup({
-      store: adapters.store,
+      store: teamStore ? new CompositeRetrievalStore(adapters.store, teamStore.store) : adapters.store,
       settingsStore: adapters.settingsStore,
       toolName: ctx.failure.toolName,
       command: ctx.failure.command,
@@ -687,6 +691,7 @@ export async function handlePrepareRoute(
     const retrievalTurns = ctx.prompt.turns
 
     const ret = await runPromptRetrieval({
+      teamStore,
       namespace,
       dbPool,
       vectorCache,

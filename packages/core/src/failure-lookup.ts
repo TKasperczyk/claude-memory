@@ -1,7 +1,8 @@
-import { extractErrorSignals, formatRecordSnippet, stripNoiseWords } from './context.js'
+import { extractErrorSignals, formatProvenanceBracket, formatRecordSnippet, stripNoiseWords } from './context.js'
 import { isPlainObject } from './parsing.js'
 import { systemClock, type Clock, type MemoryBm25Store } from './ports.js'
 import { truncateText } from './shared.js'
+import { isTeamRecord } from './team-record.js'
 import type { HybridSearchResult, MemoryRecord } from './types.js'
 
 export interface FailureEventPayload {
@@ -494,17 +495,23 @@ export function scoreAndVerifyFailureHits(
 
   verified.sort((a, b) => {
     if (a.isProject !== b.isProject) return a.isProject ? -1 : 1
+    if (a.hit.bm25Rank !== undefined && b.hit.bm25Rank !== undefined) {
+      return a.hit.bm25Rank - b.hit.bm25Rank
+    }
     return b.bm25 - a.bm25
   })
   return verified.slice(0, maxMatches).map(item => item.hit)
 }
 
-export function formatFailureMatchesContext(records: MemoryRecord[]): string | null {
+export function formatFailureMatchesContext(records: MemoryRecord[], nowMs = Date.now()): string | null {
   if (records.length === 0) return null
   const lines = [
     '<known-failure-matches>',
     'Known fixes/warnings from memory matching this command failure (verify against current state):',
-    ...records.map(record => `- ${formatRecordSnippet(record) ?? record.id}`),
+    ...records.map(record => {
+      const provenance = isTeamRecord(record) ? formatProvenanceBracket(record, nowMs) + ' ' : ''
+      return `- ${provenance}${formatRecordSnippet(record) ?? record.id}`
+    }),
     '</known-failure-matches>'
   ]
   return lines.join('\n')
@@ -570,7 +577,7 @@ export async function lookupFailureMemoriesCore(
     normalizeProject
   })
   const records = selected.map(item => item.record)
-  const context = formatFailureMatchesContext(records)
+  const context = formatFailureMatchesContext(records, clock.now())
 
   return {
     matches: selected,
